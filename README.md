@@ -23,9 +23,22 @@ TSX Source ──(Bun + TS AST compiler)──▶ Single ES Module or QJSB Bytec
                           • Multi-window, Overlay, GFileMonitor hot reload, coalesced high-priority drain
 ```
 
+## Performance Highlights
+
+Measured on Linux x86_64 (Intel Core i5-8300H, Release `-O3 -flto=thin`). Full methodology and same-machine `cppsh` vs `nsh` comparison: [`docs/benchmarks.md`](docs/benchmarks.md).
+
+| Metric | `cppsh` |
+|---|---:|
+| Stripped host binary | **1.9 MB** |
+| Counter tap (headless / real Pango shaping) | **6.3 µs** / **27.8 µs** |
+| Color-only style update (0 Yoga, 0 Pango) | **1.1 µs** |
+| 10,000-row `<List>` 1-row scroll (headless / warm Pango) | **19.0 µs** / **39.5 µs** |
+| 1-node update in 12,000-node tree | **1.1 µs** |
+| 200 active native animated nodes @ 60 Hz | **6.5 µs** |
+
 ## Prerequisites (Linux)
 
-- C++23 compiler (`clang++` or `g++`), `cmake >= 3.28`, `ninja`, `pkg-config`
+- C++23 compiler (`clang++` required by CMake presets; pass `-DCMAKE_CXX_COMPILER=g++` if using GCC), `cmake >= 3.28`, `ninja`, `pkg-config`
 - System libraries: `gtk4 >= 4.14`, `pangocairo`, `libcurl`
 - `bun` (for compiling TSX apps)
 - Fetched automatically via CMake `FetchContent`: `quickjs-ng`, `yoga`, `doctest`
@@ -38,7 +51,7 @@ cmake --preset debug-asan
 cmake --build --preset debug-asan
 ctest --preset debug-asan
 
-# Release (-O3) build & tests
+# Release (-O3 + ThinLTO) build & tests
 cmake --preset release
 cmake --build --preset release
 ctest --preset release
