@@ -17,6 +17,39 @@ declare module "cppsh" {
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
 
+  export interface AnimExpr {
+    readonly __cppsh_anim_id: number;
+  }
+
+  export interface AnimValue extends AnimExpr {
+    set(value: number): void;
+    stop(): void;
+    interpolate(
+      inputRange: [number, number],
+      outputRange: [number, number],
+      options?: { clamp?: boolean }
+    ): AnimExpr;
+  }
+
+  export const Animated: {
+    value(initial?: number): AnimValue;
+    timing(
+      val: AnimValue,
+      config: { toValue: number; duration?: number; easing?: "linear" | "ease-in" | "ease-out" | "ease-in-out" }
+    ): void;
+    spring(
+      val: AnimValue,
+      config: { toValue: number; stiffness?: number; damping?: number; mass?: number }
+    ): void;
+  };
+
+  export interface TransformStyle {
+    translateX?: number | AnimExpr;
+    translateY?: number | AnimExpr;
+    scale?: number | AnimExpr;
+    rotate?: number | AnimExpr;
+  }
+
   export interface Style {
     flex?: number;
     flexGrow?: number;
@@ -59,7 +92,8 @@ declare module "cppsh" {
     borderRadius?: number;
     borderWidth?: number;
     borderColor?: string;
-    opacity?: number;
+    opacity?: number | AnimExpr;
+    transform?: TransformStyle;
     color?: string;
     fontSize?: number;
     fontWeight?: "normal" | "bold" | 400 | 500 | 600 | 700;
@@ -82,6 +116,8 @@ declare module "cppsh" {
   export interface ScrollEvent {
     x: number;
     y: number;
+    viewportWidth: number;
+    viewportHeight: number;
   }
 
   export interface ScrollProps {
@@ -130,6 +166,17 @@ declare module "cppsh" {
     readText(): Promise<string>;
   };
 
+  export interface ListProps<T> {
+    data: readonly T[];
+    itemHeight: number;
+    overscan?: number;
+    estimatedViewportHeight?: number;
+    style?: Style;
+    onScroll?: (event: ScrollEvent) => void;
+    renderItem?: (item: () => T, index: () => number) => JSX.Element;
+    children?: (item: () => T, index: () => number) => JSX.Element;
+  }
+
   export function View(props: ViewProps): JSX.Element;
   export function Text(props: TextProps): JSX.Element;
   export function Scroll(props: ScrollProps): JSX.Element;
@@ -137,6 +184,7 @@ declare module "cppsh" {
   export function Image(props: ImageProps): JSX.Element;
   export function Overlay(props: OverlayProps): JSX.Element;
   export function Native(props: NativeProps): JSX.Element;
+  export function List<T>(props: ListProps<T>): JSX.Element;
 }
 
 declare module "cppsh/desktop" {

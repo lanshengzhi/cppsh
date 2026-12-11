@@ -14,6 +14,7 @@ struct CppshViewData {
   cppsh::ViewKind kind = cppsh::ViewKind::View;
   cppsh::Bounds frame;
   cppsh::ViewStyle style;
+  cppsh::AnimTransform anim_transform;
   cppsh::EventMask event_mask;
   cppsh::linux_platform::ViewEventCallbacks callbacks;
 
@@ -152,9 +153,17 @@ static void cppsh_view_size_allocate(GtkWidget* widget, int width, int height, i
   float sx = 0.0f;
   float sy = 0.0f;
   if (d->kind == cppsh::ViewKind::Scroll) {
+    bool vp_changed = (width != d->last_alloc_w || height != d->last_alloc_h) && width > 0 && height > 0;
+    d->last_alloc_w = width;
+    d->last_alloc_h = height;
     cppsh_view_clamp_scroll(self, static_cast<float>(width), static_cast<float>(height));
     sx = d->scroll_offset.x;
     sy = d->scroll_offset.y;
+    if (vp_changed && d->event_mask.has(cppsh::EventMask::kScroll) && d->callbacks.on_scroll) {
+      d->callbacks.on_scroll(d->node_id,
+                             cppsh::ScrollMetrics{sx, sy, static_cast<float>(width),
+                                                  static_cast<float>(height)});
+    }
   }
 
   for (GtkWidget* child = gtk_widget_get_first_child(widget); child != nullptr;
@@ -179,11 +188,29 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
   float w = static_cast<float>(gtk_widget_get_width(widget));
   float h = static_cast<float>(gtk_widget_get_height(widget));
   const auto& s = d->style;
+  const auto& at = d->anim_transform;
 
+  float effective_opacity = at.opacity.value_or(s.opacity);
   bool pushed_opacity = false;
-  if (s.opacity < 0.999f) {
-    gtk_snapshot_push_opacity(snapshot, std::clamp(s.opacity, 0.0f, 1.0f));
+  if (effective_opacity < 0.999f) {
+    gtk_snapshot_push_opacity(snapshot, std::clamp(effective_opacity, 0.0f, 1.0f));
     pushed_opacity = true;
+  }
+
+  bool has_transform = (std::fabs(at.translate_x) > 0.001f || std::fabs(at.translate_y) > 0.001f ||
+                        std::fabs(at.scale - 1.0f) > 0.0005f || std::fabs(at.rotation_deg) > 0.001f);
+  if (has_transform) {
+    gtk_snapshot_save(snapshot);
+    graphene_point_t center{w * 0.5f + at.translate_x, h * 0.5f + at.translate_y};
+    gtk_snapshot_translate(snapshot, &center);
+    if (std::fabs(at.rotation_deg) > 0.001f) {
+      gtk_snapshot_rotate(snapshot, at.rotation_deg);
+    }
+    if (std::fabs(at.scale - 1.0f) > 0.0005f) {
+      gtk_snapshot_scale(snapshot, at.scale, at.scale);
+    }
+    graphene_point_t neg_center{-w * 0.5f, -h * 0.5f};
+    gtk_snapshot_translate(snapshot, &neg_center);
   }
 
   graphene_rect_t rect{{0.0f, 0.0f}, {w, h}};
@@ -303,6 +330,10 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
       gtk_snapshot_append_color(snapshot, &bar_color, &bar);
       gtk_snapshot_pop(snapshot);
     }
+  }
+
+  if (has_transform) {
+    gtk_snapshot_restore(snapshot);
   }
 
   if (pushed_opacity) {
@@ -425,7 +456,8 @@ static gboolean on_scroll_event(GtkEventControllerScroll* controller,
     gtk_widget_queue_allocate(GTK_WIDGET(self));
     gtk_widget_queue_draw(GTK_WIDGET(self));
     if (d->event_mask.has(cppsh::EventMask::kScroll) && d->callbacks.on_scroll) {
-      d->callbacks.on_scroll(d->node_id, d->scroll_offset);
+      d->callbacks.on_scroll(
+          d->node_id, cppsh::ScrollMetrics{d->scroll_offset.x, d->scroll_offset.y, w, h});
     }
     return TRUE;
   }
@@ -503,6 +535,13 @@ void cppsh_view_set_frame(CppshView* self, Bounds frame) {
 void cppsh_view_set_style(CppshView* self, ViewStyle style) {
   if (!self || !self->data) return;
   self->data->style = style;
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_set_anim_transform(CppshView* self, AnimTransform transform) {
+  if (!self || !self->data) return;
+  if (self->data->anim_transform == transform) return;
+  self->data->anim_transform = transform;
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 

@@ -41,6 +41,7 @@ add_subdirectory(libs/engine)
 add_subdirectory(libs/platform-linux)
 add_subdirectory(apps/host)
 add_subdirectory(apps/embed-demo)
+add_subdirectory(apps/bench)
 
 if(CPPSH_BUILD_TESTS)
   enable_testing()

@@ -65,7 +65,7 @@ class JsRuntime {
   JsEvalResult dispatch_press(NodeId node_id);
   JsEvalResult dispatch_change_text(NodeId node_id, std::string_view text);
   JsEvalResult dispatch_submit(NodeId node_id, std::string_view text);
-  JsEvalResult dispatch_scroll(NodeId node_id, Point offset);
+  JsEvalResult dispatch_scroll(NodeId node_id, ScrollMetrics metrics);
   JsEvalResult dispatch_dismiss(NodeId node_id);
   JsEvalResult dispatch_close(NodeId node_id);
   JsEvalResult dispatch_native_event(NodeId node_id, const NativeValue& payload);

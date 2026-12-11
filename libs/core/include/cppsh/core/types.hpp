@@ -60,6 +60,15 @@ struct Size {
   constexpr bool operator==(const Size&) const = default;
 };
 
+struct ScrollMetrics {
+  Points x = 0.0f;
+  Points y = 0.0f;
+  Points viewport_width = 0.0f;
+  Points viewport_height = 0.0f;
+
+  constexpr bool operator==(const ScrollMetrics&) const = default;
+};
+
 struct Bounds {
   Points x = 0.0f;
   Points y = 0.0f;

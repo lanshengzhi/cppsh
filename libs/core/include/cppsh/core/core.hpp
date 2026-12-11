@@ -166,6 +166,7 @@ class Core {
   std::vector<NodeId> pending_destroys_;
 
   std::optional<std::string> pending_window_title_;
+  std::vector<AnimOp> pending_anim_ops_;
   uint64_t commit_counter_ = 0;
 };
 

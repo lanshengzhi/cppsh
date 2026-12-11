@@ -77,7 +77,48 @@ struct CppshSurface::State {
   std::vector<NodeId> active_overlays;
   std::unordered_map<NodeId, GtkWidget*> views;
   std::unordered_map<NodeId, GtkWindow*> secondary_windows;
+  Animator animator;
+  guint anim_tick_id = 0;
+  gint64 last_frame_time_us = 0;
   std::unique_ptr<Engine> engine;
+
+  void apply_anim_updates(const std::vector<NodeAnimUpdate>& updates) {
+    for (const auto& u : updates) {
+      if (auto it = views.find(u.node_id); it != views.end()) {
+        cppsh_view_set_anim_transform(CPPSH_VIEW(it->second), u.transform);
+      }
+    }
+  }
+
+  static gboolean on_anim_tick(GtkWidget*, GdkFrameClock* clock, gpointer user_data) {
+    auto* s = static_cast<State*>(user_data);
+    if (!s || !s->alive.load()) return G_SOURCE_REMOVE;
+    gint64 now_us = gdk_frame_clock_get_frame_time(clock);
+    double dt_s = 1.0 / 60.0;
+    if (s->last_frame_time_us > 0 && now_us > s->last_frame_time_us) {
+      dt_s = static_cast<double>(now_us - s->last_frame_time_us) / 1e6;
+    }
+    s->last_frame_time_us = now_us;
+
+    auto updates = s->animator.step(dt_s);
+    s->apply_anim_updates(updates);
+
+    if (!s->animator.has_active_animations()) {
+      s->anim_tick_id = 0;
+      s->last_frame_time_us = 0;
+      return G_SOURCE_REMOVE;
+    }
+    return G_SOURCE_CONTINUE;
+  }
+
+  void ensure_anim_tick() {
+    if (!alive.load() || !root_view) return;
+    if (animator.has_active_animations() && anim_tick_id == 0) {
+      last_frame_time_us = 0;
+      anim_tick_id = gtk_widget_add_tick_callback(
+          GTK_WIDGET(root_view), &State::on_anim_tick, this, nullptr);
+    }
+  }
 
   void show_error(const std::string& msg) {
     if (!alive.load() || !error_box || !error_label) return;
@@ -327,8 +368,8 @@ struct CppshSurface::State {
           cbs.on_submit = [this](NodeId nid, std::string txt) {
             if (alive.load() && engine) engine->dispatch_submit(nid, std::move(txt));
           };
-          cbs.on_scroll = [this](NodeId nid, Point offset) {
-            if (alive.load() && engine) engine->dispatch_scroll(nid, offset);
+          cbs.on_scroll = [this](NodeId nid, ScrollMetrics metrics) {
+            if (alive.load() && engine) engine->dispatch_scroll(nid, metrics);
           };
           cbs.on_dismiss = [this](NodeId nid) {
             if (alive.load() && engine) engine->dispatch_dismiss(nid);
@@ -342,8 +383,14 @@ struct CppshSurface::State {
         if (options.on_title_change) {
           options.on_title_change(title->title);
         }
+      } else if (const auto* aop = std::get_if<MountAnimOp>(&item)) {
+        animator.apply(aop->anim);
       }
     }
+
+    auto immediate = animator.flush_dirty();
+    apply_anim_updates(immediate);
+    ensure_anim_tick();
   }
 
   void drain_batches() {
@@ -360,6 +407,11 @@ struct CppshSurface::State {
 
   void shutdown() {
     if (!alive.exchange(false)) return;
+    if (anim_tick_id != 0 && root_view) {
+      gtk_widget_remove_tick_callback(GTK_WIDGET(root_view), anim_tick_id);
+      anim_tick_id = 0;
+    }
+    animator.clear();
     if (reload_debounce_id != 0) {
       g_source_remove(reload_debounce_id);
       reload_debounce_id = 0;

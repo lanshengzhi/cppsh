@@ -107,9 +107,9 @@ TurnResult HeadlessEngine::dispatch_submit(NodeId node_id, std::string_view text
   return res;
 }
 
-TurnResult HeadlessEngine::dispatch_scroll(NodeId node_id, Point offset) {
+TurnResult HeadlessEngine::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   TurnResult res;
-  res.js = js_->dispatch_scroll(node_id, offset);
+  res.js = js_->dispatch_scroll(node_id, metrics);
   auto ops = js_->take_ops();
   core_.apply(ops);
   res.batch = core_.commit();
@@ -229,8 +229,20 @@ void Engine::dispatch_submit(NodeId node_id, std::string text) {
   inbox_->push(CmdSubmit{node_id, std::move(text)});
 }
 
-void Engine::dispatch_scroll(NodeId node_id, Point offset) {
-  inbox_->push(CmdScroll{node_id, offset});
+void Engine::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
+  {
+    std::lock_guard lock(inbox_->mu);
+    if (inbox_->stopped) return;
+    // Coalesce consecutive scroll events for the same node so fast wheel/touchpad stays butter smooth.
+    if (!inbox_->queue.empty()) {
+      if (auto* prev = std::get_if<CmdScroll>(&inbox_->queue.back()); prev && prev->node_id == node_id) {
+        prev->metrics = metrics;
+        return;
+      }
+    }
+    inbox_->queue.push_back(CmdScroll{node_id, metrics});
+  }
+  inbox_->cv.notify_one();
 }
 
 void Engine::dispatch_dismiss(NodeId node_id) {
@@ -411,7 +423,7 @@ void Engine::thread_main() {
       } else if (auto* sub = std::get_if<CmdSubmit>(&cmd)) {
         commit_and_emit(js->dispatch_submit(sub->node_id, sub->text), false);
       } else if (auto* scr = std::get_if<CmdScroll>(&cmd)) {
-        commit_and_emit(js->dispatch_scroll(scr->node_id, scr->offset), false);
+        commit_and_emit(js->dispatch_scroll(scr->node_id, scr->metrics), false);
       } else if (auto* dis = std::get_if<CmdDismiss>(&cmd)) {
         commit_and_emit(js->dispatch_dismiss(dis->node_id), false);
       } else if (auto* cls = std::get_if<CmdClose>(&cmd)) {

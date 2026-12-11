@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cppsh/core/animation.hpp"
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/mount.hpp"
 #include "cppsh/core/types.hpp"
@@ -24,7 +25,7 @@ struct ViewEventCallbacks {
   std::function<void(NodeId)> on_press;
   std::function<void(NodeId, std::string)> on_change_text;
   std::function<void(NodeId, std::string)> on_submit;
-  std::function<void(NodeId, Point)> on_scroll;
+  std::function<void(NodeId, ScrollMetrics)> on_scroll;
   std::function<void(NodeId)> on_dismiss;
 };
 
@@ -32,6 +33,7 @@ CppshView* cppsh_view_new(NodeId id, ViewKind kind);
 
 void cppsh_view_set_frame(CppshView* self, Bounds frame);
 void cppsh_view_set_style(CppshView* self, ViewStyle style);
+void cppsh_view_set_anim_transform(CppshView* self, AnimTransform transform);
 void cppsh_view_set_text_layout(CppshView* self, std::shared_ptr<const PreparedText> layout);
 void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);

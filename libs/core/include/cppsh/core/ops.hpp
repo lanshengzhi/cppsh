@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cppsh/core/animation.hpp"
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/style.hpp"
 #include "cppsh/core/types.hpp"
@@ -152,6 +153,10 @@ struct OpSetWindowTitle {
   std::string title;
 };
 
+struct OpAnimation {
+  AnimOp anim;
+};
+
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpSetStyle,
@@ -166,6 +171,7 @@ using Op = std::variant<OpCreateElement,
                         OpInsertChild,
                         OpRemoveChild,
                         OpDestroyNode,
-                        OpSetWindowTitle>;
+                        OpSetWindowTitle,
+                        OpAnimation>;
 
 }  // namespace cppsh

@@ -53,7 +53,7 @@ class HeadlessEngine {
   TurnResult dispatch_press(NodeId node_id);
   TurnResult dispatch_change_text(NodeId node_id, std::string_view text);
   TurnResult dispatch_submit(NodeId node_id, std::string_view text);
-  TurnResult dispatch_scroll(NodeId node_id, Point offset);
+  TurnResult dispatch_scroll(NodeId node_id, ScrollMetrics metrics);
   TurnResult dispatch_dismiss(NodeId node_id);
   TurnResult dispatch_close(NodeId node_id);
   TurnResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
@@ -120,7 +120,7 @@ class Engine {
   void dispatch_press(NodeId node_id);
   void dispatch_change_text(NodeId node_id, std::string text);
   void dispatch_submit(NodeId node_id, std::string text);
-  void dispatch_scroll(NodeId node_id, Point offset);
+  void dispatch_scroll(NodeId node_id, ScrollMetrics metrics);
   void dispatch_dismiss(NodeId node_id);
   void dispatch_close(NodeId node_id);
   void dispatch_native_event(NodeId node_id, NativeValue payload);
@@ -158,7 +158,7 @@ class Engine {
   };
   struct CmdScroll {
     NodeId node_id = kInvalidNodeId;
-    Point offset;
+    ScrollMetrics metrics;
   };
   struct CmdDismiss {
     NodeId node_id = kInvalidNodeId;

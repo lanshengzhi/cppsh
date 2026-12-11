@@ -103,6 +103,10 @@ struct MountSetWindowTitle {
   std::string title;
 };
 
+struct MountAnimOp {
+  AnimOp anim;
+};
+
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -118,7 +122,8 @@ using MountItem = std::variant<MountCreateView,
                                MountSetOverlayProps,
                                MountSetWindowProps,
                                MountSetNativeProps,
-                               MountSetWindowTitle>;
+                               MountSetWindowTitle,
+                               MountAnimOp>;
 
 struct MountBatch {
   uint64_t commit_id = 0;

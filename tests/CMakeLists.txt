@@ -1,6 +1,7 @@
 add_executable(cppsh_tests
   test_main.cpp
   test_reactive.cpp
+  test_animation.cpp
   test_core.cpp
   test_engine.cpp
 )

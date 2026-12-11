@@ -816,6 +816,11 @@ void Core::apply_op(const Op& op) {
     pending_window_title_ = title->title;
     return;
   }
+
+  if (const auto* anim = std::get_if<OpAnimation>(&op)) {
+    pending_anim_ops_.push_back(anim->anim);
+    return;
+  }
 }
 
 void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
@@ -1098,6 +1103,12 @@ MountBatch Core::commit() {
   }
 
   sync_mount_recursive(kRootNodeId, batch);
+
+  for (auto& aop : pending_anim_ops_) {
+    batch.items.push_back(MountAnimOp{std::move(aop)});
+  }
+  pending_anim_ops_.clear();
+
   return batch;
 }
 

@@ -600,3 +600,105 @@ mount(() => component(Window, {
   REQUIRE(t_cls.js.ok);
   CHECK_FALSE(engine.core().node_exists(sec_win_id));
 }
+
+TEST_CASE("HeadlessEngine: M4 Virtualized List (10k rows, 0 alloc on scroll) & Animated") {
+  constexpr const char* kM4Bundle = R"js(
+import { mount, signal, List, Animated } from "cppsh";
+import { element, prop, append, insert, component } from "cppsh:rt";
+
+const rows = [];
+for (let i = 0; i < 10000; i++) rows.push("Item-" + i);
+const data = signal(rows);
+const a = Animated.value(0);
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { flex: 1 });
+
+  const box = element("view");
+  prop(box, "onPress", () => Animated.spring(a, { toValue: 1, stiffness: 200, damping: 20 }));
+  prop(box, "style", {
+    height: 40,
+    opacity: a.interpolate([0, 1], [0.5, 1.0]),
+    transform: { translateX: a.interpolate([0, 1], [0, 120]) },
+  });
+  append(root, box);
+
+  const list = component(List, {
+    get data() { return data(); },
+    itemHeight: 40,
+    overscan: 2,
+    estimatedViewportHeight: 400,
+    style: { flex: 1 },
+    renderItem: (item, index) => {
+      const t = element("text");
+      prop(t, "style", { height: 40 });
+      insert(t, () => index() + ":" + item());
+      return t;
+    },
+  });
+  append(root, list);
+  return root;
+});
+)js";
+
+  HeadlessEngine engine(nullptr, Size{400.0f, 440.0f});
+  auto init = engine.load_module(kM4Bundle, "m4.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId box_id = kInvalidNodeId;
+  NodeId scroll_id = kInvalidNodeId;
+  size_t created_views = 0;
+  Animator animator;
+
+  for (const auto& item : init.batch.items) {
+    if (auto* c = std::get_if<MountCreateView>(&item)) {
+      ++created_views;
+      if (c->kind == ViewKind::Scroll) scroll_id = c->id;
+    }
+    if (auto* m = std::get_if<MountSetEventMask>(&item)) {
+      if (m->mask.has(EventMask::kPress)) box_id = m->id;
+    }
+    if (auto* ao = std::get_if<MountAnimOp>(&item)) {
+      animator.apply(ao->anim);
+    }
+  }
+
+  REQUIRE(box_id != kInvalidNodeId);
+  REQUIRE(scroll_id != kInvalidNodeId);
+  // 10,000 rows MUST mount only ~17 views (root + box + scroll + spacer + ~13 visible cells)!
+  CHECK(created_views < 25);
+
+  // Scroll deep to row 5000 (y = 200000): steady-state scroll must create ZERO new views!
+  auto t_scroll = engine.dispatch_scroll(scroll_id, ScrollMetrics{0.0f, 200000.0f, 400.0f, 400.0f});
+  REQUIRE(t_scroll.js.ok);
+  size_t scroll_creates = 0;
+  size_t scroll_destroys = 0;
+  bool saw_row_5000 = false;
+  for (const auto& item : t_scroll.batch.items) {
+    if (std::holds_alternative<MountCreateView>(item)) ++scroll_creates;
+    if (std::holds_alternative<MountDestroyView>(item)) ++scroll_destroys;
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "5000:Item-5000") {
+        saw_row_5000 = true;
+      }
+    }
+  }
+  CHECK(scroll_creates == 0);
+  CHECK(scroll_destroys == 0);
+  CHECK(saw_row_5000);
+
+  // Press box -> starts native spring animation evaluated purely in C++ Animator
+  auto t_anim = engine.dispatch_press(box_id);
+  REQUIRE(t_anim.js.ok);
+  for (const auto& item : t_anim.batch.items) {
+    if (auto* ao = std::get_if<MountAnimOp>(&item)) {
+      animator.apply(ao->anim);
+    }
+  }
+  CHECK(animator.has_active_animations());
+  auto updates = animator.step(1.0 / 60.0);
+  REQUIRE(updates.size() == 1);
+  CHECK(updates[0].node_id == box_id);
+  CHECK(updates[0].transform.translate_x > 0.0f);
+}

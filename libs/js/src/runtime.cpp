@@ -91,6 +91,20 @@ struct JsRuntime::Impl {
     bool disposed = false;
   };
 
+  struct ListState {
+    NodeId scroll_id = kInvalidNodeId;
+    NodeId spacer_id = kInvalidNodeId;
+    uint32_t data_accessor_handle = 0;
+    uint32_t render_fn_handle = 0;
+    float item_height = 48.0f;
+    int overscan = 4;
+    SignalId scroll_y_sig{};
+    SignalId viewport_h_sig{};
+    std::vector<EachRow> pool;
+    std::vector<NodeId> mounted_row_nodes;
+    bool disposed = false;
+  };
+
   struct TimerEntry {
     uint32_t fn_handle = 0;
     bool repeat = false;
@@ -148,6 +162,10 @@ struct JsRuntime::Impl {
 
   std::vector<std::unique_ptr<EachState>> each_states;
   std::vector<std::unique_ptr<CondState>> cond_states;
+  std::vector<std::unique_ptr<ListState>> list_states;
+
+  // Native animation IDs
+  AnimId next_anim_id = 1;
 
   // Timers & pending Promises
   uint32_t next_timer_id = 1;
@@ -291,6 +309,7 @@ struct JsRuntime::Impl {
       }
     }
     node_tags.erase(id);
+    ops.push_back(OpAnimation{AnimOpUnbindNode{id}});
     ops.push_back(OpDestroyNode{id});
   }
 
@@ -514,10 +533,62 @@ struct JsRuntime::Impl {
     return (std::filesystem::path(base_dir) / p).lexically_normal().string();
   }
 
+  void try_bind_anim_prop(NodeId node_id, AnimProp prop, JSValueConst val) {
+    if (!JS_IsObject(val) || JS_IsNull(val)) return;
+    JSValue id_val = JS_GetPropertyStr(ctx, val, "__cppsh_anim_id");
+    if (JS_IsNumber(id_val)) {
+      uint32_t aid = 0;
+      JS_ToUint32(ctx, &aid, id_val);
+      std::optional<InterpolateRange> range;
+      JSValue rng = JS_GetPropertyStr(ctx, val, "__cppsh_anim_range");
+      if (JS_IsArray(rng)) {
+        InterpolateRange r;
+        JSValue v0 = JS_GetPropertyUint32(ctx, rng, 0);
+        JSValue v1 = JS_GetPropertyUint32(ctx, rng, 1);
+        JSValue v2 = JS_GetPropertyUint32(ctx, rng, 2);
+        JSValue v3 = JS_GetPropertyUint32(ctx, rng, 3);
+        JSValue v4 = JS_GetPropertyUint32(ctx, rng, 4);
+        JS_ToFloat64(ctx, &r.in_min, v0);
+        JS_ToFloat64(ctx, &r.in_max, v1);
+        JS_ToFloat64(ctx, &r.out_min, v2);
+        JS_ToFloat64(ctx, &r.out_max, v3);
+        r.clamp = JS_IsUndefined(v4) ? true : (JS_ToBool(ctx, v4) > 0);
+        JS_FreeValue(ctx, v0);
+        JS_FreeValue(ctx, v1);
+        JS_FreeValue(ctx, v2);
+        JS_FreeValue(ctx, v3);
+        JS_FreeValue(ctx, v4);
+        range = r;
+      }
+      JS_FreeValue(ctx, rng);
+      ops.push_back(OpAnimation{AnimOpBind{aid, node_id, prop, range}});
+    }
+    JS_FreeValue(ctx, id_val);
+  }
+
   void apply_prop(NodeId id, std::string_view key, JSValueConst val) {
     if (key == "style") {
       Style style = detail::decode_style_object(ctx, val);
       ops.push_back(OpSetStyle{id, std::move(style)});
+      if (JS_IsObject(val) && !JS_IsNull(val)) {
+        JSValue op_v = JS_GetPropertyStr(ctx, val, "opacity");
+        try_bind_anim_prop(id, AnimProp::Opacity, op_v);
+        JS_FreeValue(ctx, op_v);
+
+        JSValue tr = JS_GetPropertyStr(ctx, val, "transform");
+        if (JS_IsObject(tr) && !JS_IsNull(tr)) {
+          auto check_tr = [&](const char* k, AnimProp p) {
+            JSValue tv = JS_GetPropertyStr(ctx, tr, k);
+            try_bind_anim_prop(id, p, tv);
+            JS_FreeValue(ctx, tv);
+          };
+          check_tr("translateX", AnimProp::TranslateX);
+          check_tr("translateY", AnimProp::TranslateY);
+          check_tr("scale", AnimProp::Scale);
+          check_tr("rotate", AnimProp::Rotation);
+        }
+        JS_FreeValue(ctx, tr);
+      }
       return;
     }
 
@@ -1763,6 +1834,446 @@ struct JsRuntime::Impl {
     return 0;
   }
 
+  // ---- Native Animated API ----
+  static JSValue js_anim_value_set(JSContext* ctx,
+                                   JSValueConst /*this_val*/,
+                                   int argc,
+                                   JSValueConst* argv,
+                                   int /*magic*/,
+                                   JSValue* data) {
+    auto* self = from_ctx(ctx);
+    uint32_t aid = 0;
+    JS_ToUint32(ctx, &aid, data[0]);
+    double v = 0.0;
+    if (argc > 0) JS_ToFloat64(ctx, &v, argv[0]);
+    self->ops.push_back(OpAnimation{AnimOpSetValue{aid, v}});
+    return JS_UNDEFINED;
+  }
+
+  static JSValue js_anim_value_stop(JSContext* ctx,
+                                    JSValueConst /*this_val*/,
+                                    int /*argc*/,
+                                    JSValueConst* /*argv*/,
+                                    int /*magic*/,
+                                    JSValue* data) {
+    auto* self = from_ctx(ctx);
+    uint32_t aid = 0;
+    JS_ToUint32(ctx, &aid, data[0]);
+    self->ops.push_back(OpAnimation{AnimOpStop{aid}});
+    return JS_UNDEFINED;
+  }
+
+  static JSValue js_anim_value_interpolate(JSContext* ctx,
+                                           JSValueConst /*this_val*/,
+                                           int argc,
+                                           JSValueConst* argv,
+                                           int /*magic*/,
+                                           JSValue* data) {
+    if (argc < 2 || !JS_IsArray(argv[0]) || !JS_IsArray(argv[1])) {
+      return JS_ThrowTypeError(ctx, "interpolate expects ([inMin, inMax], [outMin, outMax])");
+    }
+    uint32_t aid = 0;
+    JS_ToUint32(ctx, &aid, data[0]);
+
+    double in_min = 0, in_max = 1, out_min = 0, out_max = 1;
+    JSValue a0 = JS_GetPropertyUint32(ctx, argv[0], 0);
+    JSValue a1 = JS_GetPropertyUint32(ctx, argv[0], 1);
+    JSValue b0 = JS_GetPropertyUint32(ctx, argv[1], 0);
+    JSValue b1 = JS_GetPropertyUint32(ctx, argv[1], 1);
+    JS_ToFloat64(ctx, &in_min, a0);
+    JS_ToFloat64(ctx, &in_max, a1);
+    JS_ToFloat64(ctx, &out_min, b0);
+    JS_ToFloat64(ctx, &out_max, b1);
+    JS_FreeValue(ctx, a0);
+    JS_FreeValue(ctx, a1);
+    JS_FreeValue(ctx, b0);
+    JS_FreeValue(ctx, b1);
+
+    bool clamp = true;
+    if (argc >= 3 && JS_IsObject(argv[2]) && !JS_IsNull(argv[2])) {
+      JSValue cv = JS_GetPropertyStr(ctx, argv[2], "clamp");
+      if (!JS_IsUndefined(cv)) clamp = JS_ToBool(ctx, cv) > 0;
+      JS_FreeValue(ctx, cv);
+    }
+
+    JSValue desc = JS_NewObject(ctx);
+    JS_DefinePropertyValueStr(ctx, desc, "__cppsh_anim_id", JS_NewUint32(ctx, aid), JS_PROP_C_W_E);
+    JSValue rng = JS_NewArray(ctx);
+    JS_SetPropertyUint32(ctx, rng, 0, JS_NewFloat64(ctx, in_min));
+    JS_SetPropertyUint32(ctx, rng, 1, JS_NewFloat64(ctx, in_max));
+    JS_SetPropertyUint32(ctx, rng, 2, JS_NewFloat64(ctx, out_min));
+    JS_SetPropertyUint32(ctx, rng, 3, JS_NewFloat64(ctx, out_max));
+    JS_SetPropertyUint32(ctx, rng, 4, JS_NewBool(ctx, clamp ? 1 : 0));
+    JS_DefinePropertyValueStr(ctx, desc, "__cppsh_anim_range", rng, JS_PROP_C_W_E);
+    return desc;
+  }
+
+  static JSValue js_animated_value(JSContext* ctx,
+                                   JSValueConst /*this_val*/,
+                                   int argc,
+                                   JSValueConst* argv) {
+    auto* self = from_ctx(ctx);
+    double initial = 0.0;
+    if (argc > 0 && JS_IsNumber(argv[0])) {
+      JS_ToFloat64(ctx, &initial, argv[0]);
+    }
+    AnimId aid = self->next_anim_id++;
+    self->ops.push_back(OpAnimation{AnimOpCreate{aid, initial}});
+    self->graph.on_cleanup([self, aid]() { self->ops.push_back(OpAnimation{AnimOpDestroy{aid}}); });
+
+    JSValue obj = JS_NewObject(ctx);
+    JSValue id_val = JS_NewUint32(ctx, aid);
+    JS_DefinePropertyValueStr(ctx, obj, "__cppsh_anim_id", JS_DupValue(ctx, id_val), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        obj,
+        "set",
+        JS_NewCFunctionData(ctx, &Impl::js_anim_value_set, 1, 0, 1, &id_val),
+        JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        obj,
+        "stop",
+        JS_NewCFunctionData(ctx, &Impl::js_anim_value_stop, 0, 0, 1, &id_val),
+        JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        obj,
+        "interpolate",
+        JS_NewCFunctionData(ctx, &Impl::js_anim_value_interpolate, 3, 0, 1, &id_val),
+        JS_PROP_C_W_E);
+    JS_FreeValue(ctx, id_val);
+    return obj;
+  }
+
+  static JSValue js_animated_timing(JSContext* ctx,
+                                    JSValueConst /*this_val*/,
+                                    int argc,
+                                    JSValueConst* argv) {
+    auto* self = from_ctx(ctx);
+    if (argc < 2 || !JS_IsObject(argv[0]) || !JS_IsObject(argv[1])) {
+      return JS_ThrowTypeError(ctx, "Animated.timing expects (animValue, config)");
+    }
+    JSValue id_v = JS_GetPropertyStr(ctx, argv[0], "__cppsh_anim_id");
+    uint32_t aid = 0;
+    if (!JS_IsNumber(id_v) || JS_ToUint32(ctx, &aid, id_v) != 0) {
+      JS_FreeValue(ctx, id_v);
+      return JS_ThrowTypeError(ctx, "invalid Animated.value");
+    }
+    JS_FreeValue(ctx, id_v);
+
+    AnimOpStartTiming op;
+    op.id = aid;
+    JSValue tv = JS_GetPropertyStr(ctx, argv[1], "toValue");
+    if (JS_IsNumber(tv)) JS_ToFloat64(ctx, &op.to_value, tv);
+    JS_FreeValue(ctx, tv);
+
+    JSValue dv = JS_GetPropertyStr(ctx, argv[1], "duration");
+    if (JS_IsNumber(dv)) JS_ToFloat64(ctx, &op.duration_ms, dv);
+    JS_FreeValue(ctx, dv);
+
+    JSValue ev = JS_GetPropertyStr(ctx, argv[1], "easing");
+    if (JS_IsString(ev)) {
+      std::string e = js_to_std_string(ctx, ev);
+      if (e == "linear") op.easing = EasingKind::Linear;
+      else if (e == "ease-in") op.easing = EasingKind::EaseIn;
+      else if (e == "ease-out") op.easing = EasingKind::EaseOut;
+      else op.easing = EasingKind::EaseInOut;
+    }
+    JS_FreeValue(ctx, ev);
+
+    self->ops.push_back(OpAnimation{op});
+    return JS_UNDEFINED;
+  }
+
+  static JSValue js_animated_spring(JSContext* ctx,
+                                    JSValueConst /*this_val*/,
+                                    int argc,
+                                    JSValueConst* argv) {
+    auto* self = from_ctx(ctx);
+    if (argc < 2 || !JS_IsObject(argv[0]) || !JS_IsObject(argv[1])) {
+      return JS_ThrowTypeError(ctx, "Animated.spring expects (animValue, config)");
+    }
+    JSValue id_v = JS_GetPropertyStr(ctx, argv[0], "__cppsh_anim_id");
+    uint32_t aid = 0;
+    if (!JS_IsNumber(id_v) || JS_ToUint32(ctx, &aid, id_v) != 0) {
+      JS_FreeValue(ctx, id_v);
+      return JS_ThrowTypeError(ctx, "invalid Animated.value");
+    }
+    JS_FreeValue(ctx, id_v);
+
+    AnimOpStartSpring op;
+    op.id = aid;
+    JSValue tv = JS_GetPropertyStr(ctx, argv[1], "toValue");
+    if (JS_IsNumber(tv)) JS_ToFloat64(ctx, &op.to_value, tv);
+    JS_FreeValue(ctx, tv);
+
+    JSValue sv = JS_GetPropertyStr(ctx, argv[1], "stiffness");
+    if (JS_IsNumber(sv)) JS_ToFloat64(ctx, &op.stiffness, sv);
+    JS_FreeValue(ctx, sv);
+
+    JSValue dv = JS_GetPropertyStr(ctx, argv[1], "damping");
+    if (JS_IsNumber(dv)) JS_ToFloat64(ctx, &op.damping, dv);
+    JS_FreeValue(ctx, dv);
+
+    JSValue mv = JS_GetPropertyStr(ctx, argv[1], "mass");
+    if (JS_IsNumber(mv)) JS_ToFloat64(ctx, &op.mass, mv);
+    JS_FreeValue(ctx, mv);
+
+    self->ops.push_back(OpAnimation{op});
+    return JS_UNDEFINED;
+  }
+
+  // ---- Native Virtualized List Component (pooled cell recycling, 0 allocations on scroll) ----
+  static JSValue js_list_component(JSContext* ctx,
+                                   JSValueConst /*this_val*/,
+                                   int argc,
+                                   JSValueConst* argv) {
+    auto* self = from_ctx(ctx);
+    if (argc < 1 || !JS_IsObject(argv[0])) {
+      return JS_ThrowTypeError(ctx, "List expects props object");
+    }
+    JSValueConst props = argv[0];
+
+    NodeId scroll_id = self->alloc_node_id();
+    self->node_tags[scroll_id] = Tag::Scroll;
+    self->ops.push_back(OpCreateElement{scroll_id, Tag::Scroll});
+
+    // Enable scroll events on the outer Scroll view so List tracks viewport & offset natively
+    self->event_masks[scroll_id].set(EventMask::kScroll, true);
+    self->ops.push_back(OpSetEventMask{scroll_id, self->event_masks[scroll_id]});
+
+    // Apply style / onScroll if passed on List
+    {
+      JSValue st_val = JS_GetPropertyStr(ctx, props, "style");
+      if (JS_IsObject(st_val) && !JS_IsNull(st_val)) {
+        self->apply_prop(scroll_id, "style", st_val);
+      }
+      JS_FreeValue(ctx, st_val);
+
+      JSValue on_scr = JS_GetPropertyStr(ctx, props, "onScroll");
+      if (JS_IsFunction(ctx, on_scr)) {
+        self->apply_prop(scroll_id, "onScroll", on_scr);
+      }
+      JS_FreeValue(ctx, on_scr);
+    }
+
+    NodeId spacer_id = self->alloc_node_id();
+    self->node_tags[spacer_id] = Tag::View;
+    self->ops.push_back(OpCreateElement{spacer_id, Tag::View});
+    self->ops.push_back(OpInsertChild{scroll_id, spacer_id, kInvalidNodeId});
+
+    auto state = std::make_unique<ListState>();
+    ListState* st = state.get();
+    st->scroll_id = scroll_id;
+    st->spacer_id = spacer_id;
+
+    // Extract reactive `data` getter (or static array)
+    {
+      JSPropertyDescriptor desc{};
+      JSAtom data_atom = JS_NewAtom(ctx, "data");
+      if (JS_GetOwnProperty(ctx, &desc, props, data_atom) > 0) {
+        if ((desc.flags & JS_PROP_GETSET) && JS_IsFunction(ctx, desc.getter)) {
+          st->data_accessor_handle = self->retain(desc.getter);
+        } else {
+          st->data_accessor_handle = self->retain(desc.value);
+        }
+        JS_FreeValue(ctx, desc.value);
+        JS_FreeValue(ctx, desc.getter);
+        JS_FreeValue(ctx, desc.setter);
+      }
+      JS_FreeAtom(ctx, data_atom);
+    }
+
+    // Extract renderItem (or children function)
+    {
+      JSValue rfn = JS_GetPropertyStr(ctx, props, "renderItem");
+      if (!JS_IsFunction(ctx, rfn)) {
+        JS_FreeValue(ctx, rfn);
+        rfn = JS_GetPropertyStr(ctx, props, "children");
+      }
+      if (JS_IsFunction(ctx, rfn)) {
+        st->render_fn_handle = self->retain(rfn);
+      }
+      JS_FreeValue(ctx, rfn);
+    }
+
+    // Extract itemHeight, overscan, estimatedViewportHeight
+    {
+      JSValue ih = JS_GetPropertyStr(ctx, props, "itemHeight");
+      if (JS_IsNumber(ih)) {
+        double v = 48.0;
+        JS_ToFloat64(ctx, &v, ih);
+        if (v > 1.0) st->item_height = static_cast<float>(v);
+      }
+      JS_FreeValue(ctx, ih);
+
+      JSValue os = JS_GetPropertyStr(ctx, props, "overscan");
+      if (JS_IsNumber(os)) {
+        int32_t v = 4;
+        JS_ToInt32(ctx, &v, os);
+        st->overscan = std::max(0, v);
+      }
+      JS_FreeValue(ctx, os);
+    }
+
+    double init_vh = 640.0;
+    {
+      JSValue evh = JS_GetPropertyStr(ctx, props, "estimatedViewportHeight");
+      if (JS_IsNumber(evh)) {
+        double v = 640.0;
+        JS_ToFloat64(ctx, &v, evh);
+        if (v > 0.0) init_vh = v;
+      }
+      JS_FreeValue(ctx, evh);
+    }
+
+    st->scroll_y_sig = self->graph.create_signal();
+    st->viewport_h_sig = self->graph.create_signal();
+    JSValue zero_v = JS_NewFloat64(ctx, 0.0);
+    JSValue vh_v = JS_NewFloat64(ctx, init_vh);
+    self->set_signal_val(st->scroll_y_sig, zero_v);
+    self->set_signal_val(st->viewport_h_sig, vh_v);
+    JS_FreeValue(ctx, zero_v);
+    JS_FreeValue(ctx, vh_v);
+
+    self->list_states.push_back(std::move(state));
+
+    self->graph.on_cleanup([self, st]() {
+      st->disposed = true;
+      for (auto& row : st->pool) {
+        self->dispose_each_row(row);
+      }
+      st->pool.clear();
+      st->mounted_row_nodes.clear();
+      self->graph.dispose_signal(st->scroll_y_sig);
+      self->graph.dispose_signal(st->viewport_h_sig);
+      self->release(st->data_accessor_handle);
+      self->release(st->render_fn_handle);
+    });
+
+    // Reactive windowing effect: tracks data(), scroll_y_sig, viewport_h_sig
+    self->graph.create_effect([self, st]() {
+      if (st->disposed || st->render_fn_handle == 0) return;
+
+      self->graph.track_signal(st->scroll_y_sig);
+      self->graph.track_signal(st->viewport_h_sig);
+
+      double scroll_y = 0.0;
+      double viewport_h = 640.0;
+      JS_ToFloat64(self->ctx, &scroll_y, self->get_signal_val(st->scroll_y_sig));
+      JS_ToFloat64(self->ctx, &viewport_h, self->get_signal_val(st->viewport_h_sig));
+
+      JSValueConst data_acc = self->get_retained(st->data_accessor_handle);
+      JSValue data_val = JS_IsFunction(self->ctx, data_acc)
+                             ? JS_Call(self->ctx, data_acc, JS_UNDEFINED, 0, nullptr)
+                             : JS_DupValue(self->ctx, data_acc);
+      if (JS_IsException(data_val)) {
+        std::string err = format_js_exception(self->ctx);
+        if (self->log_sink) self->log_sink("error", err);
+        JS_FreeValue(self->ctx, data_val);
+        return;
+      }
+
+      uint32_t total = 0;
+      if (JS_IsArray(data_val)) {
+        JSValue lv = JS_GetPropertyStr(self->ctx, data_val, "length");
+        JS_ToUint32(self->ctx, &total, lv);
+        JS_FreeValue(self->ctx, lv);
+      }
+
+      int first = static_cast<int>(std::floor(scroll_y / static_cast<double>(st->item_height))) -
+                  st->overscan;
+      if (first < 0) first = 0;
+      int visible =
+          static_cast<int>(std::ceil(viewport_h / static_cast<double>(st->item_height))) +
+          st->overscan * 2 + 1;
+      uint32_t start_idx = std::min(static_cast<uint32_t>(first), total);
+      uint32_t end_idx = std::min(start_idx + static_cast<uint32_t>(std::max(0, visible)), total);
+      uint32_t count = end_idx - start_idx;
+
+      // Update spacer padding so total content height == total * item_height
+      Style spacer_style;
+      spacer_style.padding.top = static_cast<float>(start_idx) * st->item_height;
+      spacer_style.padding.bottom = static_cast<float>(total - end_idx) * st->item_height;
+      self->ops.push_back(OpSetStyle{st->spacer_id, spacer_style});
+
+      // Shrink pool if needed
+      while (st->pool.size() > count) {
+        auto row = std::move(st->pool.back());
+        st->pool.pop_back();
+        if (row.result_handle != 0) {
+          NodeId nid = self->unwrap_node(self->get_retained(row.result_handle));
+          if (nid != kInvalidNodeId) {
+            self->ops.push_back(OpRemoveChild{st->spacer_id, nid});
+            std::erase(st->mounted_row_nodes, nid);
+          }
+        }
+        self->dispose_each_row(row);
+      }
+
+      // Update existing pooled rows in place (ZERO widget allocations!) and create new ones if pool grew
+      self->graph.batch([&]() {
+        for (uint32_t i = 0; i < count; ++i) {
+          uint32_t real_idx = start_idx + i;
+          JSValue item = JS_GetPropertyUint32(self->ctx, data_val, real_idx);
+          if (i < st->pool.size()) {
+            auto& row = st->pool[i];
+            if (!js_strict_equal(self->ctx, self->get_signal_val(row.item_sig), item)) {
+              self->set_signal_val(row.item_sig, item);
+              self->graph.notify_signal(row.item_sig);
+            }
+            JSValue idx_v = JS_NewUint32(self->ctx, real_idx);
+            if (!js_strict_equal(self->ctx, self->get_signal_val(row.index_sig), idx_v)) {
+              self->set_signal_val(row.index_sig, idx_v);
+              self->graph.notify_signal(row.index_sig);
+            }
+            JS_FreeValue(self->ctx, idx_v);
+          } else {
+            EachRow row;
+            row.owner = self->graph.create_child_owner(std::nullopt);
+            row.item_sig = self->graph.create_signal();
+            row.index_sig = self->graph.create_signal();
+            JSValue item_fn = self->make_signal_js(row.item_sig, item);
+            JSValue idx_v = JS_NewUint32(self->ctx, real_idx);
+            JSValue index_fn = self->make_signal_js(row.index_sig, idx_v);
+            JS_FreeValue(self->ctx, idx_v);
+
+            row.item_fn_handle = self->retain(item_fn);
+            row.index_fn_handle = self->retain(index_fn);
+
+            self->graph.run_with_owner(row.owner, [&]() {
+              JSValueConst rfn = self->get_retained(st->render_fn_handle);
+              JSValue args[2] = {item_fn, index_fn};
+              JSValue rendered = JS_Call(self->ctx, rfn, JS_UNDEFINED, 2, args);
+              if (!JS_IsException(rendered)) {
+                row.result_handle = self->retain(rendered);
+                NodeId nid = self->unwrap_node(rendered);
+                if (nid != kInvalidNodeId) {
+                  self->ops.push_back(OpInsertChild{st->spacer_id, nid, kInvalidNodeId});
+                  st->mounted_row_nodes.push_back(nid);
+                }
+              } else {
+                std::string err = format_js_exception(self->ctx);
+                if (self->log_sink) self->log_sink("error", err);
+              }
+              JS_FreeValue(self->ctx, rendered);
+            });
+
+            JS_FreeValue(self->ctx, item_fn);
+            JS_FreeValue(self->ctx, index_fn);
+            st->pool.push_back(std::move(row));
+          }
+          JS_FreeValue(self->ctx, item);
+        }
+      });
+
+      JS_FreeValue(self->ctx, data_val);
+    });
+
+    return self->wrap_node(scroll_id);
+  }
+
   // ---- Built-in ES Module initializers ----
   static int init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
     JS_SetModuleExport(ctx, m, "signal", JS_NewCFunction(ctx, &Impl::js_signal, "signal", 1));
@@ -1795,6 +2306,16 @@ struct JsRuntime::Impl {
 
     JS_SetModuleExport(ctx, m, "If", JS_NewCFunction(ctx, &Impl::js_if_component, "If", 1));
     JS_SetModuleExport(ctx, m, "Each", JS_NewCFunction(ctx, &Impl::js_each_component, "Each", 1));
+    JS_SetModuleExport(ctx, m, "List", JS_NewCFunction(ctx, &Impl::js_list_component, "List", 1));
+
+    JSValue animated = JS_NewObject(ctx);
+    JS_DefinePropertyValueStr(
+        ctx, animated, "value", JS_NewCFunction(ctx, &Impl::js_animated_value, "value", 1), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx, animated, "timing", JS_NewCFunction(ctx, &Impl::js_animated_timing, "timing", 2), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx, animated, "spring", JS_NewCFunction(ctx, &Impl::js_animated_spring, "spring", 2), JS_PROP_C_W_E);
+    JS_SetModuleExport(ctx, m, "Animated", animated);
 
     JSValue clipboard = JS_NewObject(ctx);
     JS_DefinePropertyValueStr(
@@ -1861,6 +2382,8 @@ struct JsRuntime::Impl {
                               "Image",
                               "Overlay",
                               "Native",
+                              "List",
+                              "Animated",
                               "Clipboard",
                               "If",
                               "Each"}) {
@@ -1992,6 +2515,7 @@ struct JsRuntime::Impl {
     }
     each_states.clear();
     cond_states.clear();
+    list_states.clear();
     timers.clear();
     pending_promises.clear();
 
@@ -2122,17 +2646,50 @@ JsEvalResult JsRuntime::dispatch_submit(NodeId node_id, std::string_view text) {
   return drain_jobs();
 }
 
-JsEvalResult JsRuntime::dispatch_scroll(NodeId node_id, Point offset) {
+JsEvalResult JsRuntime::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
+  // Drive native virtualized List directly in C++ (zero JS scroll handler overhead!)
+  impl_->graph.batch([&]() {
+    for (auto& ls : impl_->list_states) {
+      if (!ls->disposed && ls->scroll_id == node_id) {
+        JSValue sy = JS_NewFloat64(impl_->ctx, metrics.y);
+        if (!js_strict_equal(impl_->ctx, impl_->get_signal_val(ls->scroll_y_sig), sy)) {
+          impl_->set_signal_val(ls->scroll_y_sig, sy);
+          impl_->graph.notify_signal(ls->scroll_y_sig);
+        }
+        JS_FreeValue(impl_->ctx, sy);
+
+        if (metrics.viewport_height > 0.0f) {
+          JSValue vh = JS_NewFloat64(impl_->ctx, metrics.viewport_height);
+          if (!js_strict_equal(impl_->ctx, impl_->get_signal_val(ls->viewport_h_sig), vh)) {
+            impl_->set_signal_val(ls->viewport_h_sig, vh);
+            impl_->graph.notify_signal(ls->viewport_h_sig);
+          }
+          JS_FreeValue(impl_->ctx, vh);
+        }
+      }
+    }
+  });
+
   auto it = impl_->scroll_handlers.find(node_id);
-  if (it == impl_->scroll_handlers.end()) return JsEvalResult{true, {}};
+  if (it == impl_->scroll_handlers.end()) return drain_jobs();
   JSValueConst fn = impl_->get_retained(it->second);
-  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+  if (!JS_IsFunction(impl_->ctx, fn)) return drain_jobs();
 
   JSValue ev = JS_NewObject(impl_->ctx);
   JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, offset.x), JS_PROP_C_W_E);
+      impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, metrics.x), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, offset.y), JS_PROP_C_W_E);
+      impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, metrics.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(impl_->ctx,
+                            ev,
+                            "viewportWidth",
+                            JS_NewFloat64(impl_->ctx, metrics.viewport_width),
+                            JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(impl_->ctx,
+                            ev,
+                            "viewportHeight",
+                            JS_NewFloat64(impl_->ctx, metrics.viewport_height),
+                            JS_PROP_C_W_E);
 
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });

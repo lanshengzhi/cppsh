@@ -1,6 +1,7 @@
 add_library(cppsh_core STATIC
   src/types.cpp
   src/reactive.cpp
+  src/animation.cpp
   src/core.cpp
 )
 
