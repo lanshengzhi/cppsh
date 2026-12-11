@@ -443,3 +443,160 @@ mount(() => {
   CHECK(destroyed_old);
   CHECK(saw_v2);
 }
+
+TEST_CASE("HeadlessEngine: M3 NativeRegistry, Timers, fetch, Clipboard, Overlay, Multi-Window") {
+  auto registry = std::make_shared<NativeRegistry>();
+  registry->module("host/math")
+      .fn("add",
+          [](std::span<const NativeValue> args) -> NativeValue {
+            double a = args.size() > 0 ? args[0].as_number() : 0.0;
+            double b = args.size() > 1 ? args[1].as_number() : 0.0;
+            return NativeValue(a + b);
+          })
+      .async_fn("greet", [](std::span<const NativeValue> args, NativeAsyncCallback done) {
+        std::string who = args.empty() ? "world" : args[0].as_string();
+        done(NativeAsyncResult::resolve(NativeValue("hello " + who)));
+      });
+
+  HeadlessEngine::Options opts;
+  opts.registry = registry;
+  opts.initial_viewport = Size{500.0f, 400.0f};
+  opts.http_transport = [](const HttpRequest& req) -> HttpResponse {
+    HttpResponse resp;
+    if (req.url == "https://mock.local/data") {
+      resp.ok = true;
+      resp.status = 200;
+      resp.status_text = "OK";
+      resp.body = R"({"answer":42})";
+    } else {
+      resp.error = "network unreachable";
+    }
+    return resp;
+  };
+
+  constexpr const char* kM3Bundle = R"js(
+import { mount, signal, Clipboard } from "cppsh";
+import { Window } from "cppsh/desktop";
+import { element, prop, bindProp, append, insert, component, cond } from "cppsh:rt";
+import { add, greet } from "host/math";
+
+const sum = signal(add(19, 23));
+const asyncMsg = signal("pending");
+const ticks = signal(0);
+const sliderVal = signal(10);
+const showOverlay = signal(true);
+const showSecWin = signal(true);
+const fetchVal = signal(0);
+const clipVal = signal("");
+
+greet("cppsh").then((s) => asyncMsg.set(s));
+fetch("https://mock.local/data").then((r) => r.json()).then((d) => fetchVal.set(d.answer));
+Clipboard.writeText("copied-text").then(() => Clipboard.readText()).then((t) => clipVal.set(t));
+
+const tid = setInterval(() => {
+  ticks.update((x) => x + 1);
+  if (ticks() >= 3) clearInterval(tid);
+}, 100);
+
+mount(() => component(Window, {
+  id: "main",
+  title: "Primary",
+  children: () => {
+    const root = element("view");
+    prop(root, "style", { flex: 1 });
+
+    const summary = element("text");
+    insert(summary, () => `${sum()}|${asyncMsg()}|${ticks()}|${sliderVal()}|${fetchVal()}|${clipVal()}`);
+    append(root, summary);
+
+    const nativeSlider = element("native");
+    prop(nativeSlider, "component", "NativeScale");
+    bindProp(nativeSlider, "props", () => ({ value: sliderVal() }));
+    prop(nativeSlider, "onNativeEvent", (ev) => sliderVal.set(ev.value));
+    append(root, nativeSlider);
+
+    insert(root, cond(() => showOverlay(), () => {
+      const ov = element("overlay");
+      prop(ov, "modal", true);
+      prop(ov, "onDismiss", () => showOverlay.set(false));
+      return ov;
+    }));
+
+    insert(root, cond(() => showSecWin(), () => component(Window, {
+      id: "sec",
+      title: "Secondary",
+      width: 300,
+      height: 200,
+      onClose: () => showSecWin.set(false),
+    })));
+
+    return root;
+  }
+}));
+)js";
+
+  HeadlessEngine engine(std::move(opts));
+  auto init = engine.load_module(kM3Bundle, "m3.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId summary_id = kInvalidNodeId;
+  NodeId native_id = kInvalidNodeId;
+  NodeId overlay_id = kInvalidNodeId;
+  NodeId sec_win_id = kInvalidNodeId;
+
+  for (const auto& item : init.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      summary_id = tl->id;
+    }
+    if (auto* np = std::get_if<MountSetNativeProps>(&item)) {
+      native_id = np->id;
+      CHECK(np->props.component == "NativeScale");
+      CHECK(np->props.props.at("value").as_number() == doctest::Approx(10.0));
+    }
+    if (auto* ov = std::get_if<MountSetOverlayProps>(&item)) {
+      overlay_id = ov->id;
+    }
+    if (auto* wp = std::get_if<MountSetWindowProps>(&item)) {
+      if (!wp->props.is_primary) {
+        sec_win_id = wp->id;
+        CHECK(wp->props.title == "Secondary");
+      }
+    }
+  }
+
+  REQUIRE(summary_id != kInvalidNodeId);
+  REQUIRE(native_id != kInvalidNodeId);
+  REQUIRE(overlay_id != kInvalidNodeId);
+  REQUIRE(sec_win_id != kInvalidNodeId);
+
+  // Sync C++ add, async C++ greet, mock fetch, and Clipboard all resolved!
+  CHECK(engine.core().node_plain_text(summary_id) == "42|hello cppsh|0|10|42|copied-text");
+  CHECK(engine.clipboard_text() == "copied-text");
+
+  // Overlay gets full viewport frame; secondary window gets its 300x200 frame
+  CHECK(engine.core().node_frame(overlay_id)->width == doctest::Approx(500.0f));
+  CHECK(engine.core().node_frame(overlay_id)->height == doctest::Approx(400.0f));
+  CHECK(engine.core().node_frame(sec_win_id)->width == doctest::Approx(300.0f));
+  CHECK(engine.core().node_frame(sec_win_id)->height == doctest::Approx(200.0f));
+
+  // Advance timers 500ms -> interval fires 3 times then clears itself!
+  auto t_time = engine.advance_time(500);
+  REQUIRE(t_time.js.ok);
+  CHECK(engine.core().node_plain_text(summary_id) == "42|hello cppsh|3|10|42|copied-text");
+
+  // Native widget event updates JS signal
+  NativeValue::Object ev;
+  ev["value"] = 77;
+  auto t_nat = engine.dispatch_native_event(native_id, NativeValue(std::move(ev)));
+  REQUIRE(t_nat.js.ok);
+  CHECK(engine.core().node_plain_text(summary_id) == "42|hello cppsh|3|77|42|copied-text");
+
+  // Dismiss overlay & close secondary window -> both unmount cleanly
+  auto t_dis = engine.dispatch_dismiss(overlay_id);
+  REQUIRE(t_dis.js.ok);
+  CHECK_FALSE(engine.core().node_exists(overlay_id));
+
+  auto t_cls = engine.dispatch_close(sec_win_id);
+  REQUIRE(t_cls.js.ok);
+  CHECK_FALSE(engine.core().node_exists(sec_win_id));
+}

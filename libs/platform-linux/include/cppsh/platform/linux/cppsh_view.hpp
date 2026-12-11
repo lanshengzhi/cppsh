@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cppsh/core/extension.hpp"
 #include "cppsh/core/mount.hpp"
 #include "cppsh/core/types.hpp"
 
@@ -8,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 G_BEGIN_DECLS
 
@@ -23,6 +25,7 @@ struct ViewEventCallbacks {
   std::function<void(NodeId, std::string)> on_change_text;
   std::function<void(NodeId, std::string)> on_submit;
   std::function<void(NodeId, Point)> on_scroll;
+  std::function<void(NodeId)> on_dismiss;
 };
 
 CppshView* cppsh_view_new(NodeId id, ViewKind kind);
@@ -34,9 +37,18 @@ void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
 void cppsh_view_set_input_props(CppshView* self, InputProps props);
 void cppsh_view_set_image_props(CppshView* self, ImageProps props);
+void cppsh_view_set_overlay_props(CppshView* self, OverlayProps props);
+void cppsh_view_attach_native_widget(
+    CppshView* self,
+    GtkWidget* native_widget,
+    std::function<void(const std::unordered_map<std::string, NativeValue>&)> on_props);
+void cppsh_view_update_native_props(CppshView* self,
+                                    const std::unordered_map<std::string, NativeValue>& props);
 void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbacks callbacks);
 void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> on_resize);
 
 [[nodiscard]] NodeId cppsh_view_get_node_id(CppshView* self);
+[[nodiscard]] ViewKind cppsh_view_get_kind(CppshView* self);
+[[nodiscard]] bool cppsh_view_has_native_widget(CppshView* self);
 
 }  // namespace cppsh::linux_platform

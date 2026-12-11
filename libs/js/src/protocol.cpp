@@ -278,4 +278,87 @@ Style decode_style_object(JSContext* ctx, JSValueConst obj) {
   return s;
 }
 
+NativeValue js_to_native_value(JSContext* ctx, JSValueConst val, int depth) {
+  if (depth > 16 || JS_IsNull(val) || JS_IsUndefined(val)) {
+    return NativeValue(nullptr);
+  }
+  if (JS_IsBool(val)) {
+    return NativeValue(JS_ToBool(ctx, val) > 0);
+  }
+  if (JS_IsNumber(val)) {
+    double d = 0.0;
+    JS_ToFloat64(ctx, &d, val);
+    return NativeValue(d);
+  }
+  if (JS_IsString(val)) {
+    size_t len = 0;
+    const char* s = JS_ToCStringLen(ctx, &len, val);
+    if (!s) return NativeValue(std::string{});
+    std::string out(s, len);
+    JS_FreeCString(ctx, s);
+    return NativeValue(std::move(out));
+  }
+  if (JS_IsArray(val)) {
+    NativeValue::Array arr;
+    JSValue lv = JS_GetPropertyStr(ctx, val, "length");
+    uint32_t len = 0;
+    JS_ToUint32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    arr.reserve(len);
+    for (uint32_t i = 0; i < len; ++i) {
+      JSValue item = JS_GetPropertyUint32(ctx, val, i);
+      arr.push_back(js_to_native_value(ctx, item, depth + 1));
+      JS_FreeValue(ctx, item);
+    }
+    return NativeValue(std::move(arr));
+  }
+  if (JS_IsObject(val)) {
+    NativeValue::Object obj;
+    JSPropertyEnum* props = nullptr;
+    uint32_t count = 0;
+    if (JS_GetOwnPropertyNames(
+            ctx, &props, &count, val, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+      for (uint32_t i = 0; i < count; ++i) {
+        const char* k = JS_AtomToCString(ctx, props[i].atom);
+        std::string key = k ? k : "";
+        JS_FreeCString(ctx, k);
+        JSValue prop_val = JS_GetProperty(ctx, val, props[i].atom);
+        obj.emplace(std::move(key), js_to_native_value(ctx, prop_val, depth + 1));
+        JS_FreeValue(ctx, prop_val);
+        JS_FreeAtom(ctx, props[i].atom);
+      }
+      js_free(ctx, props);
+    }
+    return NativeValue(std::move(obj));
+  }
+  return NativeValue(nullptr);
+}
+
+JSValue native_value_to_js(JSContext* ctx, const NativeValue& val) {
+  if (val.is_null()) return JS_NULL;
+  if (val.is_bool()) return JS_NewBool(ctx, val.as_bool() ? 1 : 0);
+  if (val.is_number()) return JS_NewFloat64(ctx, val.as_number());
+  if (val.is_string()) {
+    const auto& s = val.as_string();
+    return JS_NewStringLen(ctx, s.data(), s.size());
+  }
+  if (val.is_array()) {
+    const auto& arr = val.as_array();
+    JSValue out = JS_NewArray(ctx);
+    for (uint32_t i = 0; i < arr.size(); ++i) {
+      JS_SetPropertyUint32(ctx, out, i, native_value_to_js(ctx, arr[i]));
+    }
+    return out;
+  }
+  if (val.is_object()) {
+    const auto& obj = val.as_object();
+    JSValue out = JS_NewObject(ctx);
+    for (const auto& [k, v] : obj) {
+      JS_SetPropertyStr(ctx, out, k.c_str(), native_value_to_js(ctx, v));
+    }
+    return out;
+  }
+  return JS_UNDEFINED;
+}
+
 }  // namespace cppsh::detail

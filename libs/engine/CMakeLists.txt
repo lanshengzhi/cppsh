@@ -1,4 +1,5 @@
 add_library(cppsh_engine STATIC
+  src/http_curl.cpp
   src/engine.cpp
 )
 
@@ -13,4 +14,6 @@ target_link_libraries(cppsh_engine
     cppsh::core
     cppsh::js
     cppsh_project_options
+  PRIVATE
+    PkgConfig::CURL
 )

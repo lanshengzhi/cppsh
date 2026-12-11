@@ -36,6 +36,13 @@ struct CppshViewData {
   std::string loaded_image_source;
   GdkTexture* texture = nullptr;
 
+  // Overlay
+  cppsh::OverlayProps overlay_props;
+
+  // Native hosted GTK widget
+  GtkWidget* native_widget = nullptr;
+  std::function<void(const std::unordered_map<std::string, cppsh::NativeValue>&)> on_native_props;
+
   // Gestures & Resize
   GtkGesture* click_gesture = nullptr;
   std::function<void(cppsh::Size)> on_resize;
@@ -137,6 +144,11 @@ static void cppsh_view_size_allocate(GtkWidget* widget, int width, int height, i
     return;
   }
 
+  if (d->kind == cppsh::ViewKind::Native && d->native_widget) {
+    gtk_widget_allocate(d->native_widget, std::max(0, width), std::max(0, height), -1, nullptr);
+    return;
+  }
+
   float sx = 0.0f;
   float sy = 0.0f;
   if (d->kind == cppsh::ViewKind::Scroll) {
@@ -175,6 +187,14 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
   }
 
   graphene_rect_t rect{{0.0f, 0.0f}, {w, h}};
+
+  // Overlay modal backdrop
+  if (d->kind == cppsh::ViewKind::Overlay && d->overlay_props.modal &&
+      !d->overlay_props.backdrop_color.is_transparent() && w > 0.0f && h > 0.0f) {
+    const auto& bc = d->overlay_props.backdrop_color;
+    GdkRGBA rgba{bc.r, bc.g, bc.b, bc.a};
+    gtk_snapshot_append_color(snapshot, &rgba, &rect);
+  }
 
   if (!s.background_color.is_transparent() && w > 0.0f && h > 0.0f) {
     GdkRGBA bg{s.background_color.r, s.background_color.g, s.background_color.b,
@@ -256,7 +276,6 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     gtk_widget_snapshot_child(widget, child, snapshot);
   }
 
-  // Subtle overlay scrollbar indicator for Scroll views when content overflows
   if (d->kind == cppsh::ViewKind::Scroll && d->scroll_config.shows_indicator && w > 0.0f &&
       h > 0.0f) {
     if (!d->scroll_config.horizontal && d->scroll_content_size.height > h + 1.0f) {
@@ -295,6 +314,7 @@ static void cppsh_view_dispose(GObject* object) {
   auto* self = CPPSH_VIEW(object);
   if (self->data) {
     self->data->input_widget = nullptr;
+    self->data->native_widget = nullptr;
   }
   GtkWidget* widget = GTK_WIDGET(object);
   while (GtkWidget* child = gtk_widget_get_first_child(widget)) {
@@ -347,6 +367,30 @@ static void on_click_released(GtkGestureClick* /*gesture*/,
   int h = gtk_widget_get_height(GTK_WIDGET(self));
   if (x >= 0.0 && y >= 0.0 && x <= static_cast<double>(w) && y <= static_cast<double>(h)) {
     self->data->callbacks.on_press(self->data->node_id);
+  }
+}
+
+static void on_overlay_backdrop_click(GtkGestureClick* /*gesture*/,
+                                      int /*n_press*/,
+                                      double x,
+                                      double y,
+                                      gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || d->kind != cppsh::ViewKind::Overlay || !d->overlay_props.dismiss_on_outside_press) {
+    return;
+  }
+  // Dismiss only if click fell outside every direct child of the overlay
+  for (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(self)); child != nullptr;
+       child = gtk_widget_get_next_sibling(child)) {
+    if (!CPPSH_IS_VIEW(child)) continue;
+    const auto& f = CPPSH_VIEW(child)->data->frame;
+    if (x >= f.x && x <= f.x + f.width && y >= f.y && y <= f.y + f.height) {
+      return;
+    }
+  }
+  if (d->callbacks.on_dismiss) {
+    d->callbacks.on_dismiss(d->node_id);
   }
 }
 
@@ -433,6 +477,11 @@ CppshView* cppsh_view_new(NodeId id, ViewKind kind) {
     g_signal_connect(entry, "changed", G_CALLBACK(on_input_changed), self);
     g_signal_connect(entry, "activate", G_CALLBACK(on_input_activate), self);
     self->data->input_widget = entry;
+  } else if (kind == ViewKind::Overlay) {
+    GtkGesture* gesture = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_PRIMARY);
+    g_signal_connect(gesture, "released", G_CALLBACK(on_overlay_backdrop_click), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(gesture));
   }
 
   return self;
@@ -501,7 +550,6 @@ void cppsh_view_set_input_props(CppshView* self, InputProps props) {
   gtk_editable_set_editable(editable, d->input_props.editable ? TRUE : FALSE);
   gtk_text_set_visibility(text, d->input_props.secure_text_entry ? FALSE : TRUE);
 
-  // Apply font size, weight, and foreground color natively via PangoAttrList
   PangoAttrList* attrs = pango_attr_list_new();
   pango_attr_list_insert(
       attrs,
@@ -545,6 +593,38 @@ void cppsh_view_set_image_props(CppshView* self, ImageProps props) {
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
+void cppsh_view_set_overlay_props(CppshView* self, OverlayProps props) {
+  if (!self || !self->data) return;
+  self->data->overlay_props = props;
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_attach_native_widget(
+    CppshView* self,
+    GtkWidget* native_widget,
+    std::function<void(const std::unordered_map<std::string, NativeValue>&)> on_props) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  if (d->native_widget) {
+    gtk_widget_unparent(d->native_widget);
+    d->native_widget = nullptr;
+  }
+  d->native_widget = native_widget;
+  d->on_native_props = std::move(on_props);
+  if (d->native_widget) {
+    gtk_widget_set_parent(d->native_widget, GTK_WIDGET(self));
+    gtk_widget_queue_allocate(GTK_WIDGET(self));
+  }
+}
+
+void cppsh_view_update_native_props(CppshView* self,
+                                    const std::unordered_map<std::string, NativeValue>& props) {
+  if (!self || !self->data) return;
+  if (self->data->on_native_props) {
+    self->data->on_native_props(props);
+  }
+}
+
 void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbacks callbacks) {
   if (!self || !self->data) return;
   auto* d = self->data;
@@ -577,6 +657,16 @@ void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> o
 NodeId cppsh_view_get_node_id(CppshView* self) {
   if (!self || !self->data) return kInvalidNodeId;
   return self->data->node_id;
+}
+
+ViewKind cppsh_view_get_kind(CppshView* self) {
+  if (!self || !self->data) return ViewKind::View;
+  return self->data->kind;
+}
+
+bool cppsh_view_has_native_widget(CppshView* self) {
+  if (!self || !self->data) return false;
+  return self->data->native_widget != nullptr;
 }
 
 }  // namespace cppsh::linux_platform

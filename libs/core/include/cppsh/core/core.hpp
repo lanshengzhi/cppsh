@@ -27,6 +27,7 @@ class Core {
   Core& operator=(const Core&) = delete;
 
   void set_viewport(Size size);
+  void set_window_size(NodeId window_id, Size size);
   [[nodiscard]] Size viewport() const noexcept { return viewport_; }
 
   void apply(std::span<const Op> ops);
@@ -69,10 +70,14 @@ class Core {
     ScrollConfig scroll_config;
     InputProps input_props;
     ImageProps image_props;
+    OverlayProps overlay_props;
+    WindowProps window_props;
+    NativeProps native_props;
+    std::optional<Size> runtime_window_size;
 
     // Yoga layout node (null for TextFragment and inline nested <Text>)
     YGNode* yg_node = nullptr;
-    // Scroll content container Yoga node (Tag::Scroll only)
+    // Detached layout root Yoga node (Tag::Scroll, Tag::Overlay, secondary Tag::Window)
     YGNode* content_yg_node = nullptr;
 
     // Text caching (only for root <Text> elements)
@@ -87,6 +92,9 @@ class Core {
     bool scroll_config_dirty = false;
     bool input_props_dirty = false;
     bool image_props_dirty = false;
+    bool overlay_props_dirty = false;
+    bool window_props_dirty = false;
+    bool native_props_dirty = false;
     bool children_dirty = false;
 
     Bounds last_frame;
@@ -100,6 +108,12 @@ class Core {
     bool has_last_input_props = false;
     ImageProps last_image_props;
     bool has_last_image_props = false;
+    OverlayProps last_overlay_props;
+    bool has_last_overlay_props = false;
+    WindowProps last_window_props;
+    bool has_last_window_props = false;
+    NativeProps last_native_props;
+    bool has_last_native_props = false;
     std::shared_ptr<const PreparedText> last_prepared_text;
     std::vector<NodeId> mounted_children;
   };
@@ -123,7 +137,7 @@ class Core {
   YGNode* child_yoga_container(Node& parent) noexcept;
   void rebuild_root_text(Node& root_text);
   void collect_text_spans(NodeId id, const TextStyle& inherited, std::vector<TextSpan>& out) const;
-  void layout_scroll_subtrees_recursive(NodeId id);
+  void layout_detached_subtrees_recursive(NodeId id, Size active_viewport);
 
   void sync_mount_recursive(NodeId id, MountBatch& batch);
 

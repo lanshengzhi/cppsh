@@ -1,10 +1,13 @@
 #pragma once
 
 #include "cppsh/core/core.hpp"
+#include "cppsh/core/extension.hpp"
 #include "cppsh/core/mount.hpp"
 #include "cppsh/core/text.hpp"
 #include "cppsh/js/runtime.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -14,6 +17,7 @@
 #include <string_view>
 #include <thread>
 #include <variant>
+#include <vector>
 
 namespace cppsh {
 
@@ -22,33 +26,71 @@ struct TurnResult {
   MountBatch batch;
 };
 
+using HttpTransport = std::function<HttpResponse(const HttpRequest&)>;
+
+struct ClipboardBackend {
+  std::function<void(std::string text, std::function<void(NativeAsyncResult)> done)> write_text;
+  std::function<void(std::function<void(NativeAsyncResult)> done)> read_text;
+};
+
 // Synchronous single-threaded engine for deterministic testing and tracing.
 class HeadlessEngine {
  public:
+  struct Options {
+    std::shared_ptr<TextEngine> text_engine;
+    std::shared_ptr<const NativeRegistry> registry;
+    Size initial_viewport{480.0f, 640.0f};
+    HttpTransport http_transport;  // Optional mock transport for offline tests
+  };
+
   explicit HeadlessEngine(std::shared_ptr<TextEngine> text_engine = nullptr,
                           Size initial_viewport = Size{480.0f, 640.0f});
+  explicit HeadlessEngine(Options options);
 
   TurnResult load_module(std::string_view source, std::string_view filename = "app.js");
-  // Hot-reloads the app atomically; on JS error, keeps the existing UI intact.
   TurnResult reload_module(std::string_view source, std::string_view filename = "app.js");
 
   TurnResult dispatch_press(NodeId node_id);
   TurnResult dispatch_change_text(NodeId node_id, std::string_view text);
   TurnResult dispatch_submit(NodeId node_id, std::string_view text);
   TurnResult dispatch_scroll(NodeId node_id, Point offset);
+  TurnResult dispatch_dismiss(NodeId node_id);
+  TurnResult dispatch_close(NodeId node_id);
+  TurnResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
+  TurnResult dispatch_key_down(NodeId node_id, const KeyEvent& key_event);
+
   MountBatch resize(Size size);
+  MountBatch resize_window(NodeId window_id, Size size);
+
+  // Advances virtual clock by `ms` milliseconds and fires all due timers in order.
+  TurnResult advance_time(uint64_t ms);
 
   [[nodiscard]] Core& core() noexcept { return core_; }
   [[nodiscard]] const Core& core() const noexcept { return core_; }
   [[nodiscard]] JsRuntime& js() noexcept { return *js_; }
+  [[nodiscard]] const std::string& clipboard_text() const noexcept { return clipboard_text_; }
 
  private:
+  struct ScheduledTimer {
+    uint32_t id = 0;
+    uint64_t due_ms = 0;
+    uint64_t interval_ms = 0;
+    bool repeat = false;
+  };
+
+  JsHostServices make_services();
+
   Core core_;
+  std::shared_ptr<const NativeRegistry> registry_;
+  HttpTransport http_transport_;
+  std::string clipboard_text_;
+  uint64_t now_ms_ = 0;
+  std::vector<ScheduledTimer> timers_;
   std::unique_ptr<JsRuntime> js_;
 };
 
-// Asynchronous dual-thread engine: owns QuickJS + Core + TextEngine on a dedicated thread
-// and delivers immutable MountBatches to the platform main thread.
+// Asynchronous dual-thread engine: owns QuickJS + Core + TextEngine + Timer scheduler
+// on a dedicated thread and delivers immutable MountBatches to the platform main thread.
 class Engine {
  public:
   using TextEngineFactory = std::function<std::shared_ptr<TextEngine>()>;
@@ -59,6 +101,9 @@ class Engine {
   struct Config {
     Size initial_viewport{480.0f, 640.0f};
     TextEngineFactory text_engine_factory;
+    std::shared_ptr<const NativeRegistry> registry;
+    HttpTransport http_transport;  // Optional override; defaults to libcurl
+    ClipboardBackend clipboard;    // Optional platform clipboard backend
     MountSink on_mount;
     ErrorSink on_error;
     ErrorClearSink on_error_clear;
@@ -76,10 +121,25 @@ class Engine {
   void dispatch_change_text(NodeId node_id, std::string text);
   void dispatch_submit(NodeId node_id, std::string text);
   void dispatch_scroll(NodeId node_id, Point offset);
+  void dispatch_dismiss(NodeId node_id);
+  void dispatch_close(NodeId node_id);
+  void dispatch_native_event(NodeId node_id, NativeValue payload);
+  void dispatch_key_down(NodeId node_id, KeyEvent key_event);
   void resize(Size size);
+  void resize_window(NodeId window_id, Size size);
   void stop();
 
  private:
+  using Clock = std::chrono::steady_clock;
+
+  struct LiveTimer {
+    uint32_t id = 0;
+    uint64_t generation = 0;
+    Clock::time_point due;
+    std::chrono::milliseconds interval{0};
+    bool repeat = false;
+  };
+
   struct CmdLoad {
     std::string source;
     std::string filename;
@@ -100,22 +160,70 @@ class Engine {
     NodeId node_id = kInvalidNodeId;
     Point offset;
   };
+  struct CmdDismiss {
+    NodeId node_id = kInvalidNodeId;
+  };
+  struct CmdClose {
+    NodeId node_id = kInvalidNodeId;
+  };
+  struct CmdNativeEvent {
+    NodeId node_id = kInvalidNodeId;
+    NativeValue payload;
+  };
+  struct CmdKeyDown {
+    NodeId node_id = kInvalidNodeId;
+    KeyEvent key_event;
+  };
   struct CmdResize {
+    NodeId window_id = kRootNodeId;
     Size size;
+  };
+  struct CmdSettlePromise {
+    uint64_t generation = 0;
+    uint64_t promise_id = 0;
+    NativeAsyncResult result;
+  };
+  struct CmdSettleFetch {
+    uint64_t generation = 0;
+    uint64_t promise_id = 0;
+    HttpResponse response;
   };
   struct CmdStop {};
 
-  using Command =
-      std::variant<CmdLoad, CmdPress, CmdChangeText, CmdSubmit, CmdScroll, CmdResize, CmdStop>;
+  using Command = std::variant<CmdLoad,
+                               CmdPress,
+                               CmdChangeText,
+                               CmdSubmit,
+                               CmdScroll,
+                               CmdDismiss,
+                               CmdClose,
+                               CmdNativeEvent,
+                               CmdKeyDown,
+                               CmdResize,
+                               CmdSettlePromise,
+                               CmdSettleFetch,
+                               CmdStop>;
+
+  struct SharedInbox {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Command> queue;
+    bool stopped = false;
+
+    void push(Command cmd) {
+      {
+        std::lock_guard lock(mu);
+        if (stopped) return;
+        queue.push_back(std::move(cmd));
+      }
+      cv.notify_one();
+    }
+  };
 
   void thread_main();
-  void enqueue(Command cmd);
 
   Config config_;
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::deque<Command> queue_;
-  bool stopped_ = false;
+  std::shared_ptr<SharedInbox> inbox_;
   std::thread worker_;
 };
 

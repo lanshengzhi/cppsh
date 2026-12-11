@@ -109,22 +109,75 @@ declare module "cppsh" {
     resizeMode?: "cover" | "contain" | "stretch" | "center";
   }
 
+  export interface OverlayProps {
+    style?: Style;
+    modal?: boolean;
+    dismissOnOutsidePress?: boolean;
+    backdropColor?: string;
+    onDismiss?: () => void;
+    children?: JSX.Children;
+  }
+
+  export interface NativeProps {
+    component: string;
+    props?: Record<string, unknown>;
+    style?: Style;
+    onNativeEvent?: (event: Record<string, unknown>) => void;
+  }
+
+  export const Clipboard: {
+    writeText(text: string): Promise<void>;
+    readText(): Promise<string>;
+  };
+
   export function View(props: ViewProps): JSX.Element;
   export function Text(props: TextProps): JSX.Element;
   export function Scroll(props: ScrollProps): JSX.Element;
   export function Input(props: InputProps): JSX.Element;
   export function Image(props: ImageProps): JSX.Element;
+  export function Overlay(props: OverlayProps): JSX.Element;
+  export function Native(props: NativeProps): JSX.Element;
 }
 
 declare module "cppsh/desktop" {
+  export interface KeyEvent {
+    key: string;
+    ctrl: boolean;
+    shift: boolean;
+    alt: boolean;
+    meta: boolean;
+  }
+
   export interface WindowProps {
     id?: string;
     title?: string;
+    width?: number;
+    height?: number;
+    onClose?: () => void;
+    onKeyDown?: (event: KeyEvent) => void;
     children?: (() => JSX.Element) | JSX.Children;
   }
 
   export function Window(props: WindowProps): JSX.Element;
 }
+
+interface FetchResponse {
+  ok: boolean;
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  text(): Promise<string>;
+  json<T = unknown>(): Promise<T>;
+}
+
+declare function fetch(
+  url: string,
+  init?: { method?: string; headers?: Record<string, string>; body?: string }
+): Promise<FetchResponse>;
+declare function setTimeout(fn: () => void, ms?: number): number;
+declare function clearTimeout(id: number): void;
+declare function setInterval(fn: () => void, ms?: number): number;
+declare function clearInterval(id: number): void;
 
 declare namespace JSX {
   type Element = unknown;

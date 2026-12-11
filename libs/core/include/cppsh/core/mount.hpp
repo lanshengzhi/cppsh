@@ -19,6 +19,9 @@ enum class ViewKind : uint8_t {
   Scroll = 2,
   Input = 3,
   Image = 4,
+  Overlay = 5,
+  Window = 6,
+  Native = 7,
 };
 
 struct MountCreateView {
@@ -81,6 +84,21 @@ struct MountSetImageProps {
   ImageProps props;
 };
 
+struct MountSetOverlayProps {
+  NodeId id = kInvalidNodeId;
+  OverlayProps props;
+};
+
+struct MountSetWindowProps {
+  NodeId id = kInvalidNodeId;
+  WindowProps props;
+};
+
+struct MountSetNativeProps {
+  NodeId id = kInvalidNodeId;
+  NativeProps props;
+};
+
 struct MountSetWindowTitle {
   std::string title;
 };
@@ -97,6 +115,9 @@ using MountItem = std::variant<MountCreateView,
                                MountSetScrollContentSize,
                                MountSetInputProps,
                                MountSetImageProps,
+                               MountSetOverlayProps,
+                               MountSetWindowProps,
+                               MountSetNativeProps,
                                MountSetWindowTitle>;
 
 struct MountBatch {

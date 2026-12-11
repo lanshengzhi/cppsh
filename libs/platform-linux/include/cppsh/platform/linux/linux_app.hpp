@@ -1,10 +1,59 @@
 #pragma once
 
+#include "cppsh/core/extension.hpp"
 #include "cppsh/core/types.hpp"
 
+#include <gtk/gtk.h>
+
+#include <functional>
+#include <memory>
 #include <string>
+#include <unordered_map>
 
 namespace cppsh::linux_platform {
+
+// Result returned by a host-registered native GTK widget factory.
+struct NativeWidgetHost {
+  GtkWidget* widget = nullptr;
+  std::function<void(const std::unordered_map<std::string, NativeValue>&)> on_props;
+};
+
+using NativeWidgetFactory = std::function<NativeWidgetHost(
+    NodeId node_id, std::function<void(NativeValue)> emit_event)>;
+
+// Embeddable GTK 4 surface running a dual-thread cppsh Engine.
+// Host C++ apps can embed `surface.widget()` inside any GtkBox / GtkPaned / GtkWindow
+// and expose custom C++ modules & native GTK widgets to TSX.
+class CppshSurface {
+ public:
+  struct Options {
+    Size initial_viewport{480.0f, 680.0f};
+    std::shared_ptr<const NativeRegistry> registry;
+    std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
+    std::string watch_path;
+    std::function<void(std::string)> on_title_change;
+  };
+
+  explicit CppshSurface(Options options,
+                        GtkApplication* app = nullptr,
+                        GtkWindow* primary_window = nullptr);
+  ~CppshSurface();
+
+  CppshSurface(const CppshSurface&) = delete;
+  CppshSurface& operator=(const CppshSurface&) = delete;
+
+  // Returns the root GTK widget (GtkOverlay) to embed in a window or parent container.
+  [[nodiscard]] GtkWidget* widget() const noexcept;
+
+  void load_module(std::string source, std::string filename = "app.js");
+  void reload_module(std::string source, std::string filename = "app.js");
+  void reload_from_disk();
+  void shutdown();
+
+ private:
+  struct State;
+  std::shared_ptr<State> state_;
+};
 
 struct LinuxAppOptions {
   std::string app_id = "dev.cppsh.host";
@@ -13,12 +62,13 @@ struct LinuxAppOptions {
   int height = 680;
   std::string module_source;
   std::string module_filename = "app.js";
-  // If non-empty, watches this file with GFileMonitor (inotify) and hot-reloads on change.
   std::string watch_path;
+  std::shared_ptr<const NativeRegistry> registry;
+  std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
   int exit_after_ms = 0;  // >0: auto-close window after N ms (useful for smoke testing)
 };
 
-// Runs a GTK 4 application window backed by a dual-thread cppsh Engine.
+// Runs a standalone GTK 4 application window backed by a CppshSurface.
 int run_linux_app(const LinuxAppOptions& options);
 
 }  // namespace cppsh::linux_platform

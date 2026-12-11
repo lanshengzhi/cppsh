@@ -91,12 +91,31 @@ struct JsRuntime::Impl {
     bool disposed = false;
   };
 
+  struct TimerEntry {
+    uint32_t fn_handle = 0;
+    bool repeat = false;
+  };
+
+  struct PendingPromise {
+    uint32_t resolve_handle = 0;
+    uint32_t reject_handle = 0;
+  };
+
+  struct NativeSyncBinding {
+    const NativeSyncFn* fn = nullptr;
+  };
+  struct NativeAsyncBinding {
+    const NativeAsyncFn* fn = nullptr;
+  };
+
   JSRuntime* rt = nullptr;
   JSContext* ctx = nullptr;
   JSClassID node_class_id = 0;
   JSClassID gc_root_class_id = 0;
   JSValue gc_root = JS_UNDEFINED;
 
+  std::shared_ptr<const NativeRegistry> registry;
+  JsHostServices services;
   std::string base_dir;
   ReactiveGraph graph;
   std::optional<OwnerId> mount_owner;
@@ -106,19 +125,38 @@ struct JsRuntime::Impl {
   std::vector<uint32_t> free_retained;
 
   NodeId next_node_id = kRootNodeId + 1;
+  bool has_primary_window = false;
   std::unordered_map<NodeId, EventMask> event_masks;
   std::unordered_map<NodeId, uint32_t> press_handlers;
   std::unordered_map<NodeId, uint32_t> change_text_handlers;
   std::unordered_map<NodeId, uint32_t> submit_handlers;
   std::unordered_map<NodeId, uint32_t> scroll_handlers;
+  std::unordered_map<NodeId, uint32_t> dismiss_handlers;
+  std::unordered_map<NodeId, uint32_t> close_handlers;
+  std::unordered_map<NodeId, uint32_t> native_event_handlers;
+  std::unordered_map<NodeId, uint32_t> key_down_handlers;
+
   std::unordered_map<NodeId, ScrollConfig> scroll_configs;
   std::unordered_map<NodeId, InputProps> input_props;
   std::unordered_map<NodeId, ImageProps> image_props;
+  std::unordered_map<NodeId, OverlayProps> overlay_props;
+  std::unordered_map<NodeId, WindowProps> window_props;
+  std::unordered_map<NodeId, NativeProps> native_props;
+
   std::unordered_map<NodeId, ParentChildren> parent_children;
   std::unordered_map<NodeId, Tag> node_tags;
 
   std::vector<std::unique_ptr<EachState>> each_states;
   std::vector<std::unique_ptr<CondState>> cond_states;
+
+  // Timers & pending Promises
+  uint32_t next_timer_id = 1;
+  std::unordered_map<uint32_t, TimerEntry> timers;
+  uint64_t next_promise_id = 1;
+  std::unordered_map<uint64_t, PendingPromise> pending_promises;
+
+  // Dynamic native module loading table (module_name -> spec pointer)
+  std::unordered_map<JSModuleDef*, const NativeModuleSpec*> module_specs;
 
   std::vector<Op> ops;
   LogSink log_sink;
@@ -157,6 +195,20 @@ struct JsRuntime::Impl {
     retained[idx] = JS_UNDEFINED;
     free_retained.push_back(idx);
     handle = 0;
+  }
+
+  JSValue create_tracked_promise(uint64_t& out_promise_id) {
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+      out_promise_id = 0;
+      return promise;
+    }
+    out_promise_id = next_promise_id++;
+    pending_promises[out_promise_id] = PendingPromise{retain(resolving[0]), retain(resolving[1])};
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    return promise;
   }
 
   void release_handler(std::unordered_map<NodeId, uint32_t>& map, NodeId id) {
@@ -210,10 +262,17 @@ struct JsRuntime::Impl {
     release_handler(change_text_handlers, id);
     release_handler(submit_handlers, id);
     release_handler(scroll_handlers, id);
+    release_handler(dismiss_handlers, id);
+    release_handler(close_handlers, id);
+    release_handler(native_event_handlers, id);
+    release_handler(key_down_handlers, id);
     event_masks.erase(id);
     scroll_configs.erase(id);
     input_props.erase(id);
     image_props.erase(id);
+    overlay_props.erase(id);
+    window_props.erase(id);
+    native_props.erase(id);
 
     if (auto pit = parent_children.find(id); pit != parent_children.end()) {
       auto entries = std::move(pit->second.slots);
@@ -478,6 +537,22 @@ struct JsRuntime::Impl {
       set_event_handler(scroll_handlers, id, EventMask::kScroll, val);
       return;
     }
+    if (key == "onDismiss") {
+      set_event_handler(dismiss_handlers, id, EventMask::kDismiss, val);
+      return;
+    }
+    if (key == "onClose") {
+      set_event_handler(close_handlers, id, EventMask::kClose, val);
+      return;
+    }
+    if (key == "onNativeEvent") {
+      set_event_handler(native_event_handlers, id, EventMask::kNativeEvent, val);
+      return;
+    }
+    if (key == "onKeyDown") {
+      set_event_handler(key_down_handlers, id, EventMask::kKeyDown, val);
+      return;
+    }
 
     if (key == "children") {
       if (JS_IsFunction(ctx, val)) {
@@ -524,9 +599,7 @@ struct JsRuntime::Impl {
           changed = true;
         }
       }
-      if (changed) {
-        ops.push_back(OpSetInputProps{id, ip});
-      }
+      if (changed) ops.push_back(OpSetInputProps{id, ip});
       return;
     }
 
@@ -552,9 +625,70 @@ struct JsRuntime::Impl {
         else if (m == "center") img.resize_mode = ResizeMode::Center;
         changed = true;
       }
-      if (changed) {
-        ops.push_back(OpSetImageProps{id, img});
+      if (changed) ops.push_back(OpSetImageProps{id, img});
+      return;
+    }
+
+    if (tag == Tag::Overlay) {
+      auto& ov = overlay_props[id];
+      bool changed = false;
+      if (key == "modal") {
+        ov.modal = JS_ToBool(ctx, val) > 0;
+        changed = true;
+      } else if (key == "dismissOnOutsidePress") {
+        ov.dismiss_on_outside_press = JS_ToBool(ctx, val) > 0;
+        changed = true;
+      } else if (key == "backdropColor" && JS_IsString(val)) {
+        if (auto c = Color::parse(js_to_std_string(ctx, val))) {
+          ov.backdrop_color = *c;
+          changed = true;
+        }
       }
+      if (changed) ops.push_back(OpSetOverlayProps{id, ov});
+      return;
+    }
+
+    if (tag == Tag::Window) {
+      auto& wp = window_props[id];
+      bool changed = false;
+      if (key == "id" && JS_IsString(val)) {
+        wp.id = js_to_std_string(ctx, val);
+        changed = true;
+      } else if (key == "title" && JS_IsString(val)) {
+        wp.title = js_to_std_string(ctx, val);
+        changed = true;
+        if (wp.is_primary) {
+          ops.push_back(OpSetWindowTitle{wp.title});
+        }
+      } else if (key == "width" && JS_IsNumber(val)) {
+        double w = 0;
+        JS_ToFloat64(ctx, &w, val);
+        wp.width = static_cast<float>(w);
+        changed = true;
+      } else if (key == "height" && JS_IsNumber(val)) {
+        double h = 0;
+        JS_ToFloat64(ctx, &h, val);
+        wp.height = static_cast<float>(h);
+        changed = true;
+      }
+      if (changed) ops.push_back(OpSetWindowProps{id, wp});
+      return;
+    }
+
+    if (tag == Tag::Native) {
+      auto& np = native_props[id];
+      bool changed = false;
+      if (key == "component" && JS_IsString(val)) {
+        np.component = js_to_std_string(ctx, val);
+        changed = true;
+      } else if (key == "props" && JS_IsObject(val) && !JS_IsNull(val)) {
+        NativeValue nv = detail::js_to_native_value(ctx, val);
+        if (nv.is_object()) {
+          np.props = nv.as_object();
+          changed = true;
+        }
+      }
+      if (changed) ops.push_back(OpSetNativeProps{id, np});
       return;
     }
   }
@@ -577,6 +711,7 @@ struct JsRuntime::Impl {
     return static_cast<Impl*>(JS_GetContextOpaque(ctx));
   }
 
+  // ---- Global console / timers / fetch / Clipboard ----
   static JSValue js_console_log(JSContext* ctx,
                                 JSValueConst /*this_val*/,
                                 int argc,
@@ -595,6 +730,170 @@ struct JsRuntime::Impl {
       std::fprintf(magic == 2 ? stderr : stdout, "[%s] %s\n", level, line.c_str());
     }
     return JS_UNDEFINED;
+  }
+
+  static JSValue js_set_timer(JSContext* ctx,
+                              JSValueConst /*this_val*/,
+                              int argc,
+                              JSValueConst* argv,
+                              int magic) {
+    auto* self = from_ctx(ctx);
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+      return JS_ThrowTypeError(ctx, "timer expects a callback function");
+    }
+    double delay = 0.0;
+    if (argc >= 2 && JS_IsNumber(argv[1])) {
+      JS_ToFloat64(ctx, &delay, argv[1]);
+    }
+    uint64_t delay_ms = (delay > 0.0) ? static_cast<uint64_t>(delay) : 0;
+    bool repeat = (magic == 1);
+    uint32_t id = self->next_timer_id++;
+    self->timers[id] = TimerEntry{self->retain(argv[0]), repeat};
+    if (self->services.schedule_timer) {
+      self->services.schedule_timer(id, delay_ms, repeat);
+    }
+    return JS_NewUint32(ctx, id);
+  }
+
+  static JSValue js_clear_timer(JSContext* ctx,
+                                JSValueConst /*this_val*/,
+                                int argc,
+                                JSValueConst* argv) {
+    auto* self = from_ctx(ctx);
+    if (argc < 1) return JS_UNDEFINED;
+    uint32_t id = 0;
+    if (JS_ToUint32(ctx, &id, argv[0]) == 0) {
+      if (auto it = self->timers.find(id); it != self->timers.end()) {
+        uint32_t h = it->second.fn_handle;
+        self->timers.erase(it);
+        self->release(h);
+      }
+      if (self->services.cancel_timer) {
+        self->services.cancel_timer(id);
+      }
+    }
+    return JS_UNDEFINED;
+  }
+
+  static JSValue js_fetch(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
+    auto* self = from_ctx(ctx);
+    if (argc < 1 || !JS_IsString(argv[0])) {
+      return JS_ThrowTypeError(ctx, "fetch expects a URL string");
+    }
+    HttpRequest req;
+    req.url = js_to_std_string(ctx, argv[0]);
+    if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+      JSValue m = JS_GetPropertyStr(ctx, argv[1], "method");
+      if (JS_IsString(m)) req.method = js_to_std_string(ctx, m);
+      JS_FreeValue(ctx, m);
+
+      JSValue b = JS_GetPropertyStr(ctx, argv[1], "body");
+      if (JS_IsString(b)) req.body = js_to_std_string(ctx, b);
+      JS_FreeValue(ctx, b);
+
+      JSValue h = JS_GetPropertyStr(ctx, argv[1], "headers");
+      if (JS_IsObject(h) && !JS_IsNull(h)) {
+        JSPropertyEnum* props = nullptr;
+        uint32_t cnt = 0;
+        if (JS_GetOwnPropertyNames(ctx, &props, &cnt, h, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) ==
+            0) {
+          for (uint32_t i = 0; i < cnt; ++i) {
+            const char* k = JS_AtomToCString(ctx, props[i].atom);
+            JSValue v = JS_GetProperty(ctx, h, props[i].atom);
+            if (k && !JS_IsUndefined(v)) {
+              req.headers[k] = js_to_std_string(ctx, v);
+            }
+            JS_FreeCString(ctx, k);
+            JS_FreeValue(ctx, v);
+            JS_FreeAtom(ctx, props[i].atom);
+          }
+          js_free(ctx, props);
+        }
+      }
+      JS_FreeValue(ctx, h);
+    }
+
+    uint64_t pid = 0;
+    JSValue promise = self->create_tracked_promise(pid);
+    if (JS_IsException(promise)) return promise;
+
+    if (self->services.start_fetch) {
+      self->services.start_fetch(pid, std::move(req));
+    } else {
+      HttpResponse err_resp;
+      err_resp.error = "fetch transport unavailable";
+      // Reject immediately
+      auto it = self->pending_promises.find(pid);
+      if (it != self->pending_promises.end()) {
+        JSValue err = JS_NewError(ctx);
+        JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, err_resp.error.c_str()));
+        JSValue r = JS_Call(ctx, self->get_retained(it->second.reject_handle), JS_UNDEFINED, 1, &err);
+        JS_FreeValue(ctx, r);
+        JS_FreeValue(ctx, err);
+        uint32_t rh = it->second.resolve_handle;
+        uint32_t rjh = it->second.reject_handle;
+        self->pending_promises.erase(it);
+        self->release(rh);
+        self->release(rjh);
+      }
+    }
+    return promise;
+  }
+
+  static JSValue js_clipboard_write(JSContext* ctx,
+                                    JSValueConst /*this_val*/,
+                                    int argc,
+                                    JSValueConst* argv) {
+    auto* self = from_ctx(ctx);
+    std::string text = (argc > 0 && !JS_IsUndefined(argv[0])) ? js_to_std_string(ctx, argv[0]) : "";
+    uint64_t pid = 0;
+    JSValue promise = self->create_tracked_promise(pid);
+    if (JS_IsException(promise)) return promise;
+    if (self->services.clipboard_write) {
+      self->services.clipboard_write(pid, std::move(text));
+    } else {
+      self->settle_promise_internal(pid, NativeAsyncResult::resolve(NativeValue(nullptr)));
+    }
+    return promise;
+  }
+
+  static JSValue js_clipboard_read(JSContext* ctx,
+                                   JSValueConst /*this_val*/,
+                                   int /*argc*/,
+                                   JSValueConst* /*argv*/) {
+    auto* self = from_ctx(ctx);
+    uint64_t pid = 0;
+    JSValue promise = self->create_tracked_promise(pid);
+    if (JS_IsException(promise)) return promise;
+    if (self->services.clipboard_read) {
+      self->services.clipboard_read(pid);
+    } else {
+      self->settle_promise_internal(pid, NativeAsyncResult::resolve(NativeValue("")));
+    }
+    return promise;
+  }
+
+  void settle_promise_internal(uint64_t promise_id, const NativeAsyncResult& result) {
+    auto it = pending_promises.find(promise_id);
+    if (it == pending_promises.end()) return;
+    uint32_t res_h = it->second.resolve_handle;
+    uint32_t rej_h = it->second.reject_handle;
+    pending_promises.erase(it);
+
+    if (result.ok) {
+      JSValue v = detail::native_value_to_js(ctx, result.value);
+      JSValue r = JS_Call(ctx, get_retained(res_h), JS_UNDEFINED, 1, &v);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, v);
+    } else {
+      JSValue err = JS_NewError(ctx);
+      JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, result.error.c_str()));
+      JSValue r = JS_Call(ctx, get_retained(rej_h), JS_UNDEFINED, 1, &err);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, err);
+    }
+    release(res_h);
+    release(rej_h);
   }
 
   // ---- Reactive JS bindings ----
@@ -834,11 +1133,20 @@ struct JsRuntime::Impl {
     else if (tag_name == "scroll") tag = Tag::Scroll;
     else if (tag_name == "input") tag = Tag::Input;
     else if (tag_name == "image") tag = Tag::Image;
+    else if (tag_name == "overlay") tag = Tag::Overlay;
+    else if (tag_name == "window") tag = Tag::Window;
+    else if (tag_name == "native") tag = Tag::Native;
     else return JS_ThrowTypeError(ctx, "unknown host element tag: %s", tag_name.c_str());
 
     NodeId id = self->alloc_node_id();
     self->node_tags[id] = tag;
     self->ops.push_back(OpCreateElement{id, tag});
+    if (tag == Tag::Window) {
+      auto& wp = self->window_props[id];
+      wp.is_primary = !self->has_primary_window;
+      self->has_primary_window = true;
+      self->ops.push_back(OpSetWindowProps{id, wp});
+    }
     return self->wrap_node(id);
   }
 
@@ -1135,7 +1443,6 @@ struct JsRuntime::Impl {
           };
 
           if (est->key_fn_handle != 0) {
-            // Keyed reconciliation: reuse rows with matching keys, dispose removed keys
             std::unordered_map<std::string, EachRow> old_by_key;
             old_by_key.reserve(est->rows.size());
             for (auto& r : est->rows) {
@@ -1185,13 +1492,11 @@ struct JsRuntime::Impl {
               }
             });
 
-            // Dispose rows no longer present
             for (auto& [k, row] : old_by_key) {
               rt_impl->dispose_each_row(row);
             }
             est->rows = std::move(next_rows);
           } else {
-            // Index-based reconciliation
             while (est->rows.size() > len) {
               auto row = std::move(est->rows.back());
               est->rows.pop_back();
@@ -1233,7 +1538,7 @@ struct JsRuntime::Impl {
     return accessor;
   }
 
-  // ---- Callable host components: View, Text, Scroll, Input, Image ----
+  // ---- Callable host components: View, Text, Scroll, Input, Image, Overlay, Native, Window ----
   static JSValue js_host_component(JSContext* ctx,
                                    JSValueConst /*this_val*/,
                                    int argc,
@@ -1244,6 +1549,13 @@ struct JsRuntime::Impl {
     NodeId id = self->alloc_node_id();
     self->node_tags[id] = tag;
     self->ops.push_back(OpCreateElement{id, tag});
+
+    if (tag == Tag::Window) {
+      auto& wp = self->window_props[id];
+      wp.is_primary = !self->has_primary_window;
+      self->has_primary_window = true;
+      self->ops.push_back(OpSetWindowProps{id, wp});
+    }
 
     if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
       JSPropertyEnum* props = nullptr;
@@ -1269,7 +1581,21 @@ struct JsRuntime::Impl {
                 JS_FreeValue(ctx, bind_args[1]);
               }
             } else {
-              self->apply_prop(id, key, desc.value);
+              if (tag == Tag::Window && key == "children" && JS_IsFunction(ctx, desc.value)) {
+                // Support `<Window id="main">{App}</Window>` component-function child
+                JSValue empty_props = JS_NewObject(ctx);
+                JSValue rendered = JS_UNDEFINED;
+                self->graph.untracked([&]() {
+                  rendered = JS_Call(ctx, desc.value, JS_UNDEFINED, 1, &empty_props);
+                });
+                JS_FreeValue(ctx, empty_props);
+                if (!JS_IsException(rendered)) {
+                  self->append_static_child(id, rendered);
+                }
+                JS_FreeValue(ctx, rendered);
+              } else {
+                self->apply_prop(id, key, desc.value);
+              }
             }
             JS_FreeValue(ctx, desc.value);
             JS_FreeValue(ctx, desc.getter);
@@ -1343,33 +1669,101 @@ struct JsRuntime::Impl {
     return res;
   }
 
-  static JSValue js_window_component(JSContext* ctx,
+  // ---- Dynamic C++ NativeRegistry module bridge ----
+  static JSValue js_native_sync_call(JSContext* ctx,
                                      JSValueConst /*this_val*/,
                                      int argc,
-                                     JSValueConst* argv) {
-    auto* self = from_ctx(ctx);
-    if (argc < 1 || !JS_IsObject(argv[0])) return JS_NULL;
+                                     JSValueConst* argv,
+                                     int /*magic*/,
+                                     JSValue* data) {
+    uint32_t lo = 0, hi = 0;
+    JS_ToUint32(ctx, &lo, data[0]);
+    JS_ToUint32(ctx, &hi, data[1]);
+    auto* fn = reinterpret_cast<const NativeSyncFn*>(
+        (static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo));
+    if (!fn || !(*fn)) return JS_UNDEFINED;
 
-    JSValue title = JS_GetPropertyStr(ctx, argv[0], "title");
-    if (JS_IsString(title)) {
-      self->ops.push_back(OpSetWindowTitle{js_to_std_string(ctx, title)});
+    std::vector<NativeValue> args;
+    args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+      args.push_back(detail::js_to_native_value(ctx, argv[i]));
     }
-    JS_FreeValue(ctx, title);
-
-    JSValue children = JS_GetPropertyStr(ctx, argv[0], "children");
-    if (JS_IsFunction(ctx, children)) {
-      JSValue empty_props = JS_NewObject(ctx);
-      JSValue rendered = JS_UNDEFINED;
-      self->graph.untracked(
-          [&]() { rendered = JS_Call(ctx, children, JS_UNDEFINED, 1, &empty_props); });
-      JS_FreeValue(ctx, empty_props);
-      JS_FreeValue(ctx, children);
-      return rendered;
+    try {
+      NativeValue res = (*fn)(args);
+      return detail::native_value_to_js(ctx, res);
+    } catch (const std::exception& e) {
+      return JS_ThrowInternalError(ctx, "%s", e.what());
     }
-    return children;
   }
 
-  // ---- Native ES Module initializers ----
+  static JSValue js_native_async_call(JSContext* ctx,
+                                      JSValueConst /*this_val*/,
+                                      int argc,
+                                      JSValueConst* argv,
+                                      int /*magic*/,
+                                      JSValue* data) {
+    auto* self = from_ctx(ctx);
+    uint32_t lo = 0, hi = 0;
+    JS_ToUint32(ctx, &lo, data[0]);
+    JS_ToUint32(ctx, &hi, data[1]);
+    auto* fn = reinterpret_cast<const NativeAsyncFn*>(
+        (static_cast<uintptr_t>(hi) << 32) | static_cast<uintptr_t>(lo));
+    if (!fn || !(*fn)) return JS_UNDEFINED;
+
+    std::vector<NativeValue> args;
+    args.reserve(static_cast<size_t>(argc));
+    for (int i = 0; i < argc; ++i) {
+      args.push_back(detail::js_to_native_value(ctx, argv[i]));
+    }
+
+    uint64_t pid = 0;
+    JSValue promise = self->create_tracked_promise(pid);
+    if (JS_IsException(promise)) return promise;
+
+    auto post = self->services.post_async_result;
+    (*fn)(args, [self, pid, post](NativeAsyncResult res) {
+      if (post) {
+        post(pid, std::move(res));
+      } else {
+        self->settle_promise_internal(pid, res);
+      }
+    });
+    return promise;
+  }
+
+  static int init_mod_registry(JSContext* ctx, JSModuleDef* m) {
+    auto* self = from_ctx(ctx);
+    auto it = self->module_specs.find(m);
+    if (it == self->module_specs.end() || !it->second) return -1;
+    const NativeModuleSpec& spec = *it->second;
+
+    for (const auto& [name, fn] : spec.sync_fns) {
+      uintptr_t ptr = reinterpret_cast<uintptr_t>(&fn);
+      JSValue d[2] = {
+          JS_NewUint32(ctx, static_cast<uint32_t>(ptr & 0xFFFFFFFFu)),
+          JS_NewUint32(ctx, static_cast<uint32_t>((ptr >> 32) & 0xFFFFFFFFu)),
+      };
+      JSValue f = JS_NewCFunctionData(ctx, &Impl::js_native_sync_call, 0, 0, 2, d);
+      JS_FreeValue(ctx, d[0]);
+      JS_FreeValue(ctx, d[1]);
+      JS_SetModuleExport(ctx, m, name.c_str(), f);
+    }
+
+    for (const auto& [name, fn] : spec.async_fns) {
+      uintptr_t ptr = reinterpret_cast<uintptr_t>(&fn);
+      JSValue d[2] = {
+          JS_NewUint32(ctx, static_cast<uint32_t>(ptr & 0xFFFFFFFFu)),
+          JS_NewUint32(ctx, static_cast<uint32_t>((ptr >> 32) & 0xFFFFFFFFu)),
+      };
+      JSValue f = JS_NewCFunctionData(ctx, &Impl::js_native_async_call, 0, 0, 2, d);
+      JS_FreeValue(ctx, d[0]);
+      JS_FreeValue(ctx, d[1]);
+      JS_SetModuleExport(ctx, m, name.c_str(), f);
+    }
+    return 0;
+  }
+
+  // ---- Built-in ES Module initializers ----
   static int init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
     JS_SetModuleExport(ctx, m, "signal", JS_NewCFunction(ctx, &Impl::js_signal, "signal", 1));
     JS_SetModuleExport(ctx, m, "computed", JS_NewCFunction(ctx, &Impl::js_computed, "computed", 1));
@@ -1379,53 +1773,43 @@ struct JsRuntime::Impl {
         ctx, m, "untracked", JS_NewCFunction(ctx, &Impl::js_untracked, "untracked", 1));
     JS_SetModuleExport(ctx, m, "cleanup", JS_NewCFunction(ctx, &Impl::js_cleanup, "cleanup", 1));
     JS_SetModuleExport(ctx, m, "mount", JS_NewCFunction(ctx, &Impl::js_mount, "mount", 1));
-    JS_SetModuleExport(ctx,
-                       m,
-                       "View",
-                       JS_NewCFunctionMagic(ctx,
-                                            &Impl::js_host_component,
-                                            "View",
-                                            1,
-                                            JS_CFUNC_generic_magic,
-                                            static_cast<int>(Tag::View)));
-    JS_SetModuleExport(ctx,
-                       m,
-                       "Text",
-                       JS_NewCFunctionMagic(ctx,
-                                            &Impl::js_host_component,
-                                            "Text",
-                                            1,
-                                            JS_CFUNC_generic_magic,
-                                            static_cast<int>(Tag::Text)));
-    JS_SetModuleExport(ctx,
-                       m,
-                       "Scroll",
-                       JS_NewCFunctionMagic(ctx,
-                                            &Impl::js_host_component,
-                                            "Scroll",
-                                            1,
-                                            JS_CFUNC_generic_magic,
-                                            static_cast<int>(Tag::Scroll)));
-    JS_SetModuleExport(ctx,
-                       m,
-                       "Input",
-                       JS_NewCFunctionMagic(ctx,
-                                            &Impl::js_host_component,
-                                            "Input",
-                                            1,
-                                            JS_CFUNC_generic_magic,
-                                            static_cast<int>(Tag::Input)));
-    JS_SetModuleExport(ctx,
-                       m,
-                       "Image",
-                       JS_NewCFunctionMagic(ctx,
-                                            &Impl::js_host_component,
-                                            "Image",
-                                            1,
-                                            JS_CFUNC_generic_magic,
-                                            static_cast<int>(Tag::Image)));
+
+    auto export_host = [&](const char* name, Tag tag) {
+      JS_SetModuleExport(ctx,
+                         m,
+                         name,
+                         JS_NewCFunctionMagic(ctx,
+                                              &Impl::js_host_component,
+                                              name,
+                                              1,
+                                              JS_CFUNC_generic_magic,
+                                              static_cast<int>(tag)));
+    };
+    export_host("View", Tag::View);
+    export_host("Text", Tag::Text);
+    export_host("Scroll", Tag::Scroll);
+    export_host("Input", Tag::Input);
+    export_host("Image", Tag::Image);
+    export_host("Overlay", Tag::Overlay);
+    export_host("Native", Tag::Native);
+
     JS_SetModuleExport(ctx, m, "If", JS_NewCFunction(ctx, &Impl::js_if_component, "If", 1));
     JS_SetModuleExport(ctx, m, "Each", JS_NewCFunction(ctx, &Impl::js_each_component, "Each", 1));
+
+    JSValue clipboard = JS_NewObject(ctx);
+    JS_DefinePropertyValueStr(
+        ctx,
+        clipboard,
+        "writeText",
+        JS_NewCFunction(ctx, &Impl::js_clipboard_write, "writeText", 1),
+        JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        clipboard,
+        "readText",
+        JS_NewCFunction(ctx, &Impl::js_clipboard_read, "readText", 0),
+        JS_PROP_C_W_E);
+    JS_SetModuleExport(ctx, m, "Clipboard", clipboard);
     return 0;
   }
 
@@ -1445,12 +1829,20 @@ struct JsRuntime::Impl {
   }
 
   static int init_mod_desktop(JSContext* ctx, JSModuleDef* m) {
-    JS_SetModuleExport(
-        ctx, m, "Window", JS_NewCFunction(ctx, &Impl::js_window_component, "Window", 1));
+    JS_SetModuleExport(ctx,
+                       m,
+                       "Window",
+                       JS_NewCFunctionMagic(ctx,
+                                            &Impl::js_host_component,
+                                            "Window",
+                                            1,
+                                            JS_CFUNC_generic_magic,
+                                            static_cast<int>(Tag::Window)));
     return 0;
   }
 
   static JSModuleDef* module_loader(JSContext* ctx, const char* module_name, void* /*opaque*/) {
+    auto* self = from_ctx(ctx);
     std::string_view name(module_name);
     if (name == "cppsh" || name == "nsh") {
       JSModuleDef* m = JS_NewCModule(ctx, module_name, &Impl::init_mod_cppsh);
@@ -1467,6 +1859,9 @@ struct JsRuntime::Impl {
                               "Scroll",
                               "Input",
                               "Image",
+                              "Overlay",
+                              "Native",
+                              "Clipboard",
                               "If",
                               "Each"}) {
         JS_AddModuleExport(ctx, m, exp);
@@ -1488,11 +1883,29 @@ struct JsRuntime::Impl {
       JS_AddModuleExport(ctx, m, "Window");
       return m;
     }
+
+    // Check host-registered C++ NativeRegistry modules
+    if (self && self->registry) {
+      if (const NativeModuleSpec* spec = self->registry->find_module(name)) {
+        JSModuleDef* m = JS_NewCModule(ctx, module_name, &Impl::init_mod_registry);
+        if (!m) return nullptr;
+        self->module_specs[m] = spec;
+        for (const auto& [fn_name, _] : spec->sync_fns) {
+          JS_AddModuleExport(ctx, m, fn_name.c_str());
+        }
+        for (const auto& [fn_name, _] : spec->async_fns) {
+          JS_AddModuleExport(ctx, m, fn_name.c_str());
+        }
+        return m;
+      }
+    }
+
     JS_ThrowReferenceError(ctx, "unknown native module '%s'", module_name);
     return nullptr;
   }
 
-  Impl() {
+  Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices svc)
+      : registry(std::move(reg)), services(std::move(svc)) {
     rt = JS_NewRuntime();
     JS_SetRuntimeOpaque(rt, this);
     JS_SetModuleLoaderFunc(rt, nullptr, &Impl::module_loader, this);
@@ -1516,10 +1929,37 @@ struct JsRuntime::Impl {
     gc_root = JS_NewObjectClass(ctx, static_cast<int>(gc_root_class_id));
     JS_DefinePropertyValueStr(ctx, global, kGcRootProp, JS_DupValue(ctx, gc_root), 0);
 
+    // Globals: If, Each, setTimeout, clearTimeout, setInterval, clearInterval, fetch, console
     JS_DefinePropertyValueStr(
         ctx, global, "If", JS_NewCFunction(ctx, &Impl::js_if_component, "If", 1), JS_PROP_C_W_E);
     JS_DefinePropertyValueStr(
         ctx, global, "Each", JS_NewCFunction(ctx, &Impl::js_each_component, "Each", 1), JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        global,
+        "setTimeout",
+        JS_NewCFunctionMagic(ctx, &Impl::js_set_timer, "setTimeout", 2, JS_CFUNC_generic_magic, 0),
+        JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        global,
+        "setInterval",
+        JS_NewCFunctionMagic(ctx, &Impl::js_set_timer, "setInterval", 2, JS_CFUNC_generic_magic, 1),
+        JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        global,
+        "clearTimeout",
+        JS_NewCFunction(ctx, &Impl::js_clear_timer, "clearTimeout", 1),
+        JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx,
+        global,
+        "clearInterval",
+        JS_NewCFunction(ctx, &Impl::js_clear_timer, "clearInterval", 1),
+        JS_PROP_C_W_E);
+    JS_DefinePropertyValueStr(
+        ctx, global, "fetch", JS_NewCFunction(ctx, &Impl::js_fetch, "fetch", 2), JS_PROP_C_W_E);
 
     JSValue console_obj = JS_NewObject(ctx);
     JS_DefinePropertyValueStr(
@@ -1552,6 +1992,8 @@ struct JsRuntime::Impl {
     }
     each_states.clear();
     cond_states.clear();
+    timers.clear();
+    pending_promises.clear();
 
     for (auto& v : signal_values) {
       JS_FreeValue(ctx, v);
@@ -1569,6 +2011,10 @@ struct JsRuntime::Impl {
     change_text_handlers.clear();
     submit_handlers.clear();
     scroll_handlers.clear();
+    dismiss_handlers.clear();
+    close_handlers.clear();
+    native_event_handlers.clear();
+    key_down_handlers.clear();
 
     JSValue global = JS_GetGlobalObject(ctx);
     JSAtom root_atom = JS_NewAtom(ctx, kGcRootProp);
@@ -1584,7 +2030,9 @@ struct JsRuntime::Impl {
   }
 };
 
-JsRuntime::JsRuntime() : impl_(std::make_unique<Impl>()) {}
+JsRuntime::JsRuntime(std::shared_ptr<const NativeRegistry> registry, JsHostServices services)
+    : impl_(std::make_unique<Impl>(std::move(registry), std::move(services))) {}
+
 JsRuntime::~JsRuntime() = default;
 
 void JsRuntime::set_base_dir(std::string dir) {
@@ -1633,86 +2081,254 @@ JsEvalResult JsRuntime::eval_module(std::string_view source, std::string_view fi
 
 JsEvalResult JsRuntime::dispatch_press(NodeId node_id) {
   auto it = impl_->press_handlers.find(node_id);
-  if (it == impl_->press_handlers.end()) {
-    return JsEvalResult{true, {}};
-  }
+  if (it == impl_->press_handlers.end()) return JsEvalResult{true, {}};
   JSValueConst fn = impl_->get_retained(it->second);
-  if (!JS_IsFunction(impl_->ctx, fn)) {
-    return JsEvalResult{true, {}};
-  }
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
 
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 0, nullptr); });
-  if (JS_IsException(res)) {
-    return JsEvalResult{false, format_js_exception(impl_->ctx)};
-  }
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
   JS_FreeValue(impl_->ctx, res);
   return drain_jobs();
 }
 
 JsEvalResult JsRuntime::dispatch_change_text(NodeId node_id, std::string_view text) {
   auto it = impl_->change_text_handlers.find(node_id);
-  if (it == impl_->change_text_handlers.end()) {
-    return JsEvalResult{true, {}};
-  }
+  if (it == impl_->change_text_handlers.end()) return JsEvalResult{true, {}};
   JSValueConst fn = impl_->get_retained(it->second);
-  if (!JS_IsFunction(impl_->ctx, fn)) {
-    return JsEvalResult{true, {}};
-  }
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
 
   JSValue arg = JS_NewStringLen(impl_->ctx, text.data(), text.size());
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &arg); });
   JS_FreeValue(impl_->ctx, arg);
-  if (JS_IsException(res)) {
-    return JsEvalResult{false, format_js_exception(impl_->ctx)};
-  }
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
   JS_FreeValue(impl_->ctx, res);
   return drain_jobs();
 }
 
 JsEvalResult JsRuntime::dispatch_submit(NodeId node_id, std::string_view text) {
   auto it = impl_->submit_handlers.find(node_id);
-  if (it == impl_->submit_handlers.end()) {
-    return JsEvalResult{true, {}};
-  }
+  if (it == impl_->submit_handlers.end()) return JsEvalResult{true, {}};
   JSValueConst fn = impl_->get_retained(it->second);
-  if (!JS_IsFunction(impl_->ctx, fn)) {
-    return JsEvalResult{true, {}};
-  }
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
 
   JSValue arg = JS_NewStringLen(impl_->ctx, text.data(), text.size());
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &arg); });
   JS_FreeValue(impl_->ctx, arg);
-  if (JS_IsException(res)) {
-    return JsEvalResult{false, format_js_exception(impl_->ctx)};
-  }
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
   JS_FreeValue(impl_->ctx, res);
   return drain_jobs();
 }
 
 JsEvalResult JsRuntime::dispatch_scroll(NodeId node_id, Point offset) {
   auto it = impl_->scroll_handlers.find(node_id);
-  if (it == impl_->scroll_handlers.end()) {
-    return JsEvalResult{true, {}};
-  }
+  if (it == impl_->scroll_handlers.end()) return JsEvalResult{true, {}};
   JSValueConst fn = impl_->get_retained(it->second);
-  if (!JS_IsFunction(impl_->ctx, fn)) {
-    return JsEvalResult{true, {}};
-  }
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
 
   JSValue ev = JS_NewObject(impl_->ctx);
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, offset.x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, offset.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, offset.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, offset.y), JS_PROP_C_W_E);
 
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
   JS_FreeValue(impl_->ctx, ev);
-  if (JS_IsException(res)) {
-    return JsEvalResult{false, format_js_exception(impl_->ctx)};
-  }
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
   JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_dismiss(NodeId node_id) {
+  auto it = impl_->dismiss_handlers.find(node_id);
+  if (it == impl_->dismiss_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 0, nullptr); });
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_close(NodeId node_id) {
+  auto it = impl_->close_handlers.find(node_id);
+  if (it == impl_->close_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 0, nullptr); });
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_native_event(NodeId node_id, const NativeValue& payload) {
+  auto it = impl_->native_event_handlers.find(node_id);
+  if (it == impl_->native_event_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue arg = detail::native_value_to_js(impl_->ctx, payload);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &arg); });
+  JS_FreeValue(impl_->ctx, arg);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_key_down(NodeId node_id, const KeyEvent& key_event) {
+  auto it = impl_->key_down_handlers.find(node_id);
+  if (it == impl_->key_down_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue ev = JS_NewObject(impl_->ctx);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "key", JS_NewString(impl_->ctx, key_event.key.c_str()), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "ctrl", JS_NewBool(impl_->ctx, key_event.ctrl ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "shift", JS_NewBool(impl_->ctx, key_event.shift ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "alt", JS_NewBool(impl_->ctx, key_event.alt ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "meta", JS_NewBool(impl_->ctx, key_event.meta ? 1 : 0), JS_PROP_C_W_E);
+
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(impl_->ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::fire_timer(uint32_t timer_id) {
+  auto it = impl_->timers.find(timer_id);
+  if (it == impl_->timers.end()) return JsEvalResult{true, {}};
+
+  uint32_t fn_h = it->second.fn_handle;
+  bool repeat = it->second.repeat;
+  JSValue fn_dup = JS_DupValue(impl_->ctx, impl_->get_retained(fn_h));
+
+  if (!repeat) {
+    impl_->timers.erase(it);
+    impl_->release(fn_h);
+  }
+
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn_dup, JS_UNDEFINED, 0, nullptr); });
+  JS_FreeValue(impl_->ctx, fn_dup);
+
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::settle_promise(uint64_t promise_id, const NativeAsyncResult& result) {
+  impl_->graph.batch([&]() { impl_->settle_promise_internal(promise_id, result); });
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::settle_fetch(uint64_t promise_id, const HttpResponse& response) {
+  auto it = impl_->pending_promises.find(promise_id);
+  if (it == impl_->pending_promises.end()) return JsEvalResult{true, {}};
+  uint32_t res_h = it->second.resolve_handle;
+  uint32_t rej_h = it->second.reject_handle;
+  impl_->pending_promises.erase(it);
+
+  JSContext* ctx = impl_->ctx;
+  impl_->graph.batch([&]() {
+    if (!response.error.empty()) {
+      JSValue err = JS_NewError(ctx);
+      JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, response.error.c_str()));
+      JSValue r = JS_Call(ctx, impl_->get_retained(rej_h), JS_UNDEFINED, 1, &err);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, err);
+    } else {
+      JSValue resp_obj = JS_NewObject(ctx);
+      JS_DefinePropertyValueStr(
+          ctx, resp_obj, "ok", JS_NewBool(ctx, response.ok ? 1 : 0), JS_PROP_C_W_E);
+      JS_DefinePropertyValueStr(
+          ctx, resp_obj, "status", JS_NewInt32(ctx, response.status), JS_PROP_C_W_E);
+      JS_DefinePropertyValueStr(ctx,
+                                resp_obj,
+                                "statusText",
+                                JS_NewString(ctx, response.status_text.c_str()),
+                                JS_PROP_C_W_E);
+
+      JSValue hdrs = JS_NewObject(ctx);
+      for (const auto& [k, v] : response.headers) {
+        JS_SetPropertyStr(ctx, hdrs, k.c_str(), JS_NewString(ctx, v.c_str()));
+      }
+      JS_DefinePropertyValueStr(ctx, resp_obj, "headers", hdrs, JS_PROP_C_W_E);
+
+      JSValue body_str = JS_NewStringLen(ctx, response.body.data(), response.body.size());
+      JSValue text_fn = JS_NewCFunctionData(
+          ctx,
+          [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+            JSValue resolving[2];
+            JSValue p = JS_NewPromiseCapability(c, resolving);
+            if (!JS_IsException(p)) {
+              JSValue r = JS_Call(c, resolving[0], JS_UNDEFINED, 1, &d[0]);
+              JS_FreeValue(c, r);
+              JS_FreeValue(c, resolving[0]);
+              JS_FreeValue(c, resolving[1]);
+            }
+            return p;
+          },
+          0,
+          0,
+          1,
+          &body_str);
+      JSValue json_fn = JS_NewCFunctionData(
+          ctx,
+          [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+            JSValue resolving[2];
+            JSValue p = JS_NewPromiseCapability(c, resolving);
+            if (!JS_IsException(p)) {
+              size_t len = 0;
+              const char* s = JS_ToCStringLen(c, &len, d[0]);
+              JSValue parsed = s ? JS_ParseJSON(c, s, len, "<fetch>") : JS_EXCEPTION;
+              JS_FreeCString(c, s);
+              if (JS_IsException(parsed)) {
+                JSValue exc = JS_GetException(c);
+                JSValue r = JS_Call(c, resolving[1], JS_UNDEFINED, 1, &exc);
+                JS_FreeValue(c, r);
+                JS_FreeValue(c, exc);
+              } else {
+                JSValue r = JS_Call(c, resolving[0], JS_UNDEFINED, 1, &parsed);
+                JS_FreeValue(c, r);
+                JS_FreeValue(c, parsed);
+              }
+              JS_FreeValue(c, resolving[0]);
+              JS_FreeValue(c, resolving[1]);
+            }
+            return p;
+          },
+          0,
+          0,
+          1,
+          &body_str);
+      JS_FreeValue(ctx, body_str);
+
+      JS_DefinePropertyValueStr(ctx, resp_obj, "text", text_fn, JS_PROP_C_W_E);
+      JS_DefinePropertyValueStr(ctx, resp_obj, "json", json_fn, JS_PROP_C_W_E);
+
+      JSValue r = JS_Call(ctx, impl_->get_retained(res_h), JS_UNDEFINED, 1, &resp_obj);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, resp_obj);
+    }
+  });
+
+  impl_->release(res_h);
+  impl_->release(rej_h);
   return drain_jobs();
 }
 

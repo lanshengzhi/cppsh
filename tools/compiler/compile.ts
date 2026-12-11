@@ -10,9 +10,11 @@ const HOST_PRIMITIVES: Record<string, string> = {
   Scroll: "scroll",
   Input: "input",
   Image: "image",
+  Overlay: "overlay",
+  Native: "native",
 };
 
-const EXTERNAL_MODULES = new Set(["cppsh", "cppsh/desktop", "cppsh:rt", "nsh", "nsh/desktop", "nsh:rt"]);
+const DEFAULT_EXTERNALS = ["cppsh", "cppsh/desktop", "cppsh:rt", "nsh", "nsh/desktop", "nsh:rt"];
 
 // Babel/React JSX text whitespace normalization (matches nsh-bundler's jsx.rs)
 function cleanJsxText(raw: string): string {
@@ -439,13 +441,17 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
   return result.outputText;
 }
 
-async function buildOnce(entryPath: string, outPath: string): Promise<boolean> {
+async function buildOnce(
+  entryPath: string,
+  outPath: string,
+  externals: string[]
+): Promise<boolean> {
   const t0 = performance.now();
   const buildResult = await Bun.build({
     entrypoints: [entryPath],
     target: "browser",
     format: "esm",
-    external: Array.from(EXTERNAL_MODULES),
+    external: externals,
     plugins: [
       {
         name: "cppsh-tsx",
@@ -482,22 +488,27 @@ async function buildOnce(entryPath: string, outPath: string): Promise<boolean> {
 async function main() {
   const args = process.argv.slice(2);
   if (args.length < 1) {
-    console.error("Usage: bun run tools/compiler/compile.ts <entry.tsx> [-o <out.js>] [--watch]");
+    console.error(
+      "Usage: bun run tools/compiler/compile.ts <entry.tsx> [-o <out.js>] [--external <mod>] [--watch]"
+    );
     process.exit(1);
   }
 
   const entryPath = path.resolve(args[0]);
   let outPath = path.join(path.dirname(entryPath), "dist", "app.js");
   let watchMode = false;
+  const externals = [...DEFAULT_EXTERNALS];
   for (let i = 1; i < args.length; i++) {
     if ((args[i] === "-o" || args[i] === "--out") && i + 1 < args.length) {
       outPath = path.resolve(args[++i]);
+    } else if ((args[i] === "--external" || args[i] === "-e") && i + 1 < args.length) {
+      externals.push(args[++i]);
     } else if (args[i] === "--watch" || args[i] === "-w") {
       watchMode = true;
     }
   }
 
-  const ok = await buildOnce(entryPath, outPath);
+  const ok = await buildOnce(entryPath, outPath, externals);
   if (!watchMode) {
     if (!ok) process.exit(1);
     return;
@@ -514,7 +525,7 @@ async function main() {
     if (!/\.(tsx|ts|jsx|js)$/.test(filename)) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
-      void buildOnce(entryPath, outPath);
+      void buildOnce(entryPath, outPath, externals);
     }, 50);
   });
 }

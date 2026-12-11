@@ -19,6 +19,9 @@ enum class Tag : uint8_t {
   Scroll = 2,
   Input = 3,
   Image = 4,
+  Overlay = 5,
+  Window = 6,
+  Native = 7,
 };
 
 struct Color {
@@ -88,6 +91,10 @@ struct EventMask {
   static constexpr uint32_t kChangeText = 1u << 1;
   static constexpr uint32_t kSubmit = 1u << 2;
   static constexpr uint32_t kScroll = 1u << 3;
+  static constexpr uint32_t kDismiss = 1u << 4;
+  static constexpr uint32_t kClose = 1u << 5;
+  static constexpr uint32_t kNativeEvent = 1u << 6;
+  static constexpr uint32_t kKeyDown = 1u << 7;
 
   constexpr bool operator==(const EventMask&) const = default;
 
