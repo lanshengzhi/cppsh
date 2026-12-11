@@ -1565,4 +1565,12 @@ bool Core::node_exists(NodeId id) const noexcept {
   return get_node(id) != nullptr;
 }
 
+size_t Core::node_count() const noexcept {
+  size_t count = 0;
+  for (const auto& slot : slots_) {
+    if (slot.has_value()) ++count;
+  }
+  return count;
+}
+
 }  // namespace cppsh

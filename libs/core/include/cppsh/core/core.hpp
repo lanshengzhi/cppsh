@@ -49,6 +49,7 @@ class Core {
   [[nodiscard]] std::optional<Size> node_scroll_content_size(NodeId id) const noexcept;
   [[nodiscard]] std::optional<std::string> node_plain_text(NodeId id) const;
   [[nodiscard]] bool node_exists(NodeId id) const noexcept;
+  [[nodiscard]] size_t node_count() const noexcept;
 
  private:
   enum class NodeKind : uint8_t {

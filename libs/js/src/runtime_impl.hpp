@@ -1,0 +1,514 @@
+#pragma once
+
+#include "cppsh/js/runtime.hpp"
+
+#include "atoms.hpp"
+#include "protocol.hpp"
+
+#include <quickjs.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace cppsh {
+
+inline constexpr const char* kGcRootProp = "__cppsh_gc_root__";
+
+inline std::string js_to_std_string(JSContext* ctx, JSValueConst val) {
+  size_t len = 0;
+  const char* s = JS_ToCStringLen(ctx, &len, val);
+  if (!s) return {};
+  std::string out(s, len);
+  JS_FreeCString(ctx, s);
+  return out;
+}
+
+inline std::string format_js_exception(JSContext* ctx) {
+  JSValue exc = JS_GetException(ctx);
+  std::string msg = js_to_std_string(ctx, exc);
+  if (JS_IsObject(exc)) {
+    JSValue stack = JS_GetPropertyStr(ctx, exc, "stack");
+    if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
+      std::string st = js_to_std_string(ctx, stack);
+      if (!st.empty()) {
+        msg += "\n";
+        msg += st;
+      }
+    }
+    JS_FreeValue(ctx, stack);
+  }
+  JS_FreeValue(ctx, exc);
+  return msg;
+}
+
+inline bool js_strict_equal(JSContext* ctx, JSValueConst a, JSValueConst b) {
+  return JS_IsStrictEqual(ctx, a, b);
+}
+
+inline bool parse_tag(std::string_view tag_name, Tag& out) noexcept {
+  if (tag_name == "view") {
+    out = Tag::View;
+    return true;
+  }
+  if (tag_name == "text") {
+    out = Tag::Text;
+    return true;
+  }
+  if (tag_name == "scroll") {
+    out = Tag::Scroll;
+    return true;
+  }
+  if (tag_name == "input") {
+    out = Tag::Input;
+    return true;
+  }
+  if (tag_name == "image") {
+    out = Tag::Image;
+    return true;
+  }
+  if (tag_name == "overlay") {
+    out = Tag::Overlay;
+    return true;
+  }
+  if (tag_name == "window") {
+    out = Tag::Window;
+    return true;
+  }
+  if (tag_name == "native") {
+    out = Tag::Native;
+    return true;
+  }
+  return false;
+}
+
+struct JsRuntime::Impl {
+  struct ChildSlot {
+    bool is_dynamic = false;
+    NodeId static_node = kInvalidNodeId;
+    std::vector<NodeId> dynamic_nodes;
+    NodeId dynamic_text_node = kInvalidNodeId;
+  };
+
+  struct ParentChildren {
+    std::vector<ChildSlot> slots;
+  };
+
+  struct EachRow {
+    std::string key;
+    OwnerId owner{};
+    SignalId item_sig{};
+    SignalId index_sig{};
+    uint32_t item_fn_handle = 0;
+    uint32_t index_fn_handle = 0;
+    uint32_t result_handle = 0;
+  };
+
+  struct EachState {
+    uint32_t list_accessor_handle = 0;
+    uint32_t map_fn_handle = 0;
+    uint32_t key_fn_handle = 0;
+    std::optional<OwnerId> parent_owner;
+    std::vector<EachRow> rows;
+    bool disposed = false;
+  };
+
+  struct CondState {
+    uint32_t when_accessor_handle = 0;
+    uint32_t then_handle = 0;
+    uint32_t else_handle = 0;
+    std::optional<OwnerId> parent_owner;
+    bool initialized = false;
+    bool last_truthy = false;
+    OwnerId branch_owner{};
+    uint32_t result_handle = 0;
+    bool disposed = false;
+  };
+
+  struct ListSlot {
+    int64_t bound_index = -1;
+    NodeId root_node_id = kInvalidNodeId;
+    EachRow row;
+  };
+
+  struct ListState {
+    NodeId scroll_id = kInvalidNodeId;
+    NodeId spacer_id = kInvalidNodeId;
+    uint32_t data_accessor_handle = 0;
+    uint32_t render_fn_handle = 0;
+    std::optional<OwnerId> parent_owner;
+    float item_height = 48.0f;
+    int overscan = 4;
+    SignalId scroll_y_sig{};
+    SignalId viewport_h_sig{};
+    std::vector<ListSlot> pool;
+    uint32_t last_start = UINT32_MAX;
+    uint32_t last_end = UINT32_MAX;
+    uint32_t last_total = UINT32_MAX;
+    uint32_t last_data_handle = 0;
+    bool disposed = false;
+  };
+
+  struct ErrorBoundaryState {
+    uint32_t fallback_handle = 0;
+    uint32_t children_handle = 0;
+    std::optional<OwnerId> parent_owner;
+    SignalId error_sig{};
+    OwnerId branch_owner{};
+    uint32_t result_handle = 0;
+    bool disposed = false;
+  };
+
+  struct TimerEntry {
+    uint32_t fn_handle = 0;
+    bool repeat = false;
+  };
+
+  struct PendingPromise {
+    uint32_t resolve_handle = 0;
+    uint32_t reject_handle = 0;
+  };
+
+  struct ClonedBlock {
+    NodeId base_id = kInvalidNodeId;
+    uint32_t count = 0;
+    std::vector<NodeId> ids;
+  };
+
+  JSRuntime* rt = nullptr;
+  JSContext* ctx = nullptr;
+  JSClassID node_class_id = 0;
+  JSClassID gc_root_class_id = 0;
+  JSValue gc_root = JS_UNDEFINED;
+  detail::AtomTable atoms;
+
+  std::shared_ptr<const NativeRegistry> registry;
+  JsHostServices services;
+  std::string base_dir;
+  ReactiveGraph graph;
+  std::optional<OwnerId> mount_owner;
+
+  std::vector<JSValue> signal_values;
+  std::vector<JSValue> retained;
+  std::vector<uint32_t> free_retained;
+
+  NodeId next_node_id = kRootNodeId + 1;
+  std::vector<NodeId> free_node_ids;
+  std::vector<NodeId> pending_free_node_ids;
+  uint32_t total_allocated_nodes = 0;
+
+  bool has_primary_window = false;
+  std::unordered_map<NodeId, EventMask> event_masks;
+  std::unordered_map<NodeId, uint32_t> press_handlers;
+  std::unordered_map<NodeId, uint32_t> change_text_handlers;
+  std::unordered_map<NodeId, uint32_t> submit_handlers;
+  std::unordered_map<NodeId, uint32_t> scroll_handlers;
+  std::unordered_map<NodeId, uint32_t> dismiss_handlers;
+  std::unordered_map<NodeId, uint32_t> close_handlers;
+  std::unordered_map<NodeId, uint32_t> native_event_handlers;
+  std::unordered_map<NodeId, uint32_t> key_down_handlers;
+  std::unordered_map<NodeId, uint32_t> hover_in_handlers;
+  std::unordered_map<NodeId, uint32_t> hover_out_handlers;
+  std::unordered_map<NodeId, uint32_t> focus_handlers;
+  std::unordered_map<NodeId, uint32_t> blur_handlers;
+
+  std::unordered_map<NodeId, ScrollConfig> scroll_configs;
+  std::unordered_map<NodeId, InputProps> input_props;
+  std::unordered_map<NodeId, ImageProps> image_props;
+  std::unordered_map<NodeId, OverlayProps> overlay_props;
+  std::unordered_map<NodeId, WindowProps> window_props;
+  std::unordered_map<NodeId, NativeProps> native_props;
+
+  std::unordered_map<NodeId, ParentChildren> parent_children;
+  static constexpr uint8_t kDeadTag = 0xFF;
+  static constexpr uint8_t kTextFragmentTag = 0xFE;
+  std::vector<uint8_t> node_tags;
+  std::unordered_map<NodeId, ClonedBlock> cloned_blocks;
+
+  uint32_t next_state_id = 1;
+  std::unordered_map<uint32_t, std::unique_ptr<EachState>> each_states;
+  std::unordered_map<uint32_t, std::unique_ptr<CondState>> cond_states;
+  std::unordered_map<uint32_t, std::unique_ptr<ListState>> list_states;
+  std::unordered_map<uint32_t, std::unique_ptr<ErrorBoundaryState>> error_boundaries;
+
+  std::vector<std::shared_ptr<const TemplateDef>> templates;
+
+  uint32_t next_context_id = 1;
+  std::unordered_map<uint32_t, uint32_t> context_defaults;
+
+  EnvState current_env{};
+  SignalId env_window_size_sig{};
+  SignalId env_color_scheme_sig{};
+  SignalId env_scale_factor_sig{};
+
+  std::unordered_map<std::string, std::string> fallback_storage;
+
+  AnimId next_anim_id = 1;
+
+  uint32_t next_timer_id = 1;
+  std::unordered_map<uint32_t, TimerEntry> timers;
+  uint64_t next_promise_id = 1;
+  std::unordered_map<uint64_t, PendingPromise> pending_promises;
+
+  std::unordered_map<JSModuleDef*, const NativeModuleSpec*> module_specs;
+
+  std::vector<Op> ops;
+  LogSink log_sink;
+
+  // ---- Inline hot helpers ----
+  static Impl* from_ctx(JSContext* ctx) noexcept {
+    return static_cast<Impl*>(JS_GetContextOpaque(ctx));
+  }
+
+  inline void set_node_tag(NodeId id, Tag tag) {
+    if (id >= node_tags.size()) {
+      node_tags.resize(static_cast<size_t>(id) + 1, kDeadTag);
+    }
+    node_tags[id] = static_cast<uint8_t>(tag);
+  }
+  inline void set_text_fragment_alive(NodeId id) {
+    if (id >= node_tags.size()) {
+      node_tags.resize(static_cast<size_t>(id) + 1, kDeadTag);
+    }
+    node_tags[id] = kTextFragmentTag;
+  }
+  inline bool is_node_alive(NodeId id) const noexcept {
+    return id < node_tags.size() && node_tags[id] != kDeadTag;
+  }
+  inline bool has_node_tag(NodeId id) const noexcept {
+    return id < node_tags.size() && node_tags[id] != kDeadTag && node_tags[id] != kTextFragmentTag;
+  }
+  inline Tag get_node_tag(NodeId id) const noexcept {
+    return has_node_tag(id) ? static_cast<Tag>(node_tags[id]) : Tag::View;
+  }
+  inline void clear_node_tag(NodeId id) noexcept {
+    if (id < node_tags.size()) node_tags[id] = kDeadTag;
+  }
+
+  uint32_t retain(JSValueConst val) {
+    JSValue dup = JS_DupValue(ctx, val);
+    if (!free_retained.empty()) {
+      uint32_t idx = free_retained.back();
+      free_retained.pop_back();
+      retained[idx] = dup;
+      return idx + 1;
+    }
+    retained.push_back(dup);
+    return static_cast<uint32_t>(retained.size());
+  }
+
+  JSValueConst get_retained(uint32_t handle) const noexcept {
+    if (handle == 0 || handle > retained.size()) return JS_UNDEFINED;
+    return retained[handle - 1];
+  }
+
+  void set_retained(uint32_t& handle, JSValueConst val) {
+    if (handle == 0) {
+      handle = retain(val);
+      return;
+    }
+    JS_FreeValue(ctx, retained[handle - 1]);
+    retained[handle - 1] = JS_DupValue(ctx, val);
+  }
+
+  void release(uint32_t& handle) {
+    if (handle == 0 || handle > retained.size()) return;
+    uint32_t idx = handle - 1;
+    JS_FreeValue(ctx, retained[idx]);
+    retained[idx] = JS_UNDEFINED;
+    free_retained.push_back(idx);
+    handle = 0;
+  }
+
+  void report_error(const std::string& err) {
+    if (graph.dispatch_error(err)) return;
+    if (log_sink) {
+      log_sink("error", err);
+    } else {
+      std::fprintf(stderr, "[cppsh-js] error: %s\n", err.c_str());
+    }
+  }
+
+  JSValue create_tracked_promise(uint64_t& out_promise_id) {
+    JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
+    JSValue promise = JS_NewPromiseCapability(ctx, resolving);
+    if (JS_IsException(promise)) {
+      out_promise_id = 0;
+      return promise;
+    }
+    out_promise_id = next_promise_id++;
+    pending_promises[out_promise_id] = PendingPromise{retain(resolving[0]), retain(resolving[1])};
+    JS_FreeValue(ctx, resolving[0]);
+    JS_FreeValue(ctx, resolving[1]);
+    return promise;
+  }
+
+  void release_handler(std::unordered_map<NodeId, uint32_t>& map, NodeId id) {
+    if (auto it = map.find(id); it != map.end()) {
+      uint32_t h = it->second;
+      map.erase(it);
+      release(h);
+    }
+  }
+
+  void set_event_handler(std::unordered_map<NodeId, uint32_t>& map,
+                         NodeId id,
+                         uint32_t flag,
+                         JSValueConst val) {
+    auto& mask = event_masks[id];
+    if (JS_IsFunction(ctx, val)) {
+      auto it = map.find(id);
+      if (it != map.end()) {
+        set_retained(it->second, val);
+      } else {
+        map[id] = retain(val);
+      }
+      mask.set(flag, true);
+    } else {
+      release_handler(map, id);
+      mask.set(flag, false);
+    }
+    ops.push_back(OpSetEventMask{id, mask});
+  }
+
+  NodeId alloc_node_id() noexcept {
+    ++total_allocated_nodes;
+    if (!free_node_ids.empty()) {
+      NodeId id = free_node_ids.back();
+      free_node_ids.pop_back();
+      return id;
+    }
+    return next_node_id++;
+  }
+
+  JSValue wrap_node(NodeId id) {
+    JSValue obj = JS_NewObjectClass(ctx, static_cast<int>(node_class_id));
+    if (JS_IsException(obj)) return obj;
+    JS_SetOpaque(obj, reinterpret_cast<void*>(static_cast<uintptr_t>(id)));
+    return obj;
+  }
+
+  NodeId unwrap_node(JSValueConst val) const noexcept {
+    if (!JS_IsObject(val)) return kInvalidNodeId;
+    void* p = JS_GetOpaque(val, node_class_id);
+    if (!p) return kInvalidNodeId;
+    return static_cast<NodeId>(reinterpret_cast<uintptr_t>(p));
+  }
+
+  void free_signal(SignalId id) {
+    if (id.valid() && id.index < signal_values.size()) {
+      JS_FreeValue(ctx, signal_values[id.index]);
+      signal_values[id.index] = JS_UNDEFINED;
+    }
+    graph.dispose_signal(id);
+  }
+
+  void set_signal_val(SignalId id, JSValueConst val) {
+    if (id.index >= signal_values.size()) {
+      signal_values.resize(static_cast<size_t>(id.index) + 1, JS_UNDEFINED);
+    }
+    JS_FreeValue(ctx, signal_values[id.index]);
+    signal_values[id.index] = JS_DupValue(ctx, val);
+  }
+
+  JSValueConst get_signal_val(SignalId id) const noexcept {
+    if (id.index >= signal_values.size()) return JS_UNDEFINED;
+    return signal_values[id.index];
+  }
+
+  // ---- Lifecycle & GC (runtime.cpp) ----
+  Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices svc);
+  ~Impl();
+  static void gc_root_mark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* mark_func);
+  static void node_finalizer(JSRuntime* rt, JSValue val);
+  static int init_mod_cppsh(JSContext* ctx, JSModuleDef* m);
+  static int init_mod_rt(JSContext* ctx, JSModuleDef* m);
+  static int init_mod_desktop(JSContext* ctx, JSModuleDef* m);
+  static JSModuleDef* module_loader(JSContext* ctx, const char* module_name, void* opaque);
+
+  // ---- Reactive JS bindings & Context & ErrorBoundary (reactive_js.cpp) ----
+  JSValue make_signal_js(SignalId id, JSValueConst initial);
+  JSValue make_readonly_signal_js(SignalId id);
+  void sync_env_signals(const EnvState& env);
+  static JSValue js_signal_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_signal_set(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_signal_update(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_signal(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_computed(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_effect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_batch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_untracked(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_cleanup(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_context_read(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_context_provider(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_create_context(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_error_boundary(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_mount(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+  // ---- DOM / cppsh:rt / Host components (dom.cpp) ----
+  void destroy_js_value_nodes(JSValueConst val);
+  void destroy_node_subtree(NodeId id);
+  void dispose_each_row(EachRow& row);
+  void collect_value_nodes(JSValueConst val, std::vector<NodeId>& out);
+  NodeId find_next_anchor(NodeId parent_id, size_t after_slot_index) const;
+  void append_static_child(NodeId parent_id, JSValueConst child_val);
+  void insert_dynamic_child(NodeId parent_id, JSValueConst accessor_val);
+  std::string resolve_asset_path(const std::string& raw) const;
+  void apply_prop(NodeId id, std::string_view key, JSValueConst val);
+  bool compile_template_node(JSValueConst spec, int32_t parent_idx, TemplateDef& out);
+  static JSValue js_rt_element(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_template(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_clone(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_spread(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_merge(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_append(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_insert(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_prop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_bind_prop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_cond(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_rt_each(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_host_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+  static JSValue js_if_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_each_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+  // ---- Virtualized List (list.cpp) ----
+  static JSValue js_list_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+  // ---- Native Animated API (animated.cpp) ----
+  static JSValue js_anim_value_set(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_anim_value_stop(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_anim_value_interpolate(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_animated_value(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_animated_timing(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_animated_spring(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
+  // ---- Web APIs & NativeRegistry bridge (web_api.cpp) ----
+  static JSValue js_console_log(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+  static JSValue js_set_timer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+  static JSValue js_clear_timer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_fetch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_clipboard_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_clipboard_read(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_storage_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_storage_set(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_storage_remove(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_storage_clear(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_storage_keys(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  void settle_promise_internal(uint64_t promise_id, const NativeAsyncResult& result);
+  static JSValue js_native_sync_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_native_async_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static int init_mod_registry(JSContext* ctx, JSModuleDef* m);
+};
+
+}  // namespace cppsh

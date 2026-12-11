@@ -925,3 +925,365 @@ mount(() => {
     REQUIRE_MESSAGE(t.js.ok, t.js.error);
   }
 }
+
+TEST_CASE("HeadlessEngine: P2 repeated hot-reload stress (20 cycles) with timer/state isolation") {
+  HeadlessEngine engine(nullptr, Size{400.0f, 300.0f});
+
+  for (int gen = 0; gen < 20; ++gen) {
+    std::string bundle =
+        "import { mount, signal, context, ErrorBoundary, List, Animated } from 'cppsh';\n"
+        "import { element, text, prop, append, insert, each, cond, component } from 'cppsh:rt';\n"
+        "const Ctx = context('g" + std::to_string(gen) + "');\n"
+        "const tick = signal(0);\n"
+        "const items = signal(['a', 'b', 'c']);\n"
+        "const anim = Animated.value(0);\n"
+        "setTimeout(() => tick.update(n => n + 1), 10);\n"
+        "setInterval(() => tick.update(n => n + 1), 50);\n"
+        "mount(() => {\n"
+        "  const root = element('view');\n"
+        "  prop(root, 'style', { flex: 1, transform: [{ translateX: anim }] });\n"
+        "  const hdr = element('text');\n"
+        "  insert(hdr, () => 'gen=' + Ctx() + ':t=' + tick());\n"
+        "  append(root, hdr);\n"
+        "  insert(root, each(() => items(), (it) => { const t = element('text'); append(t, text(it())); return t; }));\n"
+        "  insert(root, cond(() => tick() >= 0, () => { const c = element('text'); append(c, text('on')); return c; }, () => null));\n"
+        "  append(root, component(List, {\n"
+        "    data: () => Array.from({ length: 40 }, (_, i) => i),\n"
+        "    itemHeight: 30,\n"
+        "    renderItem: (it) => { const r = element('text'); insert(r, () => 'r' + it()); return r; }\n"
+        "  }));\n"
+        "  Animated.timing(anim, { toValue: 20, duration: 200 });\n"
+        "  return root;\n"
+        "});\n";
+
+    auto res = (gen == 0) ? engine.load_module(bundle, "hot.js")
+                          : engine.reload_module(bundle, "hot.js");
+    REQUIRE_MESSAGE(res.js.ok, res.js.error);
+
+    // Advance 15ms -> only THIS generation's 10ms timeout should fire (tick == 1, never polluted by old timers)
+    auto t1 = engine.advance_time(15);
+    REQUIRE_MESSAGE(t1.js.ok, t1.js.error);
+    std::string expected = "gen=g" + std::to_string(gen) + ":t=1";
+    bool saw_expected = false;
+    for (const auto& item : t1.batch.items) {
+      if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+        if (tl->layout && tl->layout->content.plain_text() == expected) {
+          saw_expected = true;
+        }
+      }
+    }
+    CHECK(saw_expected);
+  }
+}
+
+TEST_CASE("HeadlessEngine: P2 virtualized List ring-buffer stress (scroll, reverse, jump, shrink, empty, refill)") {
+  constexpr const char* kListStress = R"js(
+import { mount, signal, List } from "cppsh";
+import { element, text, prop, append, insert, component } from "cppsh:rt";
+
+const count = signal(500);
+const data = () => {
+  const n = count();
+  const arr = [];
+  for (let i = 0; i < n; ++i) arr.push("row-" + i);
+  return arr;
+};
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { flex: 1, flexDirection: "column" });
+  const btnShrink = element("view");
+  prop(btnShrink, "onPress", () => count.set(3));
+  append(root, btnShrink);
+
+  const btnEmpty = element("view");
+  prop(btnEmpty, "onPress", () => count.set(0));
+  append(root, btnEmpty);
+
+  const btnRefill = element("view");
+  prop(btnRefill, "onPress", () => count.set(2000));
+  append(root, btnRefill);
+
+  append(root, component(List, {
+    data,
+    itemHeight: 40,
+    overscan: 2,
+    style: { flex: 1 },
+    renderItem: (item, idx) => {
+      const row = element("view");
+      prop(row, "style", { height: 40 });
+      const lbl = element("text");
+      insert(lbl, () => idx() + ":" + item());
+      append(row, lbl);
+      return row;
+    }
+  }));
+  return root;
+});
+)js";
+
+  HeadlessEngine engine(nullptr, Size{400.0f, 240.0f});
+  auto init = engine.load_module(kListStress, "list_stress.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  std::vector<NodeId> buttons;
+  NodeId scroll_id = kInvalidNodeId;
+  for (const auto& item : init.batch.items) {
+    if (auto* cv = std::get_if<MountCreateView>(&item)) {
+      if (cv->kind == ViewKind::Scroll) scroll_id = cv->id;
+    }
+    if (auto* em = std::get_if<MountSetEventMask>(&item)) {
+      if (em->mask.has(EventMask::kPress)) buttons.push_back(em->id);
+    }
+  }
+  REQUIRE(scroll_id != kInvalidNodeId);
+  REQUIRE(buttons.size() == 3);
+  const NodeId btn_shrink = buttons[0];
+  const NodeId btn_empty = buttons[1];
+  const NodeId btn_refill = buttons[2];
+
+  auto scroll_to = [&](float y, float /*content_h*/) {
+    return engine.dispatch_scroll(scroll_id, ScrollMetrics{0.0f, y, 400.0f, 240.0f});
+  };
+
+  // 1. Scroll forward 15 steps (1 row each) -> 0 creates/destroys!
+  for (int step = 1; step <= 15; ++step) {
+    auto t = scroll_to(static_cast<float>(step) * 40.0f, 500.0f * 40.0f);
+    REQUIRE_MESSAGE(t.js.ok, t.js.error);
+    int creates = 0, destroys = 0;
+    for (const auto& item : t.batch.items) {
+      if (std::holds_alternative<MountCreateView>(item)) ++creates;
+      if (std::holds_alternative<MountDestroyView>(item)) ++destroys;
+    }
+    CHECK(creates == 0);
+    CHECK(destroys == 0);
+  }
+
+  // 2. Scroll backward 15 steps back to 0 -> 0 creates/destroys!
+  for (int step = 14; step >= 0; --step) {
+    auto t = scroll_to(static_cast<float>(step) * 40.0f, 500.0f * 40.0f);
+    REQUIRE_MESSAGE(t.js.ok, t.js.error);
+    int creates = 0, destroys = 0;
+    for (const auto& item : t.batch.items) {
+      if (std::holds_alternative<MountCreateView>(item)) ++creates;
+      if (std::holds_alternative<MountDestroyView>(item)) ++destroys;
+    }
+    CHECK(creates == 0);
+    CHECK(destroys == 0);
+  }
+
+  // 3. Jump near end (row 490) -> verify row 490 appears with exact offset 490*40 = 19600
+  auto t_end = scroll_to(490.0f * 40.0f, 500.0f * 40.0f);
+  REQUIRE_MESSAGE(t_end.js.ok, t_end.js.error);
+  bool saw_490 = false;
+  bool saw_offset_19600 = false;
+  for (const auto& item : t_end.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "490:row-490") saw_490 = true;
+    }
+    if (auto* sf = std::get_if<MountSetFrame>(&item)) {
+      if (sf->frame.y == doctest::Approx(19600.0f)) saw_offset_19600 = true;
+    }
+  }
+  CHECK(saw_490);
+  CHECK(saw_offset_19600);
+
+  // 4. Jump back to 0, shrink to 3 items, empty to 0 items, refill to 2000 items
+  REQUIRE(scroll_to(0.0f, 500.0f * 40.0f).js.ok);
+  auto t_shrink = engine.dispatch_press(btn_shrink);
+  REQUIRE_MESSAGE(t_shrink.js.ok, t_shrink.js.error);
+  size_t nodes_at_3 = engine.core().node_count();
+
+  auto t_empty = engine.dispatch_press(btn_empty);
+  REQUIRE_MESSAGE(t_empty.js.ok, t_empty.js.error);
+  size_t nodes_at_0 = engine.core().node_count();
+  CHECK(nodes_at_0 < nodes_at_3);
+
+  auto t_refill = engine.dispatch_press(btn_refill);
+  REQUIRE_MESSAGE(t_refill.js.ok, t_refill.js.error);
+  CHECK(engine.core().node_count() > nodes_at_3);
+
+  auto t_1500 = scroll_to(1500.0f * 40.0f, 2000.0f * 40.0f);
+  REQUIRE_MESSAGE(t_1500.js.ok, t_1500.js.error);
+  bool saw_1500 = false;
+  for (const auto& item : t_1500.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "1500:row-1500") saw_1500 = true;
+    }
+  }
+  CHECK(saw_1500);
+}
+
+TEST_CASE("HeadlessEngine: P2 nested Each/If/template churn recycles NodeIds with bounded max ID") {
+  constexpr const char* kChurnBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, text, prop, append, insert, each, cond, template, clone } from "cppsh:rt";
+
+const badge = template(["view", { padding: 4 }, ["text", { fontSize: 12 }, "badge"]]);
+const round = signal(0);
+
+mount(() => {
+  const root = element("view");
+  prop(root, "onPress", () => round.update((r) => r + 1));
+  insert(root, each(
+    () => {
+      const r = round();
+      return [r + "-a", r + "-b", r + "-c", r + "-d"];
+    },
+    (item) => {
+      const box = element("view");
+      append(box, clone(badge));
+      insert(box, cond(
+        () => (round() % 2) === 0,
+        () => {
+          const t = element("text");
+          append(t, text(item()));
+          return t;
+        },
+        () => null
+      ));
+      return box;
+    },
+    (x) => x
+  ));
+  return root;
+});
+)js";
+
+  HeadlessEngine engine;
+  auto init = engine.load_module(kChurnBundle, "churn.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId btn = kInvalidNodeId;
+  NodeId max_id = 0;
+  for (const auto& item : init.batch.items) {
+    if (auto* m = std::get_if<MountSetEventMask>(&item)) btn = m->id;
+    if (auto* cv = std::get_if<MountCreateView>(&item)) max_id = std::max(max_id, cv->id);
+  }
+  REQUIRE(btn != kInvalidNodeId);
+  const size_t initial_live = engine.core().node_count();
+
+  // 100 rounds create/destroy >1,200 nodes total; recycled max NodeId must stay tiny (< 80)
+  for (int i = 0; i < 100; ++i) {
+    auto t = engine.dispatch_press(btn);
+    REQUIRE_MESSAGE(t.js.ok, t.js.error);
+    for (const auto& item : t.batch.items) {
+      if (auto* cv = std::get_if<MountCreateView>(&item)) {
+        max_id = std::max(max_id, cv->id);
+      }
+    }
+  }
+  CHECK(max_id < 80);
+  CHECK(engine.core().node_count() == initial_live);
+}
+
+TEST_CASE("Engine: P2 dual-thread concurrency, fetch cancellation, reload under load, and persistent Storage") {
+  const std::string storage_file = "/tmp/cppsh_test_p2_storage.kv";
+  std::remove(storage_file.c_str());
+
+  std::atomic<int> mount_batches{0};
+  std::atomic<int> http_calls{0};
+  std::mutex ready_mu;
+  std::condition_variable ready_cv;
+  NodeId btn_id = kInvalidNodeId;
+  bool saw_persisted = false;
+
+  auto make_config = [&](bool slow_http) {
+    Engine::Config cfg;
+    cfg.initial_viewport = Size{640.0f, 480.0f};
+    cfg.storage_path = storage_file;
+    cfg.http_transport = [&http_calls, slow_http](const HttpRequest& req) {
+      http_calls.fetch_add(1, std::memory_order_relaxed);
+      if (slow_http) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+      }
+      HttpResponse resp;
+      resp.ok = true;
+      resp.status = 200;
+      resp.body = "ok:" + req.url;
+      return resp;
+    };
+    cfg.on_mount = [&](MountBatch batch) {
+      mount_batches.fetch_add(1, std::memory_order_relaxed);
+      std::lock_guard lock(ready_mu);
+      for (const auto& item : batch.items) {
+        if (auto* em = std::get_if<MountSetEventMask>(&item)) {
+          if (em->mask.has(EventMask::kPress)) btn_id = em->id;
+        }
+        if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+          if (tl->layout && tl->layout->content.plain_text() == "persisted=v1") {
+            saw_persisted = true;
+          }
+        }
+      }
+      ready_cv.notify_all();
+    };
+    return cfg;
+  };
+
+  constexpr const char* kDualBundle1 = R"js(
+import { mount, signal, Storage } from "cppsh";
+import { element, text, prop, append, insert } from "cppsh:rt";
+
+Storage.set("ver", "v1");
+const clicks = signal(0);
+
+mount(() => {
+  const root = element("view");
+  prop(root, "onPress", () => {
+    clicks.update((c) => c + 1);
+    fetch("https://example.invalid/ping?c=" + clicks());
+  });
+  const lbl = element("text");
+  insert(lbl, () => "clicks=" + clicks());
+  append(root, lbl);
+  return root;
+});
+)js";
+
+  {
+    Engine eng(make_config(/*slow_http=*/true));
+    eng.load_module(kDualBundle1, "dual1.js");
+
+    {
+      std::unique_lock lock(ready_mu);
+      REQUIRE(ready_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return btn_id != kInvalidNodeId; }));
+    }
+
+    // Burst concurrent press events (spawning queued/in-flight fetches), resizes, env updates, and hot reload
+    for (int i = 0; i < 6; ++i) {
+      eng.dispatch_press(btn_id);
+      eng.resize(Size{640.0f + static_cast<float>(i) * 10.0f, 480.0f});
+    }
+    eng.set_color_scheme(ColorScheme::Dark);
+    eng.set_scale_factor(1.25f);
+    eng.reload_module(kDualBundle1, "dual1_reloaded.js");
+    // Immediately stop while HTTP worker pool may still be active -> must join cleanly with 0 leaks/races!
+    eng.stop();
+  }
+  CHECK(mount_batches.load() >= 1);
+
+  // Second Engine instance pointing at same storage_path must load persisted key "ver" = "v1"
+  constexpr const char* kDualBundle2 = R"js(
+import { mount, Storage } from "cppsh";
+import { element, text, append } from "cppsh:rt";
+
+mount(() => {
+  const root = element("view");
+  const lbl = element("text");
+  append(lbl, text("persisted=" + Storage.get("ver")));
+  append(root, lbl);
+  return root;
+});
+)js";
+
+  {
+    Engine eng2(make_config(/*slow_http=*/false));
+    eng2.load_module(kDualBundle2, "dual2.js");
+    std::unique_lock lock(ready_mu);
+    REQUIRE(ready_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return saw_persisted; }));
+    eng2.stop();
+  }
+  CHECK(saw_persisted);
+  std::remove(storage_file.c_str());
+}

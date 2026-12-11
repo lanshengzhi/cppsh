@@ -1,6 +1,11 @@
 add_library(cppsh_js STATIC
+  src/animated.cpp
+  src/dom.cpp
+  src/list.cpp
   src/protocol.cpp
+  src/reactive_js.cpp
   src/runtime.cpp
+  src/web_api.cpp
 )
 
 add_library(cppsh::js ALIAS cppsh_js)
