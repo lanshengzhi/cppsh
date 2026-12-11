@@ -1,0 +1,133 @@
+#include "cppsh/engine/engine.hpp"
+#include "cppsh/platform/linux/linux_app.hpp"
+#include "cppsh/platform/linux/pango_text.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+namespace {
+
+std::optional<std::string> read_file(const std::string& path) {
+  std::ifstream ifs(path, std::ios::in | std::ios::binary);
+  if (!ifs) return std::nullopt;
+  std::ostringstream oss;
+  oss << ifs.rdbuf();
+  return oss.str();
+}
+
+void print_usage(const char* argv0) {
+  std::fprintf(stderr,
+               "Usage: %s <bundle.js> [--width N] [--height N] [--title STR] [--watch] [--trace] "
+               "[--exit-after-ms N]\n",
+               argv0);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc < 2) {
+    print_usage(argv[0]);
+    return 1;
+  }
+
+  std::string file_path;
+  int width = 480;
+  int height = 680;
+  std::string title = "cppsh";
+  bool trace_mode = false;
+  bool watch_mode = false;
+  int exit_after_ms = 0;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string_view arg = argv[i];
+    if (arg == "--trace") {
+      trace_mode = true;
+    } else if (arg == "--watch") {
+      watch_mode = true;
+    } else if (arg == "--width" && i + 1 < argc) {
+      width = std::atoi(argv[++i]);
+    } else if (arg == "--height" && i + 1 < argc) {
+      height = std::atoi(argv[++i]);
+    } else if (arg == "--title" && i + 1 < argc) {
+      title = argv[++i];
+    } else if (arg == "--exit-after-ms" && i + 1 < argc) {
+      exit_after_ms = std::atoi(argv[++i]);
+    } else if (arg == "--help" || arg == "-h") {
+      print_usage(argv[0]);
+      return 0;
+    } else if (!arg.starts_with("-") && file_path.empty()) {
+      file_path = std::string(arg);
+    } else {
+      std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+      print_usage(argv[0]);
+      return 1;
+    }
+  }
+
+  if (file_path.empty()) {
+    print_usage(argv[0]);
+    return 1;
+  }
+
+  auto source = read_file(file_path);
+  if (!source.has_value()) {
+    std::fprintf(stderr, "Failed to read file: %s\n", file_path.c_str());
+    return 1;
+  }
+
+  if (trace_mode) {
+    auto t0 = std::chrono::steady_clock::now();
+    auto pango = std::make_shared<cppsh::linux_platform::PangoTextEngine>();
+    cppsh::HeadlessEngine engine(
+        pango, cppsh::Size{static_cast<float>(width), static_cast<float>(height)});
+    auto res = engine.load_module(*source, file_path);
+    auto t1 = std::chrono::steady_clock::now();
+
+    if (!res.js.ok) {
+      std::fprintf(stderr, "[trace] JS error: %s\n", res.js.error.c_str());
+      return 1;
+    }
+
+    double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    std::printf("[trace] initial mount: %.2f ms, %zu mount items, %u allocated nodes\n",
+                ms,
+                res.batch.items.size(),
+                engine.js().allocated_node_count());
+
+    size_t create_cnt = 0, frame_cnt = 0, style_cnt = 0, text_cnt = 0, mask_cnt = 0, ins_cnt = 0;
+    for (const auto& item : res.batch.items) {
+      if (std::holds_alternative<cppsh::MountCreateView>(item)) ++create_cnt;
+      else if (std::holds_alternative<cppsh::MountSetFrame>(item)) ++frame_cnt;
+      else if (std::holds_alternative<cppsh::MountSetViewStyle>(item)) ++style_cnt;
+      else if (std::holds_alternative<cppsh::MountSetTextLayout>(item)) ++text_cnt;
+      else if (std::holds_alternative<cppsh::MountSetEventMask>(item)) ++mask_cnt;
+      else if (std::holds_alternative<cppsh::MountInsertView>(item)) ++ins_cnt;
+    }
+    std::printf(
+        "[trace] breakdown: create=%zu insert=%zu frame=%zu style=%zu text=%zu event_mask=%zu\n",
+        create_cnt,
+        ins_cnt,
+        frame_cnt,
+        style_cnt,
+        text_cnt,
+        mask_cnt);
+    return 0;
+  }
+
+  cppsh::linux_platform::LinuxAppOptions opts;
+  opts.title = title;
+  opts.width = width;
+  opts.height = height;
+  opts.module_source = std::move(*source);
+  opts.module_filename = file_path;
+  if (watch_mode) {
+    opts.watch_path = file_path;
+  }
+  opts.exit_after_ms = exit_after_ms;
+  return cppsh::linux_platform::run_linux_app(opts);
+}

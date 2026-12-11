@@ -1,0 +1,42 @@
+#pragma once
+
+#include "cppsh/core/mount.hpp"
+#include "cppsh/core/types.hpp"
+
+#include <gtk/gtk.h>
+
+#include <functional>
+#include <memory>
+#include <string>
+
+G_BEGIN_DECLS
+
+#define CPPSH_TYPE_VIEW (cppsh_view_get_type())
+G_DECLARE_FINAL_TYPE(CppshView, cppsh_view, CPPSH, VIEW, GtkWidget)
+
+G_END_DECLS
+
+namespace cppsh::linux_platform {
+
+struct ViewEventCallbacks {
+  std::function<void(NodeId)> on_press;
+  std::function<void(NodeId, std::string)> on_change_text;
+  std::function<void(NodeId, std::string)> on_submit;
+  std::function<void(NodeId, Point)> on_scroll;
+};
+
+CppshView* cppsh_view_new(NodeId id, ViewKind kind);
+
+void cppsh_view_set_frame(CppshView* self, Bounds frame);
+void cppsh_view_set_style(CppshView* self, ViewStyle style);
+void cppsh_view_set_text_layout(CppshView* self, std::shared_ptr<const PreparedText> layout);
+void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
+void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
+void cppsh_view_set_input_props(CppshView* self, InputProps props);
+void cppsh_view_set_image_props(CppshView* self, ImageProps props);
+void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbacks callbacks);
+void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> on_resize);
+
+[[nodiscard]] NodeId cppsh_view_get_node_id(CppshView* self);
+
+}  // namespace cppsh::linux_platform

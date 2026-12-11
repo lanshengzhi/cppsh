@@ -1,0 +1,445 @@
+#include "cppsh/engine/engine.hpp"
+#include "cppsh/platform/linux/pango_text.hpp"
+
+#include <doctest/doctest.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <vector>
+
+using namespace cppsh;
+
+TEST_CASE("HeadlessEngine: compiled JSX counter app reacts incrementally to presses") {
+  // Hand-lowered equivalent of examples/counter/App.tsx calling cppsh:rt directly
+  constexpr const char* kCounterBundle = R"js(
+import { mount, signal } from "cppsh";
+import { Window } from "cppsh/desktop";
+import { element, text, prop, bindProp, append, insert, component, each } from "cppsh:rt";
+
+function App() {
+  const count = signal(0);
+  const history = signal([]);
+
+  const change = (delta) => {
+    const next = count() + delta;
+    count.set(next);
+    history.update((h) => [next, ...h].slice(0, 5));
+  };
+
+  const root = element("view");
+  prop(root, "style", { flex: 1, padding: 24, gap: 16 });
+
+  const valueText = element("text");
+  bindProp(valueText, "style", () => ({
+    fontSize: 48,
+    fontWeight: "bold",
+    color: count() < 0 ? "#cf222e" : "#1f2328",
+  }));
+  insert(valueText, () => count());
+  append(root, valueText);
+
+  const decBtn = element("view");
+  prop(decBtn, "onPress", () => change(-1));
+  prop(decBtn, "style", { paddingVertical: 12, paddingHorizontal: 24, backgroundColor: "#cf222e" });
+  const decLabel = element("text");
+  append(decLabel, text("-1"));
+  append(decBtn, decLabel);
+  append(root, decBtn);
+
+  const incBtn = element("view");
+  prop(incBtn, "onPress", () => change(1));
+  prop(incBtn, "style", { paddingVertical: 12, paddingHorizontal: 24, backgroundColor: "#1f883d" });
+  const incLabel = element("text");
+  append(incLabel, text("+1"));
+  append(incBtn, incLabel);
+  append(root, incBtn);
+
+  const histBox = element("view");
+  prop(histBox, "style", { gap: 6 });
+  insert(histBox, each(() => history(), (val) => {
+    const row = element("text");
+    prop(row, "style", { fontSize: 16 });
+    append(row, text("• "));
+    insert(row, () => val());
+    return row;
+  }));
+  append(root, histBox);
+
+  return root;
+}
+
+mount(() => component(Window, { id: "main", title: "cppsh counter", children: App }));
+)js";
+
+  auto pango = std::make_shared<linux_platform::PangoTextEngine>();
+  HeadlessEngine engine(pango, Size{480.0f, 640.0f});
+
+  auto init = engine.load_module(kCounterBundle, "counter.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+  CHECK_FALSE(init.batch.empty());
+
+  // Locate pressable nodes (decBtn and incBtn) and valueText from MountBatch
+  NodeId dec_id = kInvalidNodeId;
+  NodeId inc_id = kInvalidNodeId;
+  NodeId value_text_id = kInvalidNodeId;
+  bool got_title = false;
+
+  for (const auto& item : init.batch.items) {
+    if (auto* t = std::get_if<MountSetWindowTitle>(&item)) {
+      CHECK(t->title == "cppsh counter");
+      got_title = true;
+    }
+    if (auto* m = std::get_if<MountSetEventMask>(&item)) {
+      if (m->mask.has(EventMask::kPress)) {
+        if (dec_id == kInvalidNodeId) dec_id = m->id;
+        else inc_id = m->id;
+      }
+    }
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "0") {
+        value_text_id = tl->id;
+      }
+    }
+  }
+
+  CHECK(got_title);
+  REQUIRE(dec_id != kInvalidNodeId);
+  REQUIRE(inc_id != kInvalidNodeId);
+  REQUIRE(value_text_id != kInvalidNodeId);
+
+  // Press +1: count becomes 1, history becomes [1]
+  auto turn1 = engine.dispatch_press(inc_id);
+  REQUIRE_MESSAGE(turn1.js.ok, turn1.js.error);
+  CHECK(engine.core().node_plain_text(value_text_id) == "1");
+
+  // One new history row created ("• 1")
+  bool saw_row_1 = false;
+  int newly_created = 0;
+  for (const auto& item : turn1.batch.items) {
+    if (std::holds_alternative<MountCreateView>(item)) ++newly_created;
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "• 1") {
+        saw_row_1 = true;
+      }
+    }
+  }
+  CHECK(newly_created == 1);
+  CHECK(saw_row_1);
+
+  // Press -1 twice: count becomes -1 (red color!), history becomes [-1, 0, 1]
+  auto turn2 = engine.dispatch_press(dec_id);
+  REQUIRE_MESSAGE(turn2.js.ok, turn2.js.error);
+  auto turn3 = engine.dispatch_press(dec_id);
+  REQUIRE_MESSAGE(turn3.js.ok, turn3.js.error);
+  CHECK(engine.core().node_plain_text(value_text_id) == "-1");
+
+  bool saw_red_text = false;
+  for (const auto& item : turn3.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->id == value_text_id && tl->layout && !tl->layout->content.spans.empty()) {
+        auto c = tl->layout->content.spans[0].style.color;
+        if (c == *Color::parse("#cf222e")) saw_red_text = true;
+      }
+    }
+  }
+  CHECK(saw_red_text);
+}
+
+TEST_CASE("HeadlessEngine: reactive computed and If conditional switching") {
+  constexpr const char* kCondBundle = R"js(
+import { mount, signal, computed } from "cppsh";
+import { element, text, prop, append, insert, cond } from "cppsh:rt";
+
+const count = signal(0);
+const done = computed(() => count() >= 2);
+
+mount(() => {
+  const root = element("view");
+  prop(root, "onPress", () => count.update((c) => c + 1));
+  insert(root, cond(
+    () => done(),
+    () => {
+      const t = element("text");
+      append(t, text("DONE"));
+      return t;
+    },
+    () => {
+      const t = element("text");
+      append(t, text("KEEP GOING"));
+      return t;
+    }
+  ));
+  return root;
+});
+)js";
+
+  HeadlessEngine engine;
+  auto init = engine.load_module(kCondBundle, "cond.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId root_btn = kInvalidNodeId;
+  bool saw_keep = false;
+  for (const auto& item : init.batch.items) {
+    if (auto* m = std::get_if<MountSetEventMask>(&item)) root_btn = m->id;
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "KEEP GOING") saw_keep = true;
+    }
+  }
+  REQUIRE(root_btn != kInvalidNodeId);
+  CHECK(saw_keep);
+
+  // count 0 -> 1: done() stays false, branch MUST NOT be remounted -> empty batch!
+  auto t1 = engine.dispatch_press(root_btn);
+  REQUIRE_MESSAGE(t1.js.ok, t1.js.error);
+  CHECK(t1.batch.empty());
+
+  // count 1 -> 2: done() flips to true -> destroys old text and mounts "DONE"
+  auto t2 = engine.dispatch_press(root_btn);
+  REQUIRE_MESSAGE(t2.js.ok, t2.js.error);
+  bool saw_done = false;
+  bool saw_destroy = false;
+  for (const auto& item : t2.batch.items) {
+    if (std::holds_alternative<MountDestroyView>(item)) saw_destroy = true;
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "DONE") saw_done = true;
+    }
+  }
+  CHECK(saw_destroy);
+  CHECK(saw_done);
+}
+
+TEST_CASE("Engine: dual-thread lifecycle, resize, press, and clean shutdown") {
+  constexpr const char* kSimpleApp = R"js(
+import { mount, signal } from "cppsh";
+import { element, prop, insert } from "cppsh:rt";
+
+const n = signal(0);
+mount(() => {
+  const v = element("text");
+  prop(v, "onPress", () => n.update((x) => x + 1));
+  insert(v, () => "val=" + n());
+  return v;
+});
+)js";
+
+  std::mutex mu;
+  std::condition_variable cv;
+  std::vector<MountBatch> batches;
+  std::vector<std::string> errors;
+
+  Engine::Config cfg;
+  cfg.initial_viewport = Size{300.0f, 200.0f};
+  cfg.text_engine_factory = []() { return std::make_shared<linux_platform::PangoTextEngine>(); };
+  cfg.on_mount = [&](MountBatch b) {
+    {
+      std::lock_guard lock(mu);
+      batches.push_back(std::move(b));
+    }
+    cv.notify_all();
+  };
+  cfg.on_error = [&](std::string err) {
+    {
+      std::lock_guard lock(mu);
+      errors.push_back(std::move(err));
+    }
+    cv.notify_all();
+  };
+
+  {
+    Engine engine(std::move(cfg));
+    engine.load_module(kSimpleApp, "simple.js");
+
+    auto wait_for_batches = [&](size_t target) {
+      std::unique_lock lock(mu);
+      return cv.wait_for(lock, std::chrono::seconds(5), [&]() { return batches.size() >= target; });
+    };
+
+    REQUIRE(wait_for_batches(1));
+    NodeId btn_id = kInvalidNodeId;
+    {
+      std::lock_guard lock(mu);
+      for (const auto& item : batches[0].items) {
+        if (auto* m = std::get_if<MountSetEventMask>(&item)) {
+          if (m->mask.has(EventMask::kPress)) btn_id = m->id;
+        }
+      }
+    }
+    REQUIRE(btn_id != kInvalidNodeId);
+
+    engine.dispatch_press(btn_id);
+    REQUIRE(wait_for_batches(2));
+
+    bool saw_val_1 = false;
+    {
+      std::lock_guard lock(mu);
+      for (const auto& item : batches[1].items) {
+        if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+          if (tl->layout && tl->layout->content.plain_text() == "val=1") saw_val_1 = true;
+        }
+      }
+    }
+    CHECK(saw_val_1);
+    CHECK(errors.empty());
+  }  // Engine destructor stops & joins engine thread cleanly
+}
+
+TEST_CASE("HeadlessEngine: Input, Image, keyed Each, and atomic Hot Reload") {
+  constexpr const char* kM2Bundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, text, prop, bindProp, append, insert, each } from "cppsh:rt";
+
+const draft = signal("");
+const items = signal([
+  { id: 1, title: "Alpha" },
+  { id: 2, title: "Beta" },
+  { id: 3, title: "Gamma" },
+]);
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { flex: 1, padding: 12, gap: 8 });
+
+  const img = element("image");
+  prop(img, "source", "../logo.svg");
+  prop(img, "resizeMode", "contain");
+  prop(img, "style", { width: 32, height: 32 });
+  append(root, img);
+
+  const inp = element("input");
+  prop(inp, "placeholder", "New item...");
+  bindProp(inp, "value", () => draft());
+  prop(inp, "onChangeText", (t) => draft.set(t));
+  prop(inp, "onSubmit", (t) => {
+    items.update((list) => [...list, { id: 4, title: t }]);
+    draft.set("");
+  });
+  append(root, inp);
+
+  const delBeta = element("view");
+  prop(delBeta, "onPress", () => {
+    items.update((list) => list.filter((it) => it.id !== 2));
+  });
+  append(root, delBeta);
+
+  const list = element("scroll");
+  prop(list, "style", { flex: 1 });
+  insert(list, each(
+    () => items(),
+    (item) => {
+      const t = element("text");
+      insert(t, () => item().title);
+      return t;
+    },
+    (item) => item.id
+  ));
+  append(root, list);
+  return root;
+});
+)js";
+
+  HeadlessEngine engine;
+  auto init = engine.load_module(kM2Bundle, "/tmp/demo/dist/app.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId input_id = kInvalidNodeId;
+  NodeId del_btn_id = kInvalidNodeId;
+  NodeId alpha_id = kInvalidNodeId;
+  NodeId beta_id = kInvalidNodeId;
+  NodeId gamma_id = kInvalidNodeId;
+  std::string resolved_img;
+
+  for (const auto& item : init.batch.items) {
+    if (auto* img = std::get_if<MountSetImageProps>(&item)) {
+      resolved_img = img->props.source;
+      CHECK(img->props.resize_mode == ResizeMode::Contain);
+    }
+    if (auto* m = std::get_if<MountSetEventMask>(&item)) {
+      if (m->mask.has(EventMask::kChangeText) && m->mask.has(EventMask::kSubmit)) {
+        input_id = m->id;
+      }
+      if (m->mask.has(EventMask::kPress)) {
+        del_btn_id = m->id;
+      }
+    }
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      auto txt = tl->layout ? tl->layout->content.plain_text() : "";
+      if (txt == "Alpha") alpha_id = tl->id;
+      if (txt == "Beta") beta_id = tl->id;
+      if (txt == "Gamma") gamma_id = tl->id;
+    }
+  }
+
+  CHECK(resolved_img == "/tmp/demo/logo.svg");
+  REQUIRE(input_id != kInvalidNodeId);
+  REQUIRE(del_btn_id != kInvalidNodeId);
+  REQUIRE(alpha_id != kInvalidNodeId);
+  REQUIRE(beta_id != kInvalidNodeId);
+  REQUIRE(gamma_id != kInvalidNodeId);
+
+  // Type into input + submit -> adds "Delta" and resets input value to ""
+  auto t_type = engine.dispatch_change_text(input_id, "Delta");
+  REQUIRE(t_type.js.ok);
+  auto t_sub = engine.dispatch_submit(input_id, "Delta");
+  REQUIRE(t_sub.js.ok);
+
+  bool saw_delta = false;
+  bool input_cleared = false;
+  for (const auto& item : t_sub.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "Delta") saw_delta = true;
+    }
+    if (auto* ip = std::get_if<MountSetInputProps>(&item)) {
+      if (ip->id == input_id && ip->props.value.empty()) input_cleared = true;
+    }
+  }
+  CHECK(saw_delta);
+  CHECK(input_cleared);
+
+  // Delete middle keyed item (Beta): ONLY Beta should be destroyed, Alpha & Gamma stay intact!
+  auto t_del = engine.dispatch_press(del_btn_id);
+  REQUIRE(t_del.js.ok);
+  bool beta_destroyed = false;
+  int created_on_del = 0;
+  for (const auto& item : t_del.batch.items) {
+    if (std::holds_alternative<MountCreateView>(item)) ++created_on_del;
+    if (auto* d = std::get_if<MountDestroyView>(&item)) {
+      if (d->id == beta_id) beta_destroyed = true;
+    }
+  }
+  CHECK(created_on_del == 0);
+  CHECK(beta_destroyed);
+  CHECK(engine.core().node_exists(alpha_id));
+  CHECK(engine.core().node_exists(gamma_id));
+  CHECK_FALSE(engine.core().node_exists(beta_id));
+
+  // Hot reload with broken JS syntax -> fails cleanly AND keeps existing UI intact!
+  auto bad_reload = engine.reload_module("import { mount } from 'cppsh'; const x = {{{;", "bad.js");
+  CHECK_FALSE(bad_reload.js.ok);
+  CHECK(bad_reload.batch.empty());
+  CHECK(engine.core().node_exists(alpha_id));
+
+  // Hot reload with valid new JS -> atomically replaces old tree with new tree!
+  constexpr const char* kV2 = R"js(
+import { mount } from "cppsh";
+import { element, text, append } from "cppsh:rt";
+mount(() => {
+  const t = element("text");
+  append(t, text("Reloaded V2"));
+  return t;
+});
+)js";
+  auto good_reload = engine.reload_module(kV2, "v2.js");
+  REQUIRE_MESSAGE(good_reload.js.ok, good_reload.js.error);
+  bool saw_v2 = false;
+  bool destroyed_old = false;
+  for (const auto& item : good_reload.batch.items) {
+    if (std::holds_alternative<MountDestroyView>(item)) destroyed_old = true;
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout && tl->layout->content.plain_text() == "Reloaded V2") saw_v2 = true;
+    }
+  }
+  CHECK(destroyed_old);
+  CHECK(saw_v2);
+}

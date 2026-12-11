@@ -1,0 +1,15 @@
+add_executable(cppsh_tests
+  test_main.cpp
+  test_reactive.cpp
+  test_core.cpp
+  test_engine.cpp
+)
+
+target_link_libraries(cppsh_tests
+  PRIVATE
+    cppsh::platform_linux
+    doctest::doctest
+    cppsh_project_options
+)
+
+add_test(NAME cppsh_tests COMMAND cppsh_tests)

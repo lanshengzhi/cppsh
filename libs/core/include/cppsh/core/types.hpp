@@ -1,0 +1,105 @@
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string_view>
+
+namespace cppsh {
+
+using NodeId = uint32_t;
+inline constexpr NodeId kInvalidNodeId = 0;
+inline constexpr NodeId kRootNodeId = 1;
+
+using Points = float;
+
+enum class Tag : uint8_t {
+  View = 0,
+  Text = 1,
+  Scroll = 2,
+  Input = 3,
+  Image = 4,
+};
+
+struct Color {
+  float r = 0.0f;
+  float g = 0.0f;
+  float b = 0.0f;
+  float a = 0.0f;
+
+  constexpr bool operator==(const Color&) const = default;
+
+  [[nodiscard]] constexpr bool is_transparent() const noexcept { return a <= 0.0f; }
+
+  static constexpr Color rgba(float r, float g, float b, float a = 1.0f) noexcept {
+    return Color{r, g, b, a};
+  }
+
+  static constexpr Color transparent() noexcept { return Color{0.0f, 0.0f, 0.0f, 0.0f}; }
+  static constexpr Color black() noexcept { return Color{0.0f, 0.0f, 0.0f, 1.0f}; }
+  static constexpr Color white() noexcept { return Color{1.0f, 1.0f, 1.0f, 1.0f}; }
+
+  // Parses #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(...), rgba(...), or "transparent".
+  static std::optional<Color> parse(std::string_view input) noexcept;
+};
+
+struct Point {
+  Points x = 0.0f;
+  Points y = 0.0f;
+
+  constexpr bool operator==(const Point&) const = default;
+};
+
+struct Size {
+  Points width = 0.0f;
+  Points height = 0.0f;
+
+  constexpr bool operator==(const Size&) const = default;
+};
+
+struct Bounds {
+  Points x = 0.0f;
+  Points y = 0.0f;
+  Points width = 0.0f;
+  Points height = 0.0f;
+
+  constexpr bool operator==(const Bounds&) const = default;
+
+  [[nodiscard]] bool approx_equal(const Bounds& other, float eps = 0.01f) const noexcept {
+    return std::fabs(x - other.x) <= eps && std::fabs(y - other.y) <= eps &&
+           std::fabs(width - other.width) <= eps && std::fabs(height - other.height) <= eps;
+  }
+};
+
+struct Edges {
+  std::optional<Points> top;
+  std::optional<Points> right;
+  std::optional<Points> bottom;
+  std::optional<Points> left;
+
+  constexpr bool operator==(const Edges&) const = default;
+};
+
+struct EventMask {
+  uint32_t bits = 0;
+
+  static constexpr uint32_t kNone = 0;
+  static constexpr uint32_t kPress = 1u << 0;
+  static constexpr uint32_t kChangeText = 1u << 1;
+  static constexpr uint32_t kSubmit = 1u << 2;
+  static constexpr uint32_t kScroll = 1u << 3;
+
+  constexpr bool operator==(const EventMask&) const = default;
+
+  [[nodiscard]] constexpr bool has(uint32_t flag) const noexcept { return (bits & flag) != 0; }
+  constexpr void set(uint32_t flag, bool enabled) noexcept {
+    if (enabled) {
+      bits |= flag;
+    } else {
+      bits &= ~flag;
+    }
+  }
+  [[nodiscard]] constexpr bool empty() const noexcept { return bits == 0; }
+};
+
+}  // namespace cppsh

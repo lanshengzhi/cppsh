@@ -1,0 +1,8 @@
+build/
+.cache/
+*.o
+*.a
+*.so
+node_modules/
+dist/
+.cppsh/
