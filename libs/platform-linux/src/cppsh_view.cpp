@@ -5,9 +5,84 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace {
+
+// Main-thread PangoFont cache for zero-layout GskTextNode creation.
+class MainFontCache {
+ public:
+  static MainFontCache& instance() {
+    static MainFontCache cache;
+    return cache;
+  }
+
+  PangoFont* get(PangoContext* ctx, const std::string& desc_str) {
+    if (!ctx || desc_str.empty()) return nullptr;
+    auto it = cache_.find(desc_str);
+    if (it != cache_.end()) return it->second;
+
+    PangoFontDescription* desc = pango_font_description_from_string(desc_str.c_str());
+    if (!desc) return nullptr;
+    PangoFont* font = pango_context_load_font(ctx, desc);
+    pango_font_description_free(desc);
+    if (!font) return nullptr;
+
+    if (cache_.size() >= 256) {
+      for (auto& [_, f] : cache_) g_object_unref(f);
+      cache_.clear();
+    }
+    cache_[desc_str] = font;
+    return font;
+  }
+
+ private:
+  ~MainFontCache() {
+    for (auto& [_, f] : cache_) g_object_unref(f);
+    cache_.clear();
+  }
+  std::unordered_map<std::string, PangoFont*> cache_;
+};
+
+// Main-thread decoded GdkTexture cache for async Image loading (eliminates redundant disk I/O).
+class MainTextureCache {
+ public:
+  static MainTextureCache& instance() {
+    static MainTextureCache cache;
+    return cache;
+  }
+
+  GdkTexture* get(const std::string& path) {
+    auto it = cache_.find(path);
+    if (it == cache_.end()) return nullptr;
+    return GDK_TEXTURE(g_object_ref(it->second));
+  }
+
+  void put(const std::string& path, GdkTexture* tex) {
+    if (!tex) return;
+    if (auto it = cache_.find(path); it != cache_.end()) {
+      g_object_unref(it->second);
+      it->second = GDK_TEXTURE(g_object_ref(tex));
+      return;
+    }
+    if (cache_.size() >= 128) {
+      auto first = cache_.begin();
+      g_object_unref(first->second);
+      cache_.erase(first);
+    }
+    cache_.emplace(path, GDK_TEXTURE(g_object_ref(tex)));
+  }
+
+ private:
+  ~MainTextureCache() {
+    for (auto& [_, t] : cache_) g_object_unref(t);
+    cache_.clear();
+  }
+  std::unordered_map<std::string, GdkTexture*> cache_;
+};
 
 struct CppshViewData {
   cppsh::NodeId node_id = cppsh::kInvalidNodeId;
@@ -18,8 +93,10 @@ struct CppshViewData {
   cppsh::EventMask event_mask;
   cppsh::linux_platform::ViewEventCallbacks callbacks;
 
-  // Text
+  // Text (pre-shaped GskRenderNodes OR fallback PangoLayout)
   std::shared_ptr<const cppsh::PreparedText> prepared_text;
+  std::vector<GskRenderNode*> cached_text_nodes;
+  bool text_nodes_built = false;
   PangoLayout* cached_layout = nullptr;
 
   // Scroll
@@ -32,9 +109,10 @@ struct CppshViewData {
   cppsh::InputProps input_props;
   bool syncing_input = false;
 
-  // Image
+  // Image (async GTask decoding + shared texture cache)
   cppsh::ImageProps image_props;
   std::string loaded_image_source;
+  uint64_t image_load_gen = 0;
   GdkTexture* texture = nullptr;
 
   // Overlay
@@ -44,8 +122,10 @@ struct CppshViewData {
   GtkWidget* native_widget = nullptr;
   std::function<void(const std::unordered_map<std::string, cppsh::NativeValue>&)> on_native_props;
 
-  // Gestures & Resize
+  // Gestures & Controllers & Resize
   GtkGesture* click_gesture = nullptr;
+  GtkEventController* motion_ctrl = nullptr;
+  GtkEventController* focus_ctrl = nullptr;
   std::function<void(cppsh::Size)> on_resize;
   int last_alloc_w = -1;
   int last_alloc_h = -1;
@@ -69,6 +149,18 @@ guint16 to_u16_color(float c) noexcept {
   return static_cast<guint16>(std::lround(std::clamp(c, 0.0f, 1.0f) * 65535.0f));
 }
 
+void clear_cached_text(CppshViewData* d) {
+  for (GskRenderNode* node : d->cached_text_nodes) {
+    gsk_render_node_unref(node);
+  }
+  d->cached_text_nodes.clear();
+  d->text_nodes_built = false;
+  if (d->cached_layout) {
+    g_object_unref(d->cached_layout);
+    d->cached_layout = nullptr;
+  }
+}
+
 }  // namespace
 
 struct _CppshView {
@@ -78,24 +170,57 @@ struct _CppshView {
 
 G_DEFINE_TYPE(CppshView, cppsh_view, GTK_TYPE_WIDGET)
 
-static void cppsh_view_rebuild_layout(CppshView* self) {
+static void cppsh_view_build_text_nodes(CppshView* self) {
   auto* d = self->data;
   if (!d) return;
-  if (d->cached_layout) {
-    g_object_unref(d->cached_layout);
-    d->cached_layout = nullptr;
-  }
-  if (d->kind != cppsh::ViewKind::Text || !d->prepared_text ||
-      d->prepared_text->content.empty()) {
+  clear_cached_text(d);
+  if (d->kind != cppsh::ViewKind::Text || !d->prepared_text || d->prepared_text->content.empty()) {
+    d->text_nodes_built = true;
     return;
   }
+
   PangoContext* pctx = gtk_widget_get_pango_context(GTK_WIDGET(self));
   if (!pctx) return;
 
+  if (d->prepared_text->has_shaped_runs) {
+    // ZERO Pango shaping on main thread! Construct GskTextNodes directly from engine GlyphRuns.
+    d->cached_text_nodes.reserve(d->prepared_text->runs.size());
+    for (const auto& run : d->prepared_text->runs) {
+      if (run.glyphs.empty()) continue;
+      PangoFont* font = MainFontCache::instance().get(pctx, run.font_desc);
+      if (!font) continue;
+
+      PangoGlyphString* gs = pango_glyph_string_new();
+      pango_glyph_string_set_size(gs, static_cast<int>(run.glyphs.size()));
+      for (size_t i = 0; i < run.glyphs.size(); ++i) {
+        const auto& gi = run.glyphs[i];
+        gs->glyphs[i].glyph = gi.glyph;
+        gs->glyphs[i].geometry.width = gi.width;
+        gs->glyphs[i].geometry.x_offset = gi.x_offset;
+        gs->glyphs[i].geometry.y_offset = gi.y_offset;
+        gs->glyphs[i].attr.is_cluster_start = gi.is_cluster_start ? 1 : 0;
+        gs->glyphs[i].attr.is_color = gi.is_color ? 1 : 0;
+        gs->log_clusters[i] = static_cast<int>(i);
+      }
+
+      GdkRGBA rgba{run.color.r, run.color.g, run.color.b, run.color.a};
+      graphene_point_t origin{run.x, run.y};
+      GskRenderNode* node = gsk_text_node_new(font, gs, &rgba, &origin);
+      pango_glyph_string_free(gs);
+      if (node) {
+        d->cached_text_nodes.push_back(node);
+      }
+    }
+    d->text_nodes_built = true;
+    return;
+  }
+
+  // Fallback path (only when running with non-shaping TextEngine such as FallbackTextEngine)
   d->cached_layout = pango_layout_new(pctx);
   float wrap_w = (d->frame.width > 0.0f) ? d->frame.width : d->prepared_text->wrap_width;
   cppsh::linux_platform::configure_pango_layout(
-      d->cached_layout, d->prepared_text->content, wrap_w);
+      d->cached_layout, d->prepared_text->content, wrap_w, true);
+  d->text_nodes_built = true;
 }
 
 static void cppsh_view_clamp_scroll(CppshView* self, float view_w, float view_h) {
@@ -153,16 +278,17 @@ static void cppsh_view_size_allocate(GtkWidget* widget, int width, int height, i
   float sx = 0.0f;
   float sy = 0.0f;
   if (d->kind == cppsh::ViewKind::Scroll) {
-    bool vp_changed = (width != d->last_alloc_w || height != d->last_alloc_h) && width > 0 && height > 0;
+    bool vp_changed =
+        (width != d->last_alloc_w || height != d->last_alloc_h) && width > 0 && height > 0;
     d->last_alloc_w = width;
     d->last_alloc_h = height;
     cppsh_view_clamp_scroll(self, static_cast<float>(width), static_cast<float>(height));
     sx = d->scroll_offset.x;
     sy = d->scroll_offset.y;
     if (vp_changed && d->event_mask.has(cppsh::EventMask::kScroll) && d->callbacks.on_scroll) {
-      d->callbacks.on_scroll(d->node_id,
-                             cppsh::ScrollMetrics{sx, sy, static_cast<float>(width),
-                                                  static_cast<float>(height)});
+      d->callbacks.on_scroll(
+          d->node_id,
+          cppsh::ScrollMetrics{sx, sy, static_cast<float>(width), static_cast<float>(height)});
     }
   }
 
@@ -215,6 +341,17 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
 
   graphene_rect_t rect{{0.0f, 0.0f}, {w, h}};
 
+  // Outset box shadow (drawn behind background)
+  if (s.box_shadow.has_value() && !s.box_shadow->inset && !s.box_shadow->color.is_transparent() &&
+      w > 0.0f && h > 0.0f) {
+    const auto& bs = *s.box_shadow;
+    GskRoundedRect rr;
+    gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+    GdkRGBA sc{bs.color.r, bs.color.g, bs.color.b, bs.color.a};
+    gtk_snapshot_append_outset_shadow(
+        snapshot, &rr, &sc, bs.offset_x, bs.offset_y, bs.spread_radius, bs.blur_radius);
+  }
+
   // Overlay modal backdrop
   if (d->kind == cppsh::ViewKind::Overlay && d->overlay_props.modal &&
       !d->overlay_props.backdrop_color.is_transparent() && w > 0.0f && h > 0.0f) {
@@ -235,6 +372,17 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     } else {
       gtk_snapshot_append_color(snapshot, &bg, &rect);
     }
+  }
+
+  // Inset box shadow (drawn inside background)
+  if (s.box_shadow.has_value() && s.box_shadow->inset && !s.box_shadow->color.is_transparent() &&
+      w > 0.0f && h > 0.0f) {
+    const auto& bs = *s.box_shadow;
+    GskRoundedRect rr;
+    gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+    GdkRGBA sc{bs.color.r, bs.color.g, bs.color.b, bs.color.a};
+    gtk_snapshot_append_inset_shadow(
+        snapshot, &rr, &sc, bs.offset_x, bs.offset_y, bs.spread_radius, bs.blur_radius);
   }
 
   if (d->kind == cppsh::ViewKind::Image && d->texture && w > 0.0f && h > 0.0f) {
@@ -279,6 +427,43 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     }
   }
 
+  if (d->kind == cppsh::ViewKind::Text && d->prepared_text && !d->prepared_text->content.empty()) {
+    if (!d->text_nodes_built) {
+      cppsh_view_build_text_nodes(self);
+    }
+    if (!d->cached_text_nodes.empty()) {
+      for (GskRenderNode* node : d->cached_text_nodes) {
+        gtk_snapshot_append_node(snapshot, node);
+      }
+    } else if (d->cached_layout) {
+      GdkRGBA fg{0.0f, 0.0f, 0.0f, 1.0f};
+      gtk_snapshot_append_layout(snapshot, d->cached_layout, &fg);
+    }
+  }
+
+  // Overflow clipping for children (supports borderRadius rounded clipping!)
+  bool pushed_clip = false;
+  if ((s.overflow == cppsh::Overflow::Hidden || d->kind == cppsh::ViewKind::Scroll) && w > 0.0f &&
+      h > 0.0f) {
+    if (s.border_radius > 0.0f) {
+      GskRoundedRect rr;
+      gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+      gtk_snapshot_push_rounded_clip(snapshot, &rr);
+    } else {
+      gtk_snapshot_push_clip(snapshot, &rect);
+    }
+    pushed_clip = true;
+  }
+
+  for (GtkWidget* child = gtk_widget_get_first_child(widget); child != nullptr;
+       child = gtk_widget_get_next_sibling(child)) {
+    gtk_widget_snapshot_child(widget, child, snapshot);
+  }
+
+  if (pushed_clip) {
+    gtk_snapshot_pop(snapshot);
+  }
+
   if (s.border_width > 0.0f && !s.border_color.is_transparent() && w > 0.0f && h > 0.0f) {
     GskRoundedRect rr;
     gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
@@ -286,21 +471,6 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     GdkRGBA bc{s.border_color.r, s.border_color.g, s.border_color.b, s.border_color.a};
     GdkRGBA colors[4] = {bc, bc, bc, bc};
     gtk_snapshot_append_border(snapshot, &rr, widths, colors);
-  }
-
-  if (d->kind == cppsh::ViewKind::Text && d->prepared_text && !d->prepared_text->content.empty()) {
-    if (!d->cached_layout) {
-      cppsh_view_rebuild_layout(self);
-    }
-    if (d->cached_layout) {
-      GdkRGBA fg{0.0f, 0.0f, 0.0f, 1.0f};
-      gtk_snapshot_append_layout(snapshot, d->cached_layout, &fg);
-    }
-  }
-
-  for (GtkWidget* child = gtk_widget_get_first_child(widget); child != nullptr;
-       child = gtk_widget_get_next_sibling(child)) {
-    gtk_widget_snapshot_child(widget, child, snapshot);
   }
 
   if (d->kind == cppsh::ViewKind::Scroll && d->scroll_config.shows_indicator && w > 0.0f &&
@@ -357,10 +527,7 @@ static void cppsh_view_dispose(GObject* object) {
 static void cppsh_view_finalize(GObject* object) {
   auto* self = CPPSH_VIEW(object);
   if (self->data) {
-    if (self->data->cached_layout) {
-      g_object_unref(self->data->cached_layout);
-      self->data->cached_layout = nullptr;
-    }
+    clear_cached_text(self->data);
     if (self->data->texture) {
       g_object_unref(self->data->texture);
       self->data->texture = nullptr;
@@ -387,7 +554,7 @@ static void cppsh_view_init(CppshView* self) {
   gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_VISIBLE);
 }
 
-static void on_click_released(GtkGestureClick* /*gesture*/,
+static void on_click_released(GtkGestureClick* gesture,
                               int /*n_press*/,
                               double x,
                               double y,
@@ -397,7 +564,41 @@ static void on_click_released(GtkGestureClick* /*gesture*/,
   int w = gtk_widget_get_width(GTK_WIDGET(self));
   int h = gtk_widget_get_height(GTK_WIDGET(self));
   if (x >= 0.0 && y >= 0.0 && x <= static_cast<double>(w) && y <= static_cast<double>(h)) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
     self->data->callbacks.on_press(self->data->node_id);
+  }
+}
+
+static void on_motion_enter(GtkEventControllerMotion*, double, double, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data) return;
+  if (self->data->event_mask.has(cppsh::EventMask::kHoverIn) && self->data->callbacks.on_hover_in) {
+    self->data->callbacks.on_hover_in(self->data->node_id);
+  }
+}
+
+static void on_motion_leave(GtkEventControllerMotion*, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data) return;
+  if (self->data->event_mask.has(cppsh::EventMask::kHoverOut) &&
+      self->data->callbacks.on_hover_out) {
+    self->data->callbacks.on_hover_out(self->data->node_id);
+  }
+}
+
+static void on_focus_enter(GtkEventControllerFocus*, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data) return;
+  if (self->data->event_mask.has(cppsh::EventMask::kFocus) && self->data->callbacks.on_focus) {
+    self->data->callbacks.on_focus(self->data->node_id);
+  }
+}
+
+static void on_focus_leave(GtkEventControllerFocus*, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data) return;
+  if (self->data->event_mask.has(cppsh::EventMask::kBlur) && self->data->callbacks.on_blur) {
+    self->data->callbacks.on_blur(self->data->node_id);
   }
 }
 
@@ -411,7 +612,6 @@ static void on_overlay_backdrop_click(GtkGestureClick* /*gesture*/,
   if (!d || d->kind != cppsh::ViewKind::Overlay || !d->overlay_props.dismiss_on_outside_press) {
     return;
   }
-  // Dismiss only if click fell outside every direct child of the overlay
   for (GtkWidget* child = gtk_widget_get_first_child(GTK_WIDGET(self)); child != nullptr;
        child = gtk_widget_get_next_sibling(child)) {
     if (!CPPSH_IS_VIEW(child)) continue;
@@ -487,6 +687,59 @@ static void on_input_activate(GtkText* text_widget, gpointer user_data) {
   }
 }
 
+// Async GTask image loader payload
+struct AsyncImageJob {
+  GWeakRef view_ref;
+  std::string path;
+  uint64_t gen = 0;
+
+  AsyncImageJob(CppshView* v, std::string p, uint64_t g) : path(std::move(p)), gen(g) {
+    g_weak_ref_init(&view_ref, v);
+  }
+  ~AsyncImageJob() { g_weak_ref_clear(&view_ref); }
+};
+
+static void async_image_worker(GTask* task,
+                               gpointer /*source_object*/,
+                               gpointer task_data,
+                               GCancellable* /*cancellable*/) {
+  auto* job = static_cast<AsyncImageJob*>(task_data);
+  GError* err = nullptr;
+  GdkTexture* tex = gdk_texture_new_from_filename(job->path.c_str(), &err);
+  if (err) {
+    g_task_return_error(task, err);
+  } else {
+    g_task_return_pointer(task, tex, g_object_unref);
+  }
+}
+
+static void async_image_finished(GObject* /*source*/, GAsyncResult* res, gpointer user_data) {
+  auto* job = static_cast<AsyncImageJob*>(user_data);
+  GError* err = nullptr;
+  auto* tex = static_cast<GdkTexture*>(g_task_propagate_pointer(G_TASK(res), &err));
+  if (err) {
+    std::fprintf(stderr,
+                 "[cppsh-linux] failed to load image '%s': %s\n",
+                 job->path.c_str(),
+                 err->message);
+    g_error_free(err);
+  } else if (tex) {
+    MainTextureCache::instance().put(job->path, tex);
+    if (auto* obj = g_weak_ref_get(&job->view_ref)) {
+      auto* self = CPPSH_VIEW(obj);
+      if (self->data && self->data->image_load_gen == job->gen &&
+          self->data->loaded_image_source == job->path) {
+        if (self->data->texture) g_object_unref(self->data->texture);
+        self->data->texture = GDK_TEXTURE(g_object_ref(tex));
+        gtk_widget_queue_draw(GTK_WIDGET(self));
+      }
+      g_object_unref(obj);
+    }
+    g_object_unref(tex);
+  }
+  delete job;
+}
+
 namespace cppsh::linux_platform {
 
 CppshView* cppsh_view_new(NodeId id, ViewKind kind) {
@@ -523,8 +776,9 @@ void cppsh_view_set_frame(CppshView* self, Bounds frame) {
   if (!self || !self->data) return;
   bool width_changed = std::fabs(self->data->frame.width - frame.width) > 0.01f;
   self->data->frame = frame;
-  if (width_changed && self->data->kind == ViewKind::Text && self->data->prepared_text) {
-    cppsh_view_rebuild_layout(self);
+  if (width_changed && self->data->kind == ViewKind::Text && self->data->prepared_text &&
+      !self->data->prepared_text->has_shaped_runs) {
+    self->data->text_nodes_built = false;
   }
   if (GtkWidget* parent = gtk_widget_get_parent(GTK_WIDGET(self))) {
     gtk_widget_queue_allocate(parent);
@@ -535,6 +789,14 @@ void cppsh_view_set_frame(CppshView* self, Bounds frame) {
 void cppsh_view_set_style(CppshView* self, ViewStyle style) {
   if (!self || !self->data) return;
   self->data->style = style;
+  if (self->data->kind != ViewKind::Scroll && self->data->kind != ViewKind::Input) {
+    gtk_widget_set_overflow(
+        GTK_WIDGET(self),
+        style.overflow == Overflow::Hidden ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
+  }
+  if (style.focusable) {
+    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
+  }
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
@@ -548,7 +810,7 @@ void cppsh_view_set_anim_transform(CppshView* self, AnimTransform transform) {
 void cppsh_view_set_text_layout(CppshView* self, std::shared_ptr<const PreparedText> layout) {
   if (!self || !self->data) return;
   self->data->prepared_text = std::move(layout);
-  cppsh_view_rebuild_layout(self);
+  clear_cached_text(self->data);
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
@@ -612,20 +874,23 @@ void cppsh_view_set_image_props(CppshView* self, ImageProps props) {
   d->image_props = std::move(props);
 
   if (d->image_props.source != d->loaded_image_source) {
+    ++d->image_load_gen;
     if (d->texture) {
       g_object_unref(d->texture);
       d->texture = nullptr;
     }
     d->loaded_image_source = d->image_props.source;
     if (!d->loaded_image_source.empty()) {
-      GError* err = nullptr;
-      d->texture = gdk_texture_new_from_filename(d->loaded_image_source.c_str(), &err);
-      if (err) {
-        std::fprintf(stderr,
-                     "[cppsh-linux] failed to load image '%s': %s\n",
-                     d->loaded_image_source.c_str(),
-                     err->message);
-        g_error_free(err);
+      // 1. Check main-thread texture cache first (O(1))
+      if (GdkTexture* cached = MainTextureCache::instance().get(d->loaded_image_source)) {
+        d->texture = cached;
+      } else {
+        // 2. Decode off the main thread via GTK's GTask thread pool!
+        auto* job = new AsyncImageJob(self, d->loaded_image_source, d->image_load_gen);
+        GTask* task = g_task_new(nullptr, nullptr, async_image_finished, job);
+        g_task_set_task_data(task, job, nullptr);
+        g_task_run_in_thread(task, async_image_worker);
+        g_object_unref(task);
       }
     }
   }
@@ -670,6 +935,7 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
   d->event_mask = mask;
   d->callbacks = std::move(callbacks);
 
+  // Press
   if (mask.has(EventMask::kPress)) {
     if (!d->click_gesture) {
       GtkGesture* gesture = gtk_gesture_click_new();
@@ -685,6 +951,35 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
       d->click_gesture = nullptr;
     }
     gtk_widget_set_cursor(GTK_WIDGET(self), nullptr);
+  }
+
+  // Hover (Motion controller)
+  bool wants_hover = mask.has(EventMask::kHoverIn) || mask.has(EventMask::kHoverOut);
+  if (wants_hover && !d->motion_ctrl) {
+    GtkEventController* mctrl = gtk_event_controller_motion_new();
+    g_signal_connect(mctrl, "enter", G_CALLBACK(on_motion_enter), self);
+    g_signal_connect(mctrl, "leave", G_CALLBACK(on_motion_leave), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), mctrl);
+    d->motion_ctrl = mctrl;
+  } else if (!wants_hover && d->motion_ctrl) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), d->motion_ctrl);
+    d->motion_ctrl = nullptr;
+  }
+
+  // Focus controller
+  bool wants_focus = mask.has(EventMask::kFocus) || mask.has(EventMask::kBlur);
+  if (wants_focus) {
+    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
+    if (!d->focus_ctrl) {
+      GtkEventController* fctrl = gtk_event_controller_focus_new();
+      g_signal_connect(fctrl, "enter", G_CALLBACK(on_focus_enter), self);
+      g_signal_connect(fctrl, "leave", G_CALLBACK(on_focus_leave), self);
+      gtk_widget_add_controller(GTK_WIDGET(self), fctrl);
+      d->focus_ctrl = fctrl;
+    }
+  } else if (!wants_focus && d->focus_ctrl) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), d->focus_ctrl);
+    d->focus_ctrl = nullptr;
   }
 }
 

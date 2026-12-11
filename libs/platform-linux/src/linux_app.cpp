@@ -54,10 +54,20 @@ KeyEvent make_key_event(guint keyval, GdkModifierType state) {
   return ev;
 }
 
+ColorScheme detect_color_scheme() {
+  if (GtkSettings* settings = gtk_settings_get_default()) {
+    gboolean prefer_dark = FALSE;
+    g_object_get(settings, "gtk-application-prefer-dark-theme", &prefer_dark, nullptr);
+    if (prefer_dark) return ColorScheme::Dark;
+  }
+  return ColorScheme::Light;
+}
+
 }  // namespace
 
-struct CppshSurface::State {
+struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::State> {
   std::atomic<bool> alive{true};
+  std::atomic<bool> drain_scheduled{false};
   std::mutex batch_mu;
   std::deque<MountBatch> pending_batches;
 
@@ -69,6 +79,14 @@ struct CppshSurface::State {
   GtkWidget* error_box = nullptr;
   GtkWidget* error_label = nullptr;
   GtkCssProvider* overlay_css = nullptr;
+
+  GtkEventController* key_ctrl = nullptr;
+  GWeakRef key_ctrl_owner_ref{};
+  bool has_key_ctrl_owner_ref = false;
+  GWeakRef root_view_ref{};
+  bool has_root_view_ref = false;
+  gulong theme_notify_id = 0;
+  gulong scale_notify_id = 0;
 
   GFileMonitor* file_monitor = nullptr;
   guint reload_debounce_id = 0;
@@ -82,6 +100,19 @@ struct CppshSurface::State {
   gint64 last_frame_time_us = 0;
   std::unique_ptr<Engine> engine;
 
+  struct WeakBox {
+    std::weak_ptr<State> state;
+    NodeId id = kInvalidNodeId;
+  };
+
+  static void delete_weak_box(gpointer data, GClosure*) {
+    delete static_cast<WeakBox*>(data);
+  }
+
+  static void destroy_weak_box(gpointer data) {
+    delete static_cast<WeakBox*>(data);
+  }
+
   void apply_anim_updates(const std::vector<NodeAnimUpdate>& updates) {
     for (const auto& u : updates) {
       if (auto it = views.find(u.node_id); it != views.end()) {
@@ -91,7 +122,8 @@ struct CppshSurface::State {
   }
 
   static gboolean on_anim_tick(GtkWidget*, GdkFrameClock* clock, gpointer user_data) {
-    auto* s = static_cast<State*>(user_data);
+    auto* box = static_cast<WeakBox*>(user_data);
+    auto s = box ? box->state.lock() : nullptr;
     if (!s || !s->alive.load()) return G_SOURCE_REMOVE;
     gint64 now_us = gdk_frame_clock_get_frame_time(clock);
     double dt_s = 1.0 / 60.0;
@@ -116,7 +148,10 @@ struct CppshSurface::State {
     if (animator.has_active_animations() && anim_tick_id == 0) {
       last_frame_time_us = 0;
       anim_tick_id = gtk_widget_add_tick_callback(
-          GTK_WIDGET(root_view), &State::on_anim_tick, this, nullptr);
+          GTK_WIDGET(root_view),
+          &State::on_anim_tick,
+          new WeakBox{weak_from_this(), kInvalidNodeId},
+          &State::destroy_weak_box);
     }
   }
 
@@ -167,32 +202,28 @@ struct CppshSurface::State {
       }
       gtk_window_set_child(GTK_WINDOW(win), view_w);
 
-      cppsh_view_set_resize_callback(CPPSH_VIEW(view_w), [this, id](Size sz) {
-        if (alive.load() && engine) engine->resize_window(id, sz);
+      std::weak_ptr<State> weak_self = weak_from_this();
+      cppsh_view_set_resize_callback(CPPSH_VIEW(view_w), [weak_self, id](Size sz) {
+        if (auto s = weak_self.lock(); s && s->alive.load() && s->engine) {
+          s->engine->resize_window(id, sz);
+        }
       });
 
-      struct CloseCtx {
-        State* state;
-        NodeId id;
-      };
-      auto* cctx = new CloseCtx{this, id};
       g_signal_connect_data(
           win,
           "close-request",
           G_CALLBACK(+[](GtkWindow* /*w*/, gpointer data) -> gboolean {
-            auto* c = static_cast<CloseCtx*>(data);
-            if (c->state && c->state->alive.load() && c->state->engine) {
-              c->state->engine->dispatch_close(c->id);
+            auto* b = static_cast<WeakBox*>(data);
+            if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
+              s->engine->dispatch_close(b->id);
             }
             return FALSE;
           }),
-          cctx,
-          [](gpointer data, GClosure*) { delete static_cast<CloseCtx*>(data); },
+          new WeakBox{weak_self, id},
+          &State::delete_weak_box,
           static_cast<GConnectFlags>(0));
 
-      // Key handler for secondary window
       GtkEventController* kctrl = gtk_event_controller_key_new();
-      auto* kctx = new CloseCtx{this, id};
       g_signal_connect_data(
           kctrl,
           "key-pressed",
@@ -201,14 +232,14 @@ struct CppshSurface::State {
                          guint,
                          GdkModifierType st,
                          gpointer data) -> gboolean {
-            auto* c = static_cast<CloseCtx*>(data);
-            if (c->state && c->state->alive.load() && c->state->engine) {
-              c->state->engine->dispatch_key_down(c->id, make_key_event(keyval, st));
+            auto* b = static_cast<WeakBox*>(data);
+            if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
+              s->engine->dispatch_key_down(b->id, make_key_event(keyval, st));
             }
             return FALSE;
           }),
-          kctx,
-          [](gpointer data, GClosure*) { delete static_cast<CloseCtx*>(data); },
+          new WeakBox{weak_self, id},
+          &State::delete_weak_box,
           static_cast<GConnectFlags>(0));
       gtk_widget_add_controller(win, kctrl);
 
@@ -220,6 +251,7 @@ struct CppshSurface::State {
   }
 
   void apply_batch(const MountBatch& batch) {
+    std::weak_ptr<State> weak_self = weak_from_this();
     for (const auto& item : batch.items) {
       if (const auto* create = std::get_if<MountCreateView>(&item)) {
         CppshView* v = cppsh_view_new(create->id, create->kind);
@@ -234,7 +266,6 @@ struct CppshSurface::State {
         GtkWidget* child = cit->second;
         ViewKind child_kind = cppsh_view_get_kind(CPPSH_VIEW(child));
 
-        // Floating Overlay mounts directly into the window's GtkOverlay above all content
         if (child_kind == ViewKind::Overlay) {
           if (overlay && gtk_widget_get_parent(child) != overlay) {
             if (gtk_widget_get_parent(child) != nullptr) {
@@ -246,7 +277,6 @@ struct CppshSurface::State {
           continue;
         }
 
-        // Secondary Window mounts into its own GtkWindow (handled in MountSetWindowProps)
         if (child_kind == ViewKind::Window && secondary_windows.contains(ins->child)) {
           continue;
         }
@@ -346,9 +376,9 @@ struct CppshSurface::State {
             auto fit = options.native_widgets.find(np->props.component);
             if (fit != options.native_widgets.end() && fit->second) {
               NodeId nid = np->id;
-              auto host = fit->second(nid, [this, nid](NativeValue payload) {
-                if (alive.load() && engine) {
-                  engine->dispatch_native_event(nid, std::move(payload));
+              auto host = fit->second(nid, [weak_self, nid](NativeValue payload) {
+                if (auto s = weak_self.lock(); s && s->alive.load() && s->engine) {
+                  s->engine->dispatch_native_event(nid, std::move(payload));
                 }
               });
               cppsh_view_attach_native_widget(view, host.widget, std::move(host.on_props));
@@ -359,20 +389,41 @@ struct CppshSurface::State {
       } else if (const auto* mask = std::get_if<MountSetEventMask>(&item)) {
         if (auto it = views.find(mask->id); it != views.end()) {
           ViewEventCallbacks cbs;
-          cbs.on_press = [this](NodeId nid) {
-            if (alive.load() && engine) engine->dispatch_press(nid);
+          cbs.on_press = [weak_self](NodeId nid) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_press(nid);
           };
-          cbs.on_change_text = [this](NodeId nid, std::string txt) {
-            if (alive.load() && engine) engine->dispatch_change_text(nid, std::move(txt));
+          cbs.on_change_text = [weak_self](NodeId nid, std::string txt) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_change_text(nid, std::move(txt));
           };
-          cbs.on_submit = [this](NodeId nid, std::string txt) {
-            if (alive.load() && engine) engine->dispatch_submit(nid, std::move(txt));
+          cbs.on_submit = [weak_self](NodeId nid, std::string txt) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_submit(nid, std::move(txt));
           };
-          cbs.on_scroll = [this](NodeId nid, ScrollMetrics metrics) {
-            if (alive.load() && engine) engine->dispatch_scroll(nid, metrics);
+          cbs.on_scroll = [weak_self](NodeId nid, ScrollMetrics metrics) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_scroll(nid, metrics);
           };
-          cbs.on_dismiss = [this](NodeId nid) {
-            if (alive.load() && engine) engine->dispatch_dismiss(nid);
+          cbs.on_dismiss = [weak_self](NodeId nid) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_dismiss(nid);
+          };
+          cbs.on_hover_in = [weak_self](NodeId nid) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_hover_in(nid);
+          };
+          cbs.on_hover_out = [weak_self](NodeId nid) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_hover_out(nid);
+          };
+          cbs.on_focus = [weak_self](NodeId nid) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_focus(nid);
+          };
+          cbs.on_blur = [weak_self](NodeId nid) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_blur(nid);
           };
           cppsh_view_set_event_mask(CPPSH_VIEW(it->second), mask->mask, std::move(cbs));
         }
@@ -394,6 +445,7 @@ struct CppshSurface::State {
   }
 
   void drain_batches() {
+    drain_scheduled.store(false, std::memory_order_release);
     if (!alive.load()) return;
     std::deque<MountBatch> local;
     {
@@ -407,10 +459,42 @@ struct CppshSurface::State {
 
   void shutdown() {
     if (!alive.exchange(false)) return;
-    if (anim_tick_id != 0 && root_view) {
-      gtk_widget_remove_tick_callback(GTK_WIDGET(root_view), anim_tick_id);
+
+    if (has_key_ctrl_owner_ref) {
+      if (auto* owner = static_cast<GtkWidget*>(g_weak_ref_get(&key_ctrl_owner_ref))) {
+        if (key_ctrl) {
+          gtk_widget_remove_controller(owner, key_ctrl);
+        }
+        g_object_unref(owner);
+      }
+      g_weak_ref_clear(&key_ctrl_owner_ref);
+      has_key_ctrl_owner_ref = false;
+      key_ctrl = nullptr;
+    }
+    if (theme_notify_id != 0) {
+      if (GtkSettings* settings = gtk_settings_get_default()) {
+        if (g_signal_handler_is_connected(settings, theme_notify_id)) {
+          g_signal_handler_disconnect(settings, theme_notify_id);
+        }
+      }
+      theme_notify_id = 0;
+    }
+    if (has_root_view_ref) {
+      if (auto* rv = static_cast<GtkWidget*>(g_weak_ref_get(&root_view_ref))) {
+        if (scale_notify_id != 0 && g_signal_handler_is_connected(rv, scale_notify_id)) {
+          g_signal_handler_disconnect(rv, scale_notify_id);
+        }
+        if (anim_tick_id != 0) {
+          gtk_widget_remove_tick_callback(rv, anim_tick_id);
+        }
+        g_object_unref(rv);
+      }
+      g_weak_ref_clear(&root_view_ref);
+      has_root_view_ref = false;
+      scale_notify_id = 0;
       anim_tick_id = 0;
     }
+
     animator.clear();
     if (reload_debounce_id != 0) {
       g_source_remove(reload_debounce_id);
@@ -455,9 +539,6 @@ struct CppshSurface::State {
     error_label = nullptr;
     primary_window = nullptr;
   }
-  struct DrainPayload {
-    std::weak_ptr<State> state;
-  };
 
   struct ErrorPayload {
     std::weak_ptr<State> state;
@@ -465,11 +546,10 @@ struct CppshSurface::State {
   };
 
   static gboolean on_main_drain(gpointer user_data) {
-    auto* payload = static_cast<DrainPayload*>(user_data);
-    if (auto s = payload->state.lock()) {
+    auto* box = static_cast<WeakBox*>(user_data);
+    if (auto s = box->state.lock()) {
       s->drain_batches();
     }
-    delete payload;
     return G_SOURCE_REMOVE;
   }
 
@@ -483,9 +563,11 @@ struct CppshSurface::State {
   }
 
   static gboolean on_reload_debounce(gpointer user_data) {
-    auto* s = static_cast<State*>(user_data);
-    s->reload_debounce_id = 0;
-    s->trigger_reload_from_disk();
+    auto* box = static_cast<WeakBox*>(user_data);
+    if (auto s = box->state.lock()) {
+      s->reload_debounce_id = 0;
+      s->trigger_reload_from_disk();
+    }
     return G_SOURCE_REMOVE;
   }
 
@@ -500,12 +582,18 @@ struct CppshSurface::State {
         event_type != G_FILE_MONITOR_EVENT_MOVED_IN) {
       return;
     }
-    auto* s = static_cast<State*>(user_data);
-    if (!s->alive.load()) return;
+    auto* box = static_cast<WeakBox*>(user_data);
+    auto s = box ? box->state.lock() : nullptr;
+    if (!s || !s->alive.load()) return;
     if (s->reload_debounce_id != 0) {
       g_source_remove(s->reload_debounce_id);
     }
-    s->reload_debounce_id = g_timeout_add(60, &State::on_reload_debounce, s);
+    s->reload_debounce_id = g_timeout_add_full(
+        G_PRIORITY_DEFAULT,
+        60,
+        &State::on_reload_debounce,
+        new WeakBox{s->weak_from_this(), kInvalidNodeId},
+        &State::destroy_weak_box);
   }
 
   static gboolean on_surface_key_pressed(GtkEventControllerKey*,
@@ -513,7 +601,8 @@ struct CppshSurface::State {
                                          guint,
                                          GdkModifierType mods,
                                          gpointer user_data) {
-    auto* s = static_cast<State*>(user_data);
+    auto* box = static_cast<WeakBox*>(user_data);
+    auto s = box ? box->state.lock() : nullptr;
     if (!s || !s->alive.load()) return FALSE;
 
     if ((mods & GDK_CONTROL_MASK) && (keyval == GDK_KEY_r || keyval == GDK_KEY_R)) {
@@ -590,20 +679,72 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   state_->error_label = err_label;
   gtk_overlay_add_overlay(GTK_OVERLAY(overlay), err_box);
 
-  // Key controller attached on primary window if present, else on overlay
-  GtkEventController* key_ctrl = gtk_event_controller_key_new();
-  g_signal_connect(key_ctrl, "key-pressed", G_CALLBACK(&State::on_surface_key_pressed), state_.get());
-  gtk_widget_add_controller(primary_window ? GTK_WIDGET(primary_window) : overlay, key_ctrl);
-
   std::weak_ptr<State> weak_state = state_;
+
+  // Safe key controller (weak_ptr + removed cleanly in shutdown)
+  GtkEventController* key_ctrl = gtk_event_controller_key_new();
+  g_signal_connect_data(key_ctrl,
+                        "key-pressed",
+                        G_CALLBACK(&State::on_surface_key_pressed),
+                        new State::WeakBox{weak_state, kInvalidNodeId},
+                        &State::delete_weak_box,
+                        static_cast<GConnectFlags>(0));
+  GtkWidget* key_owner = primary_window ? GTK_WIDGET(primary_window) : overlay;
+  gtk_widget_add_controller(key_owner, key_ctrl);
+  state_->key_ctrl = key_ctrl;
+  g_weak_ref_init(&state_->key_ctrl_owner_ref, key_owner);
+  state_->has_key_ctrl_owner_ref = true;
+
+  g_weak_ref_init(&state_->root_view_ref, root);
+  state_->has_root_view_ref = true;
+
   cppsh_view_set_resize_callback(root, [weak_state](Size sz) {
-    if (auto s = weak_state.lock(); s && s->engine) {
+    if (auto s = weak_state.lock(); s && s->alive.load() && s->engine) {
       s->engine->resize(sz);
     }
   });
 
+  // Watch color scheme & fractional HiDPI scale factor
+  if (GtkSettings* settings = gtk_settings_get_default()) {
+    state_->theme_notify_id = g_signal_connect_data(
+        settings,
+        "notify::gtk-application-prefer-dark-theme",
+        G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
+          auto* b = static_cast<State::WeakBox*>(data);
+          if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
+            s->engine->set_color_scheme(detect_color_scheme());
+          }
+        }),
+        new State::WeakBox{weak_state, kInvalidNodeId},
+        &State::delete_weak_box,
+        static_cast<GConnectFlags>(0));
+  }
+
+  state_->scale_notify_id = g_signal_connect_data(
+      root,
+      "notify::scale-factor",
+      G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer data) {
+        auto* b = static_cast<State::WeakBox*>(data);
+        if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
+          auto* w = GTK_WIDGET(obj);
+          double scale = static_cast<double>(gtk_widget_get_scale_factor(w));
+          if (GtkNative* native = gtk_widget_get_native(w)) {
+            if (GdkSurface* surf = gtk_native_get_surface(native)) {
+              double frac = gdk_surface_get_scale(surf);
+              if (frac > 0.0) scale = frac;
+            }
+          }
+          s->engine->set_scale_factor(static_cast<float>(scale));
+        }
+      }),
+      new State::WeakBox{weak_state, kInvalidNodeId},
+      &State::delete_weak_box,
+      static_cast<GConnectFlags>(0));
+
   Engine::Config cfg;
   cfg.initial_viewport = state_->options.initial_viewport;
+  cfg.initial_color_scheme = detect_color_scheme();
+  cfg.initial_scale_factor = static_cast<float>(std::max(1, gtk_widget_get_scale_factor(GTK_WIDGET(root))));
   cfg.registry = state_->options.registry;
   cfg.text_engine_factory = []() { return std::make_shared<PangoTextEngine>(); };
 
@@ -646,7 +787,6 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
                 GError* err = nullptr;
                 char* txt = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(source), res, &err);
                 if (err) {
-                  std::string msg = err->message ? err->message : "clipboard read failed";
                   g_error_free(err);
                   if (rpl->done) rpl->done(NativeAsyncResult::resolve(NativeValue("")));
                 } else {
@@ -662,6 +802,7 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
         p);
   };
 
+  // Coalesced high-priority main-loop wakeup (ahead of GTK paint!)
   cfg.on_mount = [weak_state](MountBatch batch) {
     if (auto s = weak_state.lock()) {
       if (!s->alive.load()) return;
@@ -669,7 +810,13 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
         std::lock_guard lock(s->batch_mu);
         s->pending_batches.push_back(std::move(batch));
       }
-      g_main_context_invoke(nullptr, &State::on_main_drain, new State::DrainPayload{weak_state});
+      if (!s->drain_scheduled.exchange(true, std::memory_order_acq_rel)) {
+        g_main_context_invoke_full(nullptr,
+                                   G_PRIORITY_HIGH_IDLE,
+                                   &State::on_main_drain,
+                                   new State::WeakBox{weak_state, kInvalidNodeId},
+                                   &State::destroy_weak_box);
+      }
     }
   };
   cfg.on_error = [weak_state](std::string err) {
@@ -689,12 +836,18 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
     state_->file_monitor = g_file_monitor_file(gfile, G_FILE_MONITOR_NONE, nullptr, &merr);
     g_object_unref(gfile);
     if (merr) {
-      std::fprintf(stderr, "[cppsh] failed to watch '%s': %s\n",
-                   state_->options.watch_path.c_str(), merr->message);
+      std::fprintf(stderr,
+                   "[cppsh] failed to watch '%s': %s\n",
+                   state_->options.watch_path.c_str(),
+                   merr->message);
       g_error_free(merr);
     } else if (state_->file_monitor) {
-      g_signal_connect(
-          state_->file_monitor, "changed", G_CALLBACK(&State::on_file_changed), state_.get());
+      g_signal_connect_data(state_->file_monitor,
+                            "changed",
+                            G_CALLBACK(&State::on_file_changed),
+                            new State::WeakBox{weak_state, kInvalidNodeId},
+                            &State::delete_weak_box,
+                            static_cast<GConnectFlags>(0));
     }
   }
 }

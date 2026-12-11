@@ -145,3 +145,78 @@ TEST_CASE("ReactiveGraph: owner cleanups run on re-execution and disposal") {
   g.dispose_owner(root);
   REQUIRE(log == std::vector<std::string>{"run-0", "cleanup-0", "run-1", "cleanup-1", "root-cleanup"});
 }
+
+TEST_CASE("ReactiveGraph: dynamic dependency switching unlinks unused signals") {
+  ReactiveGraph g;
+  bool use_a = true;
+  int a = 1, b = 100;
+  int runs = 0, observed = 0;
+  SignalId s_flag{}, s_a{}, s_b{};
+
+  g.create_root([&](OwnerId) {
+    s_flag = g.create_signal();
+    s_a = g.create_signal();
+    s_b = g.create_signal();
+    g.create_effect([&]() {
+      g.track_signal(s_flag);
+      ++runs;
+      if (use_a) {
+        g.track_signal(s_a);
+        observed = a;
+      } else {
+        g.track_signal(s_b);
+        observed = b;
+      }
+    });
+  });
+
+  CHECK(runs == 1);
+  CHECK(observed == 1);
+
+  // b is not tracked -> must not trigger effect
+  b = 200;
+  g.notify_signal(s_b);
+  CHECK(runs == 1);
+
+  // Switch branch to b
+  use_a = false;
+  g.notify_signal(s_flag);
+  CHECK(runs == 2);
+  CHECK(observed == 200);
+
+  // a was unlinked -> must not trigger effect!
+  a = 999;
+  g.notify_signal(s_a);
+  CHECK(runs == 2);
+
+  // b now triggers effect
+  b = 300;
+  g.notify_signal(s_b);
+  CHECK(runs == 3);
+  CHECK(observed == 300);
+}
+
+TEST_CASE("ReactiveGraph: context inheritance and error boundary dispatch") {
+  ReactiveGraph g;
+  std::optional<uint32_t> outer_val;
+  std::optional<uint32_t> inner_val;
+  std::string caught;
+
+  g.create_root([&](OwnerId root) {
+    g.set_context(1, 42);
+    g.set_error_handler([&](const std::string& e) { caught = e; });
+    outer_val = g.get_context(1);
+
+    OwnerId child = g.create_child_owner(root);
+    g.run_with_owner(child, [&]() {
+      CHECK(g.get_context(1) == 42u);
+      g.set_context(1, 99);
+      inner_val = g.get_context(1);
+      CHECK(g.dispatch_error("boom"));
+    });
+  });
+
+  CHECK(outer_val == 42u);
+  CHECK(inner_val == 99u);
+  CHECK(caught == "boom");
+}

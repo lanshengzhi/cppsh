@@ -9,272 +9,520 @@ namespace cppsh::detail {
 
 namespace {
 
-std::optional<double> read_number(JSContext* ctx, JSValueConst val) {
+inline bool read_number(JSContext* ctx, JSValueConst val, double& out) noexcept {
   if (JS_IsNumber(val)) {
-    double d = 0.0;
-    if (JS_ToFloat64(ctx, &d, val) == 0) {
-      return d;
-    }
+    return JS_ToFloat64(ctx, &out, val) == 0;
   }
-  return std::nullopt;
+  return false;
 }
 
-std::optional<std::string> read_string(JSContext* ctx, JSValueConst val) {
-  if (!JS_IsString(val)) return std::nullopt;
+inline bool read_float(JSContext* ctx, JSValueConst val, float& out) noexcept {
+  double d = 0.0;
+  if (read_number(ctx, val, d)) {
+    out = static_cast<float>(d);
+    return true;
+  }
+  return false;
+}
+
+struct ScopedJsStr {
+  JSContext* ctx = nullptr;
+  const char* ptr = nullptr;
   size_t len = 0;
-  const char* s = JS_ToCStringLen(ctx, &len, val);
-  if (!s) return std::nullopt;
-  std::string out(s, len);
-  JS_FreeCString(ctx, s);
-  return out;
-}
 
-std::optional<Dimension> read_dimension(JSContext* ctx, JSValueConst val) {
-  if (auto n = read_number(ctx, val)) {
-    return Dimension::points(static_cast<float>(*n));
-  }
-  if (auto s = read_string(ctx, val)) {
-    std::string_view sv = *s;
-    if (sv == "auto") return Dimension::auto_dim();
-    if (!sv.empty() && sv.back() == '%') {
-      sv.remove_suffix(1);
-      float pct = 0.0f;
-      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), pct);
-      if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
-        return Dimension::percent(pct);
-      }
+  ScopedJsStr(JSContext* c, JSValueConst val) : ctx(c) {
+    if (JS_IsString(val)) {
+      ptr = JS_ToCStringLen(c, &len, val);
     }
-    if (sv.ends_with("px")) {
-      sv.remove_suffix(2);
-      float px = 0.0f;
-      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), px);
-      if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
-        return Dimension::points(px);
-      }
+  }
+  ~ScopedJsStr() {
+    if (ptr) JS_FreeCString(ctx, ptr);
+  }
+  ScopedJsStr(const ScopedJsStr&) = delete;
+  ScopedJsStr& operator=(const ScopedJsStr&) = delete;
+
+  [[nodiscard]] explicit operator bool() const noexcept { return ptr != nullptr; }
+  [[nodiscard]] std::string_view view() const noexcept {
+    return ptr ? std::string_view(ptr, len) : std::string_view{};
+  }
+};
+
+std::optional<Dimension> parse_dimension(JSContext* ctx, JSValueConst val) noexcept {
+  double d = 0.0;
+  if (read_number(ctx, val, d)) {
+    return Dimension::points(static_cast<float>(d));
+  }
+  ScopedJsStr s(ctx, val);
+  if (!s) return std::nullopt;
+  std::string_view sv = s.view();
+  if (sv == "auto") return Dimension::auto_dim();
+  if (!sv.empty() && sv.back() == '%') {
+    sv.remove_suffix(1);
+    float pct = 0.0f;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), pct);
+    if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
+      return Dimension::percent(pct);
+    }
+  }
+  if (sv.ends_with("px")) {
+    sv.remove_suffix(2);
+    float px = 0.0f;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), px);
+    if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
+      return Dimension::points(px);
     }
   }
   return std::nullopt;
 }
 
-void read_color_prop(JSContext* ctx, JSValueConst obj, const char* name, std::optional<Color>& out) {
-  JSValue v = JS_GetPropertyStr(ctx, obj, name);
-  if (!JS_IsUndefined(v) && !JS_IsNull(v)) {
-    if (auto s = read_string(ctx, v)) {
-      if (auto c = Color::parse(*s)) {
-        out = *c;
+std::optional<BoxShadow> parse_box_shadow_string(std::string_view sv) noexcept {
+  // Format: [inset] <dx> <dy> [<blur> [<spread>]] <color>
+  BoxShadow bs;
+  float nums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  int num_count = 0;
+
+  auto skip_ws = [](std::string_view& s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  };
+
+  while (!sv.empty()) {
+    skip_ws(sv);
+    if (sv.empty()) break;
+
+    if (sv.starts_with("rgb(") || sv.starts_with("rgba(")) {
+      auto close = sv.find(')');
+      if (close == std::string_view::npos) break;
+      if (auto c = Color::parse(sv.substr(0, close + 1))) {
+        bs.color = *c;
       }
+      sv.remove_prefix(close + 1);
+      continue;
+    }
+
+    size_t sp = sv.find_first_of(" \t");
+    std::string_view tok = (sp == std::string_view::npos) ? sv : sv.substr(0, sp);
+    sv = (sp == std::string_view::npos) ? std::string_view{} : sv.substr(sp + 1);
+
+    if (tok == "inset") {
+      bs.inset = true;
+      continue;
+    }
+    if (tok == "none") {
+      return std::nullopt;
+    }
+
+    std::string_view num_part = tok;
+    if (num_part.ends_with("px")) num_part.remove_suffix(2);
+    float f = 0.0f;
+    auto [ptr, ec] = std::from_chars(num_part.data(), num_part.data() + num_part.size(), f);
+    if (ec == std::errc{} && ptr == num_part.data() + num_part.size() && num_count < 4) {
+      nums[num_count++] = f;
+    } else if (auto c = Color::parse(tok)) {
+      bs.color = *c;
     }
   }
-  JS_FreeValue(ctx, v);
+
+  if (num_count < 2 || bs.color.is_transparent()) return std::nullopt;
+  bs.offset_x = nums[0];
+  bs.offset_y = nums[1];
+  bs.blur_radius = (num_count >= 3) ? nums[2] : 0.0f;
+  bs.spread_radius = (num_count >= 4) ? nums[3] : 0.0f;
+  return bs;
 }
 
-void read_color_prop(JSContext* ctx, JSValueConst obj, const char* name, Color& out) {
-  std::optional<Color> tmp;
-  read_color_prop(ctx, obj, name, tmp);
-  if (tmp.has_value()) out = *tmp;
-}
-
-void read_float_prop(JSContext* ctx, JSValueConst obj, const char* name, std::optional<float>& out) {
-  JSValue v = JS_GetPropertyStr(ctx, obj, name);
-  if (!JS_IsUndefined(v) && !JS_IsNull(v)) {
-    if (auto n = read_number(ctx, v)) {
-      out = static_cast<float>(*n);
+void try_extract_anim(JSContext* ctx,
+                      JSValueConst val,
+                      AnimProp prop,
+                      const AtomTable& atoms,
+                      std::vector<DecodedAnimBinding>* out_anim) {
+  if (!out_anim || !JS_IsObject(val) || JS_IsNull(val)) return;
+  JSValue id_val = JS_GetProperty(ctx, val, atoms.anim_id);
+  if (JS_IsNumber(id_val)) {
+    uint32_t aid = 0;
+    JS_ToUint32(ctx, &aid, id_val);
+    std::optional<InterpolateRange> range;
+    JSValue rng = JS_GetProperty(ctx, val, atoms.anim_range);
+    if (JS_IsArray(rng)) {
+      InterpolateRange r;
+      JSValue v0 = JS_GetPropertyUint32(ctx, rng, 0);
+      JSValue v1 = JS_GetPropertyUint32(ctx, rng, 1);
+      JSValue v2 = JS_GetPropertyUint32(ctx, rng, 2);
+      JSValue v3 = JS_GetPropertyUint32(ctx, rng, 3);
+      JSValue v4 = JS_GetPropertyUint32(ctx, rng, 4);
+      JS_ToFloat64(ctx, &r.in_min, v0);
+      JS_ToFloat64(ctx, &r.in_max, v1);
+      JS_ToFloat64(ctx, &r.out_min, v2);
+      JS_ToFloat64(ctx, &r.out_max, v3);
+      r.clamp = JS_IsUndefined(v4) ? true : (JS_ToBool(ctx, v4) > 0);
+      JS_FreeValue(ctx, v0);
+      JS_FreeValue(ctx, v1);
+      JS_FreeValue(ctx, v2);
+      JS_FreeValue(ctx, v3);
+      JS_FreeValue(ctx, v4);
+      range = r;
     }
+    JS_FreeValue(ctx, rng);
+    out_anim->push_back(DecodedAnimBinding{aid, prop, range});
   }
-  JS_FreeValue(ctx, v);
+  JS_FreeValue(ctx, id_val);
 }
 
-void read_float_prop(JSContext* ctx, JSValueConst obj, const char* name, float& out) {
-  std::optional<float> tmp;
-  read_float_prop(ctx, obj, name, tmp);
-  if (tmp.has_value()) out = *tmp;
-}
+void decode_single_style_obj(JSContext* ctx,
+                             JSValueConst obj,
+                             const AtomTable& atoms,
+                             Style& s,
+                             std::vector<DecodedAnimBinding>* out_anim) {
+  JSPropertyEnum* props = nullptr;
+  uint32_t count = 0;
+  if (JS_GetOwnPropertyNames(ctx, &props, &count, obj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) !=
+      0) {
+    return;
+  }
 
-void read_edges_props(JSContext* ctx,
-                      JSValueConst obj,
-                      const char* all,
-                      const char* horiz,
-                      const char* vert,
-                      const char* top,
-                      const char* right,
-                      const char* bottom,
-                      const char* left,
-                      Edges& out) {
-  std::optional<float> v;
-  read_float_prop(ctx, obj, all, v);
-  if (v.has_value()) {
-    out.top = out.right = out.bottom = out.left = *v;
-  }
-  v.reset();
-  read_float_prop(ctx, obj, horiz, v);
-  if (v.has_value()) {
-    out.left = out.right = *v;
-  }
-  v.reset();
-  read_float_prop(ctx, obj, vert, v);
-  if (v.has_value()) {
-    out.top = out.bottom = *v;
-  }
-  read_float_prop(ctx, obj, top, out.top);
-  read_float_prop(ctx, obj, right, out.right);
-  read_float_prop(ctx, obj, bottom, out.bottom);
-  read_float_prop(ctx, obj, left, out.left);
-}
+  // Track edge shorthands so specificity (all -> horiz/vert -> top/right/bottom/left) matches CSS
+  // regardless of JS property iteration order.
+  std::optional<float> pad_all, pad_h, pad_v, pad_t, pad_r, pad_b, pad_l;
+  std::optional<float> mar_all, mar_h, mar_v, mar_t, mar_r, mar_b, mar_l;
 
-void read_dim_prop(JSContext* ctx, JSValueConst obj, const char* name, Dimension& out) {
-  JSValue v = JS_GetPropertyStr(ctx, obj, name);
-  if (!JS_IsUndefined(v) && !JS_IsNull(v)) {
-    if (auto d = read_dimension(ctx, v)) {
-      out = *d;
+  for (uint32_t i = 0; i < count; ++i) {
+    JSAtom atom = props[i].atom;
+    StyleKey k = atoms.lookup_style(atom);
+    if (k == StyleKey::Unknown) {
+      JS_FreeAtom(ctx, atom);
+      continue;
     }
+
+    JSValue v = JS_GetProperty(ctx, obj, atom);
+    JS_FreeAtom(ctx, atom);
+    if (JS_IsUndefined(v) || JS_IsNull(v)) {
+      JS_FreeValue(ctx, v);
+      continue;
+    }
+
+    float f = 0.0f;
+    switch (k) {
+      case StyleKey::Flex:
+        if (read_float(ctx, v, f)) s.flex = f;
+        break;
+      case StyleKey::FlexGrow:
+        if (read_float(ctx, v, f)) s.flex_grow = f;
+        break;
+      case StyleKey::FlexShrink:
+        if (read_float(ctx, v, f)) s.flex_shrink = f;
+        break;
+      case StyleKey::FlexDirection:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "row") s.flex_direction = FlexDirection::Row;
+          else if (sv == "column") s.flex_direction = FlexDirection::Column;
+          else if (sv == "row-reverse") s.flex_direction = FlexDirection::RowReverse;
+          else if (sv == "column-reverse") s.flex_direction = FlexDirection::ColumnReverse;
+        }
+        break;
+      case StyleKey::JustifyContent:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "flex-start" || sv == "start") s.justify_content = JustifyContent::FlexStart;
+          else if (sv == "center") s.justify_content = JustifyContent::Center;
+          else if (sv == "flex-end" || sv == "end") s.justify_content = JustifyContent::FlexEnd;
+          else if (sv == "space-between") s.justify_content = JustifyContent::SpaceBetween;
+          else if (sv == "space-around") s.justify_content = JustifyContent::SpaceAround;
+          else if (sv == "space-evenly") s.justify_content = JustifyContent::SpaceEvenly;
+        }
+        break;
+      case StyleKey::AlignItems:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "stretch") s.align_items = AlignItems::Stretch;
+          else if (sv == "flex-start" || sv == "start") s.align_items = AlignItems::FlexStart;
+          else if (sv == "center") s.align_items = AlignItems::Center;
+          else if (sv == "flex-end" || sv == "end") s.align_items = AlignItems::FlexEnd;
+          else if (sv == "baseline") s.align_items = AlignItems::Baseline;
+        }
+        break;
+      case StyleKey::AlignSelf:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "auto") s.align_self = AlignSelf::Auto;
+          else if (sv == "stretch") s.align_self = AlignSelf::Stretch;
+          else if (sv == "flex-start" || sv == "start") s.align_self = AlignSelf::FlexStart;
+          else if (sv == "center") s.align_self = AlignSelf::Center;
+          else if (sv == "flex-end" || sv == "end") s.align_self = AlignSelf::FlexEnd;
+          else if (sv == "baseline") s.align_self = AlignSelf::Baseline;
+        }
+        break;
+      case StyleKey::FlexWrap:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "nowrap") s.flex_wrap = FlexWrap::NoWrap;
+          else if (sv == "wrap") s.flex_wrap = FlexWrap::Wrap;
+          else if (sv == "wrap-reverse") s.flex_wrap = FlexWrap::WrapReverse;
+        }
+        break;
+      case StyleKey::Position:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "absolute") s.position = PositionType::Absolute;
+          else if (sv == "relative") s.position = PositionType::Relative;
+        }
+        break;
+      case StyleKey::Top:
+        if (auto d = parse_dimension(ctx, v)) s.top = *d;
+        break;
+      case StyleKey::Right:
+        if (auto d = parse_dimension(ctx, v)) s.right = *d;
+        break;
+      case StyleKey::Bottom:
+        if (auto d = parse_dimension(ctx, v)) s.bottom = *d;
+        break;
+      case StyleKey::Left:
+        if (auto d = parse_dimension(ctx, v)) s.left = *d;
+        break;
+      case StyleKey::ZIndex:
+        if (JS_IsNumber(v)) {
+          int32_t z = 0;
+          if (JS_ToInt32(ctx, &z, v) == 0) s.z_index = z;
+        }
+        break;
+      case StyleKey::Gap:
+        if (read_float(ctx, v, f)) s.gap = f;
+        break;
+      case StyleKey::RowGap:
+        if (read_float(ctx, v, f)) s.row_gap = f;
+        break;
+      case StyleKey::ColumnGap:
+        if (read_float(ctx, v, f)) s.column_gap = f;
+        break;
+      case StyleKey::Width:
+        if (auto d = parse_dimension(ctx, v)) s.width = *d;
+        break;
+      case StyleKey::Height:
+        if (auto d = parse_dimension(ctx, v)) s.height = *d;
+        break;
+      case StyleKey::MinWidth:
+        if (auto d = parse_dimension(ctx, v)) s.min_width = *d;
+        break;
+      case StyleKey::MaxWidth:
+        if (auto d = parse_dimension(ctx, v)) s.max_width = *d;
+        break;
+      case StyleKey::MinHeight:
+        if (auto d = parse_dimension(ctx, v)) s.min_height = *d;
+        break;
+      case StyleKey::MaxHeight:
+        if (auto d = parse_dimension(ctx, v)) s.max_height = *d;
+        break;
+      case StyleKey::Padding:
+        if (read_float(ctx, v, f)) pad_all = f;
+        break;
+      case StyleKey::PaddingHorizontal:
+        if (read_float(ctx, v, f)) pad_h = f;
+        break;
+      case StyleKey::PaddingVertical:
+        if (read_float(ctx, v, f)) pad_v = f;
+        break;
+      case StyleKey::PaddingTop:
+        if (read_float(ctx, v, f)) pad_t = f;
+        break;
+      case StyleKey::PaddingRight:
+        if (read_float(ctx, v, f)) pad_r = f;
+        break;
+      case StyleKey::PaddingBottom:
+        if (read_float(ctx, v, f)) pad_b = f;
+        break;
+      case StyleKey::PaddingLeft:
+        if (read_float(ctx, v, f)) pad_l = f;
+        break;
+      case StyleKey::Margin:
+        if (read_float(ctx, v, f)) mar_all = f;
+        break;
+      case StyleKey::MarginHorizontal:
+        if (read_float(ctx, v, f)) mar_h = f;
+        break;
+      case StyleKey::MarginVertical:
+        if (read_float(ctx, v, f)) mar_v = f;
+        break;
+      case StyleKey::MarginTop:
+        if (read_float(ctx, v, f)) mar_t = f;
+        break;
+      case StyleKey::MarginRight:
+        if (read_float(ctx, v, f)) mar_r = f;
+        break;
+      case StyleKey::MarginBottom:
+        if (read_float(ctx, v, f)) mar_b = f;
+        break;
+      case StyleKey::MarginLeft:
+        if (read_float(ctx, v, f)) mar_l = f;
+        break;
+      case StyleKey::BackgroundColor:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) s.view.background_color = *c;
+        }
+        break;
+      case StyleKey::BorderRadius:
+        if (read_float(ctx, v, f)) s.view.border_radius = f;
+        break;
+      case StyleKey::BorderWidth:
+        if (read_float(ctx, v, f)) s.view.border_width = f;
+        break;
+      case StyleKey::BorderColor:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) s.view.border_color = *c;
+        }
+        break;
+      case StyleKey::Opacity:
+        if (read_float(ctx, v, f)) {
+          s.view.opacity = f;
+        } else if (JS_IsObject(v)) {
+          try_extract_anim(ctx, v, AnimProp::Opacity, atoms, out_anim);
+        }
+        break;
+      case StyleKey::Overflow:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "hidden") s.view.overflow = Overflow::Hidden;
+          else if (sv == "visible") s.view.overflow = Overflow::Visible;
+        }
+        break;
+      case StyleKey::BoxShadow:
+        if (ScopedJsStr str(ctx, v); str) {
+          s.view.box_shadow = parse_box_shadow_string(str.view());
+        } else if (JS_IsObject(v)) {
+          BoxShadow bs;
+          JSValue ox = JS_GetProperty(ctx, v, atoms.offsetX);
+          JSValue oy = JS_GetProperty(ctx, v, atoms.offsetY);
+          JSValue br = JS_GetProperty(ctx, v, atoms.blurRadius);
+          JSValue sr = JS_GetProperty(ctx, v, atoms.spreadRadius);
+          JSValue col = JS_GetProperty(ctx, v, atoms.color);
+          JSValue ins = JS_GetProperty(ctx, v, atoms.inset);
+          read_float(ctx, ox, bs.offset_x);
+          read_float(ctx, oy, bs.offset_y);
+          read_float(ctx, br, bs.blur_radius);
+          read_float(ctx, sr, bs.spread_radius);
+          if (ScopedJsStr cstr(ctx, col); cstr) {
+            if (auto c = Color::parse(cstr.view())) bs.color = *c;
+          }
+          if (!JS_IsUndefined(ins)) bs.inset = JS_ToBool(ctx, ins) > 0;
+          JS_FreeValue(ctx, ox);
+          JS_FreeValue(ctx, oy);
+          JS_FreeValue(ctx, br);
+          JS_FreeValue(ctx, sr);
+          JS_FreeValue(ctx, col);
+          JS_FreeValue(ctx, ins);
+          if (!bs.color.is_transparent()) s.view.box_shadow = bs;
+        }
+        break;
+      case StyleKey::Focusable:
+        s.view.focusable = JS_ToBool(ctx, v) > 0;
+        break;
+      case StyleKey::Transform:
+        if (out_anim && JS_IsObject(v)) {
+          auto check = [&](JSAtom a, AnimProp p) {
+            JSValue tv = JS_GetProperty(ctx, v, a);
+            if (JS_IsObject(tv)) try_extract_anim(ctx, tv, p, atoms, out_anim);
+            JS_FreeValue(ctx, tv);
+          };
+          check(atoms.translateX, AnimProp::TranslateX);
+          check(atoms.translateY, AnimProp::TranslateY);
+          check(atoms.scale, AnimProp::Scale);
+          check(atoms.rotate, AnimProp::Rotation);
+        }
+        break;
+      case StyleKey::Color:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) s.color = *c;
+        }
+        break;
+      case StyleKey::FontSize:
+        if (read_float(ctx, v, f)) s.font_size = f;
+        break;
+      case StyleKey::LineHeight:
+        if (read_float(ctx, v, f)) s.line_height = f;
+        break;
+      case StyleKey::FontWeight:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "bold" || sv == "700") s.font_weight = FontWeight::Bold;
+          else if (sv == "600" || sv == "semibold") s.font_weight = FontWeight::SemiBold;
+          else if (sv == "500" || sv == "medium") s.font_weight = FontWeight::Medium;
+          else if (sv == "normal" || sv == "400") s.font_weight = FontWeight::Normal;
+        } else if (read_float(ctx, v, f)) {
+          if (f >= 700.0f) s.font_weight = FontWeight::Bold;
+          else if (f >= 600.0f) s.font_weight = FontWeight::SemiBold;
+          else if (f >= 500.0f) s.font_weight = FontWeight::Medium;
+          else s.font_weight = FontWeight::Normal;
+        }
+        break;
+      case StyleKey::TextAlign:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "center") s.text_align = TextAlign::Center;
+          else if (sv == "right") s.text_align = TextAlign::Right;
+          else if (sv == "left") s.text_align = TextAlign::Left;
+        }
+        break;
+      case StyleKey::FontFamily:
+        if (ScopedJsStr str(ctx, v); str) {
+          s.font_family = std::string(str.view());
+        }
+        break;
+      case StyleKey::Unknown:
+        break;
+    }
+
+    JS_FreeValue(ctx, v);
   }
-  JS_FreeValue(ctx, v);
+  js_free(ctx, props);
+
+  // Resolve edge specificity cleanly
+  if (pad_all) s.padding.top = s.padding.right = s.padding.bottom = s.padding.left = *pad_all;
+  if (pad_h) s.padding.left = s.padding.right = *pad_h;
+  if (pad_v) s.padding.top = s.padding.bottom = *pad_v;
+  if (pad_t) s.padding.top = *pad_t;
+  if (pad_r) s.padding.right = *pad_r;
+  if (pad_b) s.padding.bottom = *pad_b;
+  if (pad_l) s.padding.left = *pad_l;
+
+  if (mar_all) s.margin.top = s.margin.right = s.margin.bottom = s.margin.left = *mar_all;
+  if (mar_h) s.margin.left = s.margin.right = *mar_h;
+  if (mar_v) s.margin.top = s.margin.bottom = *mar_v;
+  if (mar_t) s.margin.top = *mar_t;
+  if (mar_r) s.margin.right = *mar_r;
+  if (mar_b) s.margin.bottom = *mar_b;
+  if (mar_l) s.margin.left = *mar_l;
+}
+
+void decode_style_recursive(JSContext* ctx,
+                            JSValueConst val,
+                            const AtomTable& atoms,
+                            Style& s,
+                            std::vector<DecodedAnimBinding>* out_anim,
+                            int depth) {
+  if (depth > 8 || JS_IsNull(val) || JS_IsUndefined(val) || JS_IsBool(val)) return;
+  if (JS_IsArray(val)) {
+    JSValue lv = JS_GetProperty(ctx, val, atoms.length);
+    uint32_t len = 0;
+    JS_ToUint32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    for (uint32_t i = 0; i < len; ++i) {
+      JSValue item = JS_GetPropertyUint32(ctx, val, i);
+      decode_style_recursive(ctx, item, atoms, s, out_anim, depth + 1);
+      JS_FreeValue(ctx, item);
+    }
+    return;
+  }
+  if (JS_IsObject(val)) {
+    decode_single_style_obj(ctx, val, atoms, s, out_anim);
+  }
 }
 
 }  // namespace
 
-Style decode_style_object(JSContext* ctx, JSValueConst obj) {
+Style decode_style_value(JSContext* ctx,
+                         JSValueConst val,
+                         const AtomTable& atoms,
+                         std::vector<DecodedAnimBinding>* out_anim) {
   Style s;
-  if (!JS_IsObject(obj) || JS_IsNull(obj)) {
-    return s;
-  }
-
-  // Layout
-  read_float_prop(ctx, obj, "flex", s.flex);
-  read_float_prop(ctx, obj, "flexGrow", s.flex_grow);
-  read_float_prop(ctx, obj, "flexShrink", s.flex_shrink);
-
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "flexDirection");
-    if (auto str = read_string(ctx, v)) {
-      if (*str == "row") s.flex_direction = FlexDirection::Row;
-      else if (*str == "column") s.flex_direction = FlexDirection::Column;
-      else if (*str == "row-reverse") s.flex_direction = FlexDirection::RowReverse;
-      else if (*str == "column-reverse") s.flex_direction = FlexDirection::ColumnReverse;
-    }
-    JS_FreeValue(ctx, v);
-  }
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "justifyContent");
-    if (auto str = read_string(ctx, v)) {
-      if (*str == "flex-start" || *str == "start") s.justify_content = JustifyContent::FlexStart;
-      else if (*str == "center") s.justify_content = JustifyContent::Center;
-      else if (*str == "flex-end" || *str == "end") s.justify_content = JustifyContent::FlexEnd;
-      else if (*str == "space-between") s.justify_content = JustifyContent::SpaceBetween;
-      else if (*str == "space-around") s.justify_content = JustifyContent::SpaceAround;
-      else if (*str == "space-evenly") s.justify_content = JustifyContent::SpaceEvenly;
-    }
-    JS_FreeValue(ctx, v);
-  }
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "alignItems");
-    if (auto str = read_string(ctx, v)) {
-      if (*str == "stretch") s.align_items = AlignItems::Stretch;
-      else if (*str == "flex-start" || *str == "start") s.align_items = AlignItems::FlexStart;
-      else if (*str == "center") s.align_items = AlignItems::Center;
-      else if (*str == "flex-end" || *str == "end") s.align_items = AlignItems::FlexEnd;
-      else if (*str == "baseline") s.align_items = AlignItems::Baseline;
-    }
-    JS_FreeValue(ctx, v);
-  }
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "alignSelf");
-    if (auto str = read_string(ctx, v)) {
-      if (*str == "auto") s.align_self = AlignSelf::Auto;
-      else if (*str == "stretch") s.align_self = AlignSelf::Stretch;
-      else if (*str == "flex-start" || *str == "start") s.align_self = AlignSelf::FlexStart;
-      else if (*str == "center") s.align_self = AlignSelf::Center;
-      else if (*str == "flex-end" || *str == "end") s.align_self = AlignSelf::FlexEnd;
-      else if (*str == "baseline") s.align_self = AlignSelf::Baseline;
-    }
-    JS_FreeValue(ctx, v);
-  }
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "flexWrap");
-    if (auto str = read_string(ctx, v)) {
-      if (*str == "nowrap") s.flex_wrap = FlexWrap::NoWrap;
-      else if (*str == "wrap") s.flex_wrap = FlexWrap::Wrap;
-      else if (*str == "wrap-reverse") s.flex_wrap = FlexWrap::WrapReverse;
-    }
-    JS_FreeValue(ctx, v);
-  }
-
-  read_float_prop(ctx, obj, "gap", s.gap);
-  read_float_prop(ctx, obj, "rowGap", s.row_gap);
-  read_float_prop(ctx, obj, "columnGap", s.column_gap);
-
-  read_dim_prop(ctx, obj, "width", s.width);
-  read_dim_prop(ctx, obj, "height", s.height);
-  read_dim_prop(ctx, obj, "minWidth", s.min_width);
-  read_dim_prop(ctx, obj, "maxWidth", s.max_width);
-  read_dim_prop(ctx, obj, "minHeight", s.min_height);
-  read_dim_prop(ctx, obj, "maxHeight", s.max_height);
-
-  read_edges_props(ctx,
-                   obj,
-                   "padding",
-                   "paddingHorizontal",
-                   "paddingVertical",
-                   "paddingTop",
-                   "paddingRight",
-                   "paddingBottom",
-                   "paddingLeft",
-                   s.padding);
-
-  read_edges_props(ctx,
-                   obj,
-                   "margin",
-                   "marginHorizontal",
-                   "marginVertical",
-                   "marginTop",
-                   "marginRight",
-                   "marginBottom",
-                   "marginLeft",
-                   s.margin);
-
-  // Visual
-  read_color_prop(ctx, obj, "backgroundColor", s.view.background_color);
-  read_float_prop(ctx, obj, "borderRadius", s.view.border_radius);
-  read_float_prop(ctx, obj, "borderWidth", s.view.border_width);
-  read_color_prop(ctx, obj, "borderColor", s.view.border_color);
-  read_float_prop(ctx, obj, "opacity", s.view.opacity);
-
-  // Text
-  read_color_prop(ctx, obj, "color", s.color);
-  read_float_prop(ctx, obj, "fontSize", s.font_size);
-  read_float_prop(ctx, obj, "lineHeight", s.line_height);
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "fontWeight");
-    if (auto str = read_string(ctx, v)) {
-      if (*str == "bold" || *str == "700") s.font_weight = FontWeight::Bold;
-      else if (*str == "600" || *str == "semibold") s.font_weight = FontWeight::SemiBold;
-      else if (*str == "500" || *str == "medium") s.font_weight = FontWeight::Medium;
-      else if (*str == "normal" || *str == "400") s.font_weight = FontWeight::Normal;
-    } else if (auto n = read_number(ctx, v)) {
-      if (*n >= 700.0) s.font_weight = FontWeight::Bold;
-      else if (*n >= 600.0) s.font_weight = FontWeight::SemiBold;
-      else if (*n >= 500.0) s.font_weight = FontWeight::Medium;
-      else s.font_weight = FontWeight::Normal;
-    }
-    JS_FreeValue(ctx, v);
-  }
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "textAlign");
-    if (auto str = read_string(ctx, v)) {
-      if (*str == "center") s.text_align = TextAlign::Center;
-      else if (*str == "right") s.text_align = TextAlign::Right;
-      else if (*str == "left") s.text_align = TextAlign::Left;
-    }
-    JS_FreeValue(ctx, v);
-  }
-  {
-    JSValue v = JS_GetPropertyStr(ctx, obj, "fontFamily");
-    if (auto str = read_string(ctx, v)) {
-      s.font_family = std::move(*str);
-    }
-    JS_FreeValue(ctx, v);
-  }
-
+  decode_style_recursive(ctx, val, atoms, s, out_anim, 0);
   return s;
 }
 
@@ -291,12 +539,8 @@ NativeValue js_to_native_value(JSContext* ctx, JSValueConst val, int depth) {
     return NativeValue(d);
   }
   if (JS_IsString(val)) {
-    size_t len = 0;
-    const char* s = JS_ToCStringLen(ctx, &len, val);
-    if (!s) return NativeValue(std::string{});
-    std::string out(s, len);
-    JS_FreeCString(ctx, s);
-    return NativeValue(std::move(out));
+    ScopedJsStr s(ctx, val);
+    return NativeValue(s ? std::string(s.view()) : std::string{});
   }
   if (JS_IsArray(val)) {
     NativeValue::Array arr;

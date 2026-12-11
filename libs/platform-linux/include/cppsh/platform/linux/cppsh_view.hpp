@@ -27,6 +27,10 @@ struct ViewEventCallbacks {
   std::function<void(NodeId, std::string)> on_submit;
   std::function<void(NodeId, ScrollMetrics)> on_scroll;
   std::function<void(NodeId)> on_dismiss;
+  std::function<void(NodeId)> on_hover_in;
+  std::function<void(NodeId)> on_hover_out;
+  std::function<void(NodeId)> on_focus;
+  std::function<void(NodeId)> on_blur;
 };
 
 CppshView* cppsh_view_new(NodeId id, ViewKind kind);

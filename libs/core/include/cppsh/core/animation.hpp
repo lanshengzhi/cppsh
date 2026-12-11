@@ -113,7 +113,7 @@ struct NodeAnimUpdate {
   AnimTransform transform;
 };
 
-// Native animation graph evaluated on the platform main thread (e.g. GdkFrameClock tick).
+// O(active) dense native animation graph evaluated on the platform main thread (GdkFrameClock).
 class Animator {
  public:
   void apply(const AnimOp& op);
@@ -125,10 +125,12 @@ class Animator {
   // Evaluates immediately without advancing time (used right after applying bind/set ops).
   std::vector<NodeAnimUpdate> flush_dirty();
 
-  [[nodiscard]] bool has_active_animations() const noexcept;
+  [[nodiscard]] bool has_active_animations() const noexcept { return !active_ids_.empty(); }
   [[nodiscard]] std::optional<double> value_of(AnimId id) const noexcept;
 
  private:
+  enum class DriverKind : uint8_t { Idle = 0, Timing = 1, Spring = 2 };
+
   struct TimingState {
     double from = 0.0;
     double to = 0.0;
@@ -145,25 +147,39 @@ class Animator {
     double mass = 1.0;
   };
 
-  using Driver = std::variant<std::monostate, TimingState, SpringState>;
-
-  struct ValueNode {
-    double value = 0.0;
-    Driver driver;
-  };
-
   struct Binding {
     AnimId anim_id = kInvalidAnimId;
     NodeId node_id = kInvalidNodeId;
     AnimProp prop = AnimProp::Opacity;
-    std::optional<InterpolateRange> range;
+    bool has_range = false;
+    InterpolateRange range{};
   };
 
+  struct ValueSlot {
+    bool alive = false;
+    bool active = false;
+    uint32_t active_pos = 0;  // index in active_ids_
+    double value = 0.0;
+    DriverKind driver_kind = DriverKind::Idle;
+    TimingState timing{};
+    SpringState spring{};
+    std::vector<NodeId> dependent_nodes;
+  };
+
+  ValueSlot& ensure_slot(AnimId id);
+  void activate(AnimId id);
+  void deactivate(AnimId id);
+  void mark_node_dirty(NodeId node_id);
+  void mark_dependents_dirty(const ValueSlot& slot);
   AnimTransform compute_node_transform(NodeId node_id) const;
 
-  std::unordered_map<AnimId, ValueNode> values_;
-  std::vector<Binding> bindings_;
+  std::vector<ValueSlot> values_;
+  std::vector<AnimId> active_ids_;
+  std::unordered_map<NodeId, std::vector<Binding>> node_bindings_;
+
   std::vector<NodeId> dirty_nodes_;
+  std::vector<uint32_t> dirty_stamp_;
+  uint32_t current_stamp_ = 1;
 };
 
 }  // namespace cppsh

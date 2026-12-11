@@ -16,6 +16,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <variant>
 #include <vector>
 
@@ -40,7 +41,7 @@ class HeadlessEngine {
     std::shared_ptr<TextEngine> text_engine;
     std::shared_ptr<const NativeRegistry> registry;
     Size initial_viewport{480.0f, 640.0f};
-    HttpTransport http_transport;  // Optional mock transport for offline tests
+    HttpTransport http_transport;
   };
 
   explicit HeadlessEngine(std::shared_ptr<TextEngine> text_engine = nullptr,
@@ -58,9 +59,15 @@ class HeadlessEngine {
   TurnResult dispatch_close(NodeId node_id);
   TurnResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
   TurnResult dispatch_key_down(NodeId node_id, const KeyEvent& key_event);
+  TurnResult dispatch_hover_in(NodeId node_id);
+  TurnResult dispatch_hover_out(NodeId node_id);
+  TurnResult dispatch_focus(NodeId node_id);
+  TurnResult dispatch_blur(NodeId node_id);
 
   MountBatch resize(Size size);
   MountBatch resize_window(NodeId window_id, Size size);
+  TurnResult set_color_scheme(ColorScheme scheme);
+  TurnResult set_scale_factor(float scale);
 
   // Advances virtual clock by `ms` milliseconds and fires all due timers in order.
   TurnResult advance_time(uint64_t ms);
@@ -83,14 +90,16 @@ class HeadlessEngine {
   Core core_;
   std::shared_ptr<const NativeRegistry> registry_;
   HttpTransport http_transport_;
+  EnvState env_{};
   std::string clipboard_text_;
+  std::unordered_map<std::string, std::string> storage_;
   uint64_t now_ms_ = 0;
   std::vector<ScheduledTimer> timers_;
   std::unique_ptr<JsRuntime> js_;
 };
 
 // Asynchronous dual-thread engine: owns QuickJS + Core + TextEngine + Timer scheduler
-// on a dedicated thread and delivers immutable MountBatches to the platform main thread.
+// + bounded cancellable HTTP worker pool on a dedicated thread.
 class Engine {
  public:
   using TextEngineFactory = std::function<std::shared_ptr<TextEngine>()>;
@@ -100,10 +109,13 @@ class Engine {
 
   struct Config {
     Size initial_viewport{480.0f, 640.0f};
+    ColorScheme initial_color_scheme = ColorScheme::Light;
+    float initial_scale_factor = 1.0f;
     TextEngineFactory text_engine_factory;
     std::shared_ptr<const NativeRegistry> registry;
-    HttpTransport http_transport;  // Optional override; defaults to libcurl
-    ClipboardBackend clipboard;    // Optional platform clipboard backend
+    HttpTransport http_transport;
+    ClipboardBackend clipboard;
+    std::string storage_path;  // Optional persistent KV storage file path
     MountSink on_mount;
     ErrorSink on_error;
     ErrorClearSink on_error_clear;
@@ -125,8 +137,14 @@ class Engine {
   void dispatch_close(NodeId node_id);
   void dispatch_native_event(NodeId node_id, NativeValue payload);
   void dispatch_key_down(NodeId node_id, KeyEvent key_event);
+  void dispatch_hover_in(NodeId node_id);
+  void dispatch_hover_out(NodeId node_id);
+  void dispatch_focus(NodeId node_id);
+  void dispatch_blur(NodeId node_id);
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
+  void set_color_scheme(ColorScheme scheme);
+  void set_scale_factor(float scale);
   void stop();
 
  private:
@@ -174,9 +192,27 @@ class Engine {
     NodeId node_id = kInvalidNodeId;
     KeyEvent key_event;
   };
+  struct CmdHoverIn {
+    NodeId node_id = kInvalidNodeId;
+  };
+  struct CmdHoverOut {
+    NodeId node_id = kInvalidNodeId;
+  };
+  struct CmdFocus {
+    NodeId node_id = kInvalidNodeId;
+  };
+  struct CmdBlur {
+    NodeId node_id = kInvalidNodeId;
+  };
   struct CmdResize {
     NodeId window_id = kRootNodeId;
     Size size;
+  };
+  struct CmdColorScheme {
+    ColorScheme scheme = ColorScheme::Light;
+  };
+  struct CmdScaleFactor {
+    float scale = 1.0f;
   };
   struct CmdSettlePromise {
     uint64_t generation = 0;
@@ -199,7 +235,13 @@ class Engine {
                                CmdClose,
                                CmdNativeEvent,
                                CmdKeyDown,
+                               CmdHoverIn,
+                               CmdHoverOut,
+                               CmdFocus,
+                               CmdBlur,
                                CmdResize,
+                               CmdColorScheme,
+                               CmdScaleFactor,
                                CmdSettlePromise,
                                CmdSettleFetch,
                                CmdStop>;

@@ -2,11 +2,171 @@
 #include "http_curl.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <utility>
 
 namespace cppsh {
 
-// ==================== HeadlessEngine ====================
+namespace {
+
+// Simple persistent binary KV store (length-prefixed UTF-8 key/value pairs, atomic rename).
+class FileStorage {
+ public:
+  explicit FileStorage(std::string path) : path_(std::move(path)) {
+    if (path_.empty()) {
+      const char* xdg = std::getenv("XDG_DATA_HOME");
+      const char* home = std::getenv("HOME");
+      if (xdg && xdg[0] != '\0') {
+        path_ = (std::filesystem::path(xdg) / "cppsh" / "storage.kv").string();
+      } else if (home && home[0] != '\0') {
+        path_ = (std::filesystem::path(home) / ".local" / "share" / "cppsh" / "storage.kv").string();
+      }
+    }
+    load();
+  }
+
+  std::optional<std::string> get(std::string_view key) const {
+    auto it = map_.find(std::string(key));
+    if (it == map_.end()) return std::nullopt;
+    return it->second;
+  }
+
+  void set(std::string_view key, std::string_view val) {
+    map_[std::string(key)] = std::string(val);
+    save();
+  }
+
+  void remove(std::string_view key) {
+    if (map_.erase(std::string(key)) > 0) save();
+  }
+
+  void clear() {
+    if (!map_.empty()) {
+      map_.clear();
+      save();
+    }
+  }
+
+  std::vector<std::string> keys() const {
+    std::vector<std::string> out;
+    out.reserve(map_.size());
+    for (const auto& [k, _] : map_) out.push_back(k);
+    return out;
+  }
+
+ private:
+  void load() {
+    if (path_.empty()) return;
+    std::ifstream ifs(path_, std::ios::binary);
+    if (!ifs) return;
+    uint32_t count = 0;
+    if (!ifs.read(reinterpret_cast<char*>(&count), sizeof(count))) return;
+    if (count > 1000000) return;
+    for (uint32_t i = 0; i < count; ++i) {
+      uint32_t klen = 0, vlen = 0;
+      if (!ifs.read(reinterpret_cast<char*>(&klen), sizeof(klen))) break;
+      if (klen > 10 * 1024 * 1024) break;
+      std::string k(klen, '\0');
+      if (!ifs.read(k.data(), klen)) break;
+      if (!ifs.read(reinterpret_cast<char*>(&vlen), sizeof(vlen))) break;
+      if (vlen > 50 * 1024 * 1024) break;
+      std::string v(vlen, '\0');
+      if (!ifs.read(v.data(), vlen)) break;
+      map_[std::move(k)] = std::move(v);
+    }
+  }
+
+  void save() const {
+    if (path_.empty()) return;
+    std::error_code ec;
+    std::filesystem::path p(path_);
+    if (p.has_parent_path()) {
+      std::filesystem::create_directories(p.parent_path(), ec);
+    }
+    std::filesystem::path tmp = p;
+    tmp += ".tmp";
+    {
+      std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+      if (!ofs) return;
+      uint32_t count = static_cast<uint32_t>(map_.size());
+      ofs.write(reinterpret_cast<const char*>(&count), sizeof(count));
+      for (const auto& [k, v] : map_) {
+        uint32_t klen = static_cast<uint32_t>(k.size());
+        uint32_t vlen = static_cast<uint32_t>(v.size());
+        ofs.write(reinterpret_cast<const char*>(&klen), sizeof(klen));
+        ofs.write(k.data(), klen);
+        ofs.write(reinterpret_cast<const char*>(&vlen), sizeof(vlen));
+        ofs.write(v.data(), vlen);
+      }
+    }
+    std::filesystem::rename(tmp, p, ec);
+  }
+
+  std::string path_;
+  std::unordered_map<std::string, std::string> map_;
+};
+
+// Bounded, lazily-started, cleanly-cancellable HTTP worker pool (zero detached threads!).
+class HttpWorkerPool {
+ public:
+  explicit HttpWorkerPool(size_t max_workers = 4) : max_workers_(max_workers) {}
+
+  ~HttpWorkerPool() { stop(); }
+
+  void enqueue(std::function<void(const std::atomic<bool>&)> task) {
+    std::lock_guard lock(mu_);
+    if (stopped_) return;
+    tasks_.push_back(std::move(task));
+    if (workers_.size() < max_workers_ && workers_.size() < tasks_.size()) {
+      workers_.emplace_back([this]() { worker_loop(); });
+    }
+    cv_.notify_one();
+  }
+
+  void stop() {
+    {
+      std::lock_guard lock(mu_);
+      if (stopped_) return;
+      stopped_ = true;
+      cancel_flag_.store(true, std::memory_order_relaxed);
+      tasks_.clear();
+    }
+    cv_.notify_all();
+    for (auto& w : workers_) {
+      if (w.joinable()) w.join();
+    }
+    workers_.clear();
+  }
+
+ private:
+  void worker_loop() {
+    for (;;) {
+      std::function<void(const std::atomic<bool>&)> task;
+      {
+        std::unique_lock lock(mu_);
+        cv_.wait(lock, [this]() { return stopped_ || !tasks_.empty(); });
+        if (stopped_) return;
+        task = std::move(tasks_.front());
+        tasks_.pop_front();
+      }
+      if (task) task(cancel_flag_);
+    }
+  }
+
+  size_t max_workers_ = 4;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void(const std::atomic<bool>&)>> tasks_;
+  std::vector<std::thread> workers_;
+  bool stopped_ = false;
+  std::atomic<bool> cancel_flag_{false};
+};
+
+}  // namespace
+
+// ==================== HeadlessEngine ====================\n
 
 HeadlessEngine::HeadlessEngine(std::shared_ptr<TextEngine> text_engine, Size initial_viewport)
     : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr}) {}
@@ -15,8 +175,10 @@ HeadlessEngine::HeadlessEngine(Options options)
     : core_(std::move(options.text_engine)),
       registry_(std::move(options.registry)),
       http_transport_(std::move(options.http_transport)) {
+  env_.window_size = options.initial_viewport;
   core_.set_viewport(options.initial_viewport);
   js_ = std::make_unique<JsRuntime>(registry_, make_services());
+  js_->set_env(env_);
 }
 
 JsHostServices HeadlessEngine::make_services() {
@@ -49,6 +211,22 @@ JsHostServices HeadlessEngine::make_services() {
       js_->settle_promise(pid, res);
     }
   };
+  svc.storage.get = [this](std::string_view k) -> std::optional<std::string> {
+    auto it = storage_.find(std::string(k));
+    if (it == storage_.end()) return std::nullopt;
+    return it->second;
+  };
+  svc.storage.set = [this](std::string_view k, std::string_view v) {
+    storage_[std::string(k)] = std::string(v);
+  };
+  svc.storage.remove = [this](std::string_view k) { storage_.erase(std::string(k)); };
+  svc.storage.clear = [this]() { storage_.clear(); };
+  svc.storage.keys = [this]() {
+    std::vector<std::string> ks;
+    ks.reserve(storage_.size());
+    for (const auto& [k, _] : storage_) ks.push_back(k);
+    return ks;
+  };
   return svc;
 }
 
@@ -67,6 +245,7 @@ TurnResult HeadlessEngine::reload_module(std::string_view source, std::string_vi
   auto saved_timers = std::move(timers_);
   timers_.clear();
   auto next_js = std::make_unique<JsRuntime>(registry_, make_services());
+  next_js->set_env(env_);
   res.js = next_js->eval_module(source, filename);
   if (!res.js.ok) {
     timers_ = std::move(saved_timers);
@@ -152,14 +331,78 @@ TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key
   return res;
 }
 
+TurnResult HeadlessEngine::dispatch_hover_in(NodeId node_id) {
+  TurnResult res;
+  res.js = js_->dispatch_hover_in(node_id);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_hover_out(NodeId node_id) {
+  TurnResult res;
+  res.js = js_->dispatch_hover_out(node_id);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_focus(NodeId node_id) {
+  TurnResult res;
+  res.js = js_->dispatch_focus(node_id);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_blur(NodeId node_id) {
+  TurnResult res;
+  res.js = js_->dispatch_blur(node_id);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
 MountBatch HeadlessEngine::resize(Size size) {
+  env_.window_size = size;
+  js_->set_env(env_);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
   core_.set_viewport(size);
   return core_.commit();
 }
 
 MountBatch HeadlessEngine::resize_window(NodeId window_id, Size size) {
+  if (window_id == kRootNodeId) return resize(size);
   core_.set_window_size(window_id, size);
   return core_.commit();
+}
+
+TurnResult HeadlessEngine::set_color_scheme(ColorScheme scheme) {
+  TurnResult res;
+  env_.color_scheme = scheme;
+  js_->set_env(env_);
+  res.js = js_->drain_jobs();
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::set_scale_factor(float scale) {
+  TurnResult res;
+  env_.scale_factor = scale;
+  core_.set_scale_factor(scale);
+  js_->set_env(env_);
+  res.js = js_->drain_jobs();
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
 }
 
 TurnResult HeadlessEngine::advance_time(uint64_t ms) {
@@ -233,9 +476,9 @@ void Engine::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   {
     std::lock_guard lock(inbox_->mu);
     if (inbox_->stopped) return;
-    // Coalesce consecutive scroll events for the same node so fast wheel/touchpad stays butter smooth.
     if (!inbox_->queue.empty()) {
-      if (auto* prev = std::get_if<CmdScroll>(&inbox_->queue.back()); prev && prev->node_id == node_id) {
+      if (auto* prev = std::get_if<CmdScroll>(&inbox_->queue.back());
+          prev && prev->node_id == node_id) {
         prev->metrics = metrics;
         return;
       }
@@ -261,6 +504,22 @@ void Engine::dispatch_key_down(NodeId node_id, KeyEvent key_event) {
   inbox_->push(CmdKeyDown{node_id, std::move(key_event)});
 }
 
+void Engine::dispatch_hover_in(NodeId node_id) {
+  inbox_->push(CmdHoverIn{node_id});
+}
+
+void Engine::dispatch_hover_out(NodeId node_id) {
+  inbox_->push(CmdHoverOut{node_id});
+}
+
+void Engine::dispatch_focus(NodeId node_id) {
+  inbox_->push(CmdFocus{node_id});
+}
+
+void Engine::dispatch_blur(NodeId node_id) {
+  inbox_->push(CmdBlur{node_id});
+}
+
 void Engine::resize(Size size) {
   resize_window(kRootNodeId, size);
 }
@@ -279,6 +538,14 @@ void Engine::resize_window(NodeId window_id, Size size) {
     inbox_->queue.push_back(CmdResize{window_id, size});
   }
   inbox_->cv.notify_one();
+}
+
+void Engine::set_color_scheme(ColorScheme scheme) {
+  inbox_->push(CmdColorScheme{scheme});
+}
+
+void Engine::set_scale_factor(float scale) {
+  inbox_->push(CmdScaleFactor{scale});
 }
 
 void Engine::stop() {
@@ -301,7 +568,12 @@ void Engine::thread_main() {
   }
 
   Core core(std::move(text_engine));
-  core.set_viewport(config_.initial_viewport);
+  EnvState env{config_.initial_viewport, config_.initial_color_scheme, config_.initial_scale_factor};
+  core.set_viewport(env.window_size);
+  core.set_scale_factor(env.scale_factor);
+
+  FileStorage storage(config_.storage_path);
+  HttpWorkerPool http_pool(4);
 
   uint64_t runtime_gen = 1;
   std::vector<LiveTimer> live_timers;
@@ -322,11 +594,16 @@ void Engine::thread_main() {
       std::erase_if(live_timers,
                     [id, gen](const LiveTimer& t) { return t.generation == gen && t.id == id; });
     };
-    svc.start_fetch = [inbox, transport, gen](uint64_t pid, HttpRequest req) {
-      std::thread([inbox, transport, gen, pid, req = std::move(req)]() {
-        HttpResponse resp = transport ? transport(req) : detail::perform_curl_request(req);
-        inbox->push(CmdSettleFetch{gen, pid, std::move(resp)});
-      }).detach();
+    svc.start_fetch = [&http_pool, inbox, transport, gen](uint64_t pid, HttpRequest req) {
+      http_pool.enqueue([inbox, transport, gen, pid, req = std::move(req)](
+                            const std::atomic<bool>& cancel) {
+        if (cancel.load(std::memory_order_relaxed)) return;
+        HttpResponse resp =
+            transport ? transport(req) : detail::perform_curl_request(req, &cancel);
+        if (!cancel.load(std::memory_order_relaxed)) {
+          inbox->push(CmdSettleFetch{gen, pid, std::move(resp)});
+        }
+      });
     };
     svc.clipboard_write = [inbox, clipboard, &fallback_clipboard, gen](uint64_t pid,
                                                                        std::string text) {
@@ -352,17 +629,26 @@ void Engine::thread_main() {
     svc.post_async_result = [inbox, gen](uint64_t pid, NativeAsyncResult res) {
       inbox->push(CmdSettlePromise{gen, pid, std::move(res)});
     };
+    svc.storage.get = [&storage](std::string_view k) { return storage.get(k); };
+    svc.storage.set = [&storage](std::string_view k, std::string_view v) { storage.set(k, v); };
+    svc.storage.remove = [&storage](std::string_view k) { storage.remove(k); };
+    svc.storage.clear = [&storage]() { storage.clear(); };
+    svc.storage.keys = [&storage]() { return storage.keys(); };
     return svc;
   };
 
   auto js = std::make_unique<JsRuntime>(config_.registry, make_services(runtime_gen));
+  js->set_env(env);
 
-  auto commit_and_emit = [&](const JsEvalResult& eval_res, bool clear_err_on_ok) {
+  auto report_eval = [&](const JsEvalResult& eval_res, bool clear_err_on_ok) {
     if (!eval_res.ok) {
       if (config_.on_error) config_.on_error(eval_res.error);
     } else if (clear_err_on_ok) {
       if (config_.on_error_clear) config_.on_error_clear();
     }
+  };
+
+  auto flush_commit = [&]() {
     auto ops = js->take_ops();
     core.apply(ops);
     auto batch = core.commit();
@@ -390,6 +676,8 @@ void Engine::thread_main() {
     }
 
     bool should_exit = false;
+    bool needs_commit = false;
+
     for (auto& cmd : local) {
       if (std::holds_alternative<CmdStop>(cmd)) {
         should_exit = true;
@@ -397,14 +685,20 @@ void Engine::thread_main() {
       }
 
       if (auto* load = std::get_if<CmdLoad>(&cmd)) {
+        if (needs_commit) {
+          flush_commit();
+          needs_commit = false;
+        }
         if (!load->is_reload) {
           auto r = js->eval_module(load->source, load->filename);
-          commit_and_emit(r, true);
+          report_eval(r, true);
+          flush_commit();
         } else {
           uint64_t next_gen = runtime_gen + 1;
           auto saved_timers = std::move(live_timers);
           live_timers.clear();
           auto next_js = std::make_unique<JsRuntime>(config_.registry, make_services(next_gen));
+          next_js->set_env(env);
           auto r = next_js->eval_module(load->source, load->filename);
           if (!r.ok) {
             live_timers = std::move(saved_timers);
@@ -413,45 +707,80 @@ void Engine::thread_main() {
             runtime_gen = next_gen;
             js = std::move(next_js);
             core.reset();
-            commit_and_emit(r, true);
+            report_eval(r, true);
+            flush_commit();
           }
         }
       } else if (auto* press = std::get_if<CmdPress>(&cmd)) {
-        commit_and_emit(js->dispatch_press(press->node_id), false);
+        report_eval(js->dispatch_press(press->node_id), false);
+        needs_commit = true;
       } else if (auto* chg = std::get_if<CmdChangeText>(&cmd)) {
-        commit_and_emit(js->dispatch_change_text(chg->node_id, chg->text), false);
+        report_eval(js->dispatch_change_text(chg->node_id, chg->text), false);
+        needs_commit = true;
       } else if (auto* sub = std::get_if<CmdSubmit>(&cmd)) {
-        commit_and_emit(js->dispatch_submit(sub->node_id, sub->text), false);
+        report_eval(js->dispatch_submit(sub->node_id, sub->text), false);
+        needs_commit = true;
       } else if (auto* scr = std::get_if<CmdScroll>(&cmd)) {
-        commit_and_emit(js->dispatch_scroll(scr->node_id, scr->metrics), false);
+        report_eval(js->dispatch_scroll(scr->node_id, scr->metrics), false);
+        needs_commit = true;
       } else if (auto* dis = std::get_if<CmdDismiss>(&cmd)) {
-        commit_and_emit(js->dispatch_dismiss(dis->node_id), false);
+        report_eval(js->dispatch_dismiss(dis->node_id), false);
+        needs_commit = true;
       } else if (auto* cls = std::get_if<CmdClose>(&cmd)) {
-        commit_and_emit(js->dispatch_close(cls->node_id), false);
+        report_eval(js->dispatch_close(cls->node_id), false);
+        needs_commit = true;
       } else if (auto* nev = std::get_if<CmdNativeEvent>(&cmd)) {
-        commit_and_emit(js->dispatch_native_event(nev->node_id, nev->payload), false);
+        report_eval(js->dispatch_native_event(nev->node_id, nev->payload), false);
+        needs_commit = true;
       } else if (auto* kd = std::get_if<CmdKeyDown>(&cmd)) {
-        commit_and_emit(js->dispatch_key_down(kd->node_id, kd->key_event), false);
+        report_eval(js->dispatch_key_down(kd->node_id, kd->key_event), false);
+        needs_commit = true;
+      } else if (auto* hi = std::get_if<CmdHoverIn>(&cmd)) {
+        report_eval(js->dispatch_hover_in(hi->node_id), false);
+        needs_commit = true;
+      } else if (auto* ho = std::get_if<CmdHoverOut>(&cmd)) {
+        report_eval(js->dispatch_hover_out(ho->node_id), false);
+        needs_commit = true;
+      } else if (auto* foc = std::get_if<CmdFocus>(&cmd)) {
+        report_eval(js->dispatch_focus(foc->node_id), false);
+        needs_commit = true;
+      } else if (auto* bl = std::get_if<CmdBlur>(&cmd)) {
+        report_eval(js->dispatch_blur(bl->node_id), false);
+        needs_commit = true;
       } else if (auto* rsz = std::get_if<CmdResize>(&cmd)) {
-        core.set_window_size(rsz->window_id, rsz->size);
-        auto batch = core.commit();
-        if (!batch.empty() && config_.on_mount) {
-          config_.on_mount(std::move(batch));
+        if (rsz->window_id == kRootNodeId) {
+          env.window_size = rsz->size;
+          js->set_env(env);
         }
+        core.set_window_size(rsz->window_id, rsz->size);
+        needs_commit = true;
+      } else if (auto* cs = std::get_if<CmdColorScheme>(&cmd)) {
+        env.color_scheme = cs->scheme;
+        js->set_env(env);
+        report_eval(js->drain_jobs(), false);
+        needs_commit = true;
+      } else if (auto* sf = std::get_if<CmdScaleFactor>(&cmd)) {
+        env.scale_factor = sf->scale;
+        core.set_scale_factor(sf->scale);
+        js->set_env(env);
+        report_eval(js->drain_jobs(), false);
+        needs_commit = true;
       } else if (auto* sp = std::get_if<CmdSettlePromise>(&cmd)) {
         if (sp->generation == runtime_gen) {
-          commit_and_emit(js->settle_promise(sp->promise_id, sp->result), false);
+          report_eval(js->settle_promise(sp->promise_id, sp->result), false);
+          needs_commit = true;
         }
       } else if (auto* sf = std::get_if<CmdSettleFetch>(&cmd)) {
         if (sf->generation == runtime_gen) {
-          commit_and_emit(js->settle_fetch(sf->promise_id, sf->response), false);
+          report_eval(js->settle_fetch(sf->promise_id, sf->response), false);
+          needs_commit = true;
         }
       }
     }
 
     if (should_exit) break;
 
-    // Fire any due timers
+    // Fire any due timers and coalesce into the same MountBatch!
     auto now = Clock::now();
     std::vector<uint32_t> due_ids;
     for (auto it = live_timers.begin(); it != live_timers.end();) {
@@ -473,9 +802,17 @@ void Engine::thread_main() {
     }
 
     for (uint32_t tid : due_ids) {
-      commit_and_emit(js->fire_timer(tid), false);
+      report_eval(js->fire_timer(tid), false);
+      needs_commit = true;
+    }
+
+    if (needs_commit) {
+      flush_commit();
     }
   }
+
+  // Cancel & join all HTTP worker threads cleanly before returning!
+  http_pool.stop();
 }
 
 }  // namespace cppsh

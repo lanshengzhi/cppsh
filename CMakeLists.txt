@@ -23,6 +23,10 @@ pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 add_library(cppsh_project_options INTERFACE)
 target_compile_options(cppsh_project_options INTERFACE
   -Wall -Wextra -Wpedantic -Wno-unused-parameter
+  $<$<CONFIG:Release>:-flto=thin -fvisibility=hidden>
+)
+target_link_options(cppsh_project_options INTERFACE
+  $<$<CONFIG:Release>:-flto=thin>
 )
 if(CPPSH_ENABLE_ASAN)
   target_compile_options(cppsh_project_options INTERFACE

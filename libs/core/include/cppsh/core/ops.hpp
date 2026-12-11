@@ -5,9 +5,11 @@
 #include "cppsh/core/style.hpp"
 #include "cppsh/core/types.hpp"
 
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 
 namespace cppsh {
 
@@ -79,6 +81,20 @@ struct KeyEvent {
   bool meta = false;
 };
 
+// Pre-decoded static subtree blueprint for zero-decode O(1)-JS cloning.
+struct TemplateNodeDef {
+  bool is_text_fragment = false;
+  Tag tag = Tag::View;
+  Style style;
+  bool has_style = false;
+  std::string text;
+  int32_t parent_index = -1;  // -1 for template root (index 0)
+};
+
+struct TemplateDef {
+  std::vector<TemplateNodeDef> nodes;
+};
+
 struct OpCreateElement {
   NodeId id = kInvalidNodeId;
   Tag tag = Tag::View;
@@ -87,6 +103,12 @@ struct OpCreateElement {
 struct OpCreateText {
   NodeId id = kInvalidNodeId;
   std::string text;
+};
+
+struct OpCreateTemplate {
+  NodeId base_id = kInvalidNodeId;
+  std::vector<NodeId> ids;  // If empty, node i gets id = base_id + i
+  std::shared_ptr<const TemplateDef> tmpl;
 };
 
 struct OpSetStyle {
@@ -153,12 +175,19 @@ struct OpSetWindowTitle {
   std::string title;
 };
 
+struct OpSetSlotOffset {
+  NodeId id = kInvalidNodeId;
+  Points top = 0.0f;
+  Points height = 0.0f;
+};
+
 struct OpAnimation {
   AnimOp anim;
 };
 
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
+                        OpCreateTemplate,
                         OpSetStyle,
                         OpSetText,
                         OpSetEventMask,
@@ -172,6 +201,7 @@ using Op = std::variant<OpCreateElement,
                         OpRemoveChild,
                         OpDestroyNode,
                         OpSetWindowTitle,
+                        OpSetSlotOffset,
                         OpAnimation>;
 
 }  // namespace cppsh

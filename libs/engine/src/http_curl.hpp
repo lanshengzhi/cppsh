@@ -2,9 +2,11 @@
 
 #include "cppsh/js/runtime.hpp"
 
+#include <atomic>
+
 namespace cppsh::detail {
 
-// Performs a blocking HTTP request using libcurl (called on a background worker thread).
-HttpResponse perform_curl_request(const HttpRequest& req);
+HttpResponse perform_curl_request(const HttpRequest& req,
+                                  const std::atomic<bool>* cancel_flag = nullptr);
 
 }  // namespace cppsh::detail

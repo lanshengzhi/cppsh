@@ -5,20 +5,22 @@ Modern C++23 + QuickJS-ng + Yoga + GTK 4/GSK/Pango dynamic native UI framework f
 ## Architecture
 
 ```text
-TSX Source ──(Bun + TS AST compiler)──▶ Single ES Module (direct cppsh:rt calls)
+TSX Source ──(Bun + TS AST compiler)──▶ Single ES Module or QJSB Bytecode (template/clone + cppsh:rt)
                                                 │
 ════════════════════ Engine Thread (C++23) ═════▼═══════════════════════════════
   cppsh-js (QuickJS-ng)   • Native modules: cppsh, cppsh/desktop, cppsh:rt, host/*
-                          • Solid-style reactive graph, timers, fetch, Clipboard
-                          • Zero VDOM, zero JSON serialization; queues Op buffer
-  cppsh-core              • Shadow tree, nested <Text> flattening, Yoga Flexbox
-                          • Isolated PangoCairoFontMap measurement + incremental diff
-                          • Emits one minimal immutable MountBatch per JS turn
+                          • Zero-alloc Solid reactive graph, Context, ErrorBoundary
+                          • O(1) AtomTable style decoder, timers, cancellable fetch, Storage, Clipboard
+                          • Ring-buffer virtualized <List>, env signals (windowSize/colorScheme/scaleFactor)
+  cppsh-core              • Slim shadow tree, static templates, Yoga Flexbox + position:absolute + zIndex
+                          • Isolated PangoCairoFontMap single-pass shaping (GlyphRun) + O(1) MeasureCache
+                          • O(changed) 3-way dirty commit (0 Yoga / 0 Pango on color-only updates)
 ════════════════════ GTK 4 Main Thread (Linux) ═════════════════════════════════
   cppsh-platform-linux    • Embeddable CppshSurface (GtkOverlay + CppshView)
-                          • GSK hardware-accelerated rendering, native GtkText IME
-                          • GdkFrameClock native Animator (0 JS per animation frame)
-                          • Multi-window, Overlay, GFileMonitor hot reload, error banner
+                          • Zero-layout direct GskTextNode rendering, boxShadow, rounded overflow clip
+                          • Async GTask Image decoding + texture cache, hover/focus/IME controllers
+                          • O(active) GdkFrameClock native Animator (0 JS per animation frame)
+                          • Multi-window, Overlay, GFileMonitor hot reload, coalesced high-priority drain
 ```
 
 ## Prerequisites (Linux)
@@ -41,8 +43,12 @@ cmake --preset release
 cmake --build --preset release
 ctest --preset release
 
-# Run performance benchmarks
+# Run performance benchmarks (see docs/benchmarks.md for cppsh vs nsh results)
 ./build/release/apps/bench/cppsh-bench
+
+# Optional: compile TSX directly to QuickJS bytecode (.qjsb)
+bun run tools/compiler/compile.ts examples/counter/App.tsx -o examples/counter/dist/app.js --bytecode
+./build/release/apps/host/cppsh-host examples/counter/dist/app.qjsb
 ```
 
 ## Examples

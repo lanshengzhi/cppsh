@@ -22,8 +22,8 @@ std::optional<std::string> read_file(const std::string& path) {
 
 void print_usage(const char* argv0) {
   std::fprintf(stderr,
-               "Usage: %s <bundle.js> [--width N] [--height N] [--title STR] [--watch] [--trace] "
-               "[--exit-after-ms N]\n",
+               "Usage: %s <bundle.js|app.qjsb> [--width N] [--height N] [--title STR] [--watch] "
+               "[--trace] [--emit-bytecode <out.qjsb>] [--exit-after-ms N]\n",
                argv0);
 }
 
@@ -36,6 +36,7 @@ int main(int argc, char** argv) {
   }
 
   std::string file_path;
+  std::string emit_bc_path;
   int width = 480;
   int height = 680;
   std::string title = "cppsh";
@@ -49,6 +50,8 @@ int main(int argc, char** argv) {
       trace_mode = true;
     } else if (arg == "--watch") {
       watch_mode = true;
+    } else if (arg == "--emit-bytecode" && i + 1 < argc) {
+      emit_bc_path = argv[++i];
     } else if (arg == "--width" && i + 1 < argc) {
       width = std::atoi(argv[++i]);
     } else if (arg == "--height" && i + 1 < argc) {
@@ -78,6 +81,23 @@ int main(int argc, char** argv) {
   if (!source.has_value()) {
     std::fprintf(stderr, "Failed to read file: %s\n", file_path.c_str());
     return 1;
+  }
+
+  if (!emit_bc_path.empty()) {
+    auto bc = cppsh::JsRuntime::compile_bytecode(*source, file_path);
+    if (!bc.ok) {
+      std::fprintf(stderr, "[cppsh] bytecode compile error: %s\n", bc.error.c_str());
+      return 1;
+    }
+    std::ofstream ofs(emit_bc_path, std::ios::binary | std::ios::trunc);
+    if (!ofs) {
+      std::fprintf(stderr, "[cppsh] failed to write bytecode file: %s\n", emit_bc_path.c_str());
+      return 1;
+    }
+    ofs.write(reinterpret_cast<const char*>(bc.bytes.data()),
+              static_cast<std::streamsize>(bc.bytes.size()));
+    std::printf("[cppsh] emitted bytecode: %s (%zu bytes)\n", emit_bc_path.c_str(), bc.bytes.size());
+    return 0;
   }
 
   if (trace_mode) {

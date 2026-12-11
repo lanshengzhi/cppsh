@@ -4,15 +4,24 @@
 
 #include <pango/pangocairo.h>
 
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cppsh::linux_platform {
 
-// Populates a PangoLayout with attributed text spans, font sizes, weights, colors, and wrap width.
-// Can be called on either the Engine thread (with its private PangoContext) or the GTK main thread.
-void configure_pango_layout(PangoLayout* layout, const AttributedText& text, Points max_width);
+// Populates a PangoLayout with attributed text spans, font sizes, weights, line heights,
+// colors (optional), and wrap width.
+void configure_pango_layout(PangoLayout* layout,
+                            const AttributedText& text,
+                            Points max_width,
+                            bool include_colors = true);
 
 // Engine-thread-only TextEngine backed by an isolated PangoCairoFontMap (no shared GTK state).
+// Shapes text ONCE into plain GlyphRun data for zero-layout GskTextNode main-thread rendering.
 class PangoTextEngine final : public TextEngine {
  public:
   PangoTextEngine();
@@ -22,17 +31,80 @@ class PangoTextEngine final : public TextEngine {
   PangoTextEngine& operator=(const PangoTextEngine&) = delete;
 
   [[nodiscard]] Size measure(const AttributedText& text, Points max_width) override;
+  [[nodiscard]] std::shared_ptr<const PreparedText> layout(const AttributedText& text,
+                                                           Points width,
+                                                           Points height) override;
+  void set_scale_factor(float scale) override;
 
  private:
-  struct CacheEntry {
+  struct MeasureKey {
+    uint64_t metric_hash = 0;
+    int32_t width_q = 0;  // quantized width in 1/100 pt
+
+    bool operator==(const MeasureKey&) const = default;
+  };
+
+  struct MeasureKeyHash {
+    size_t operator()(const MeasureKey& k) const noexcept {
+      return static_cast<size_t>(
+          k.metric_hash ^ (static_cast<uint64_t>(k.width_q) * 0x9e3779b97f4a7c15ULL));
+    }
+  };
+
+  struct MeasureEntry {
     AttributedText text;
-    Points max_width = 0.0f;
     Size size;
   };
 
+  struct ShapedEntry {
+    AttributedText text;
+    Size size;
+    std::vector<GlyphRun> runs;
+  };
+
+  struct FontDescKey {
+    std::string family;
+    int32_t size_pu = 0;
+    FontWeight weight = FontWeight::Normal;
+
+    bool operator==(const FontDescKey&) const = default;
+  };
+
+  struct FontDescKeyHash {
+    size_t operator()(const FontDescKey& k) const noexcept {
+      size_t h = std::hash<std::string>{}(k.family);
+      h ^= static_cast<size_t>(k.size_pu) * 0x9e3779b97f4a7c15ULL;
+      h ^= static_cast<size_t>(k.weight) << 1;
+      return h;
+    }
+  };
+
+  static constexpr size_t kLayoutRingSize = 64;
+
+  struct LayoutSlot {
+    PangoLayout* layout = nullptr;
+    MeasureKey key{0, -1};
+    bool valid = false;
+    AttributedText text;
+    Size size{};
+  };
+
+  static uint64_t hash_text_metrics(const AttributedText& text) noexcept;
+  PangoFontDescription* get_font_desc(const TextStyle& style);
+  void configure_fast(PangoLayout* layout, const AttributedText& text, Points max_width);
+  const std::string& describe_font_cached(PangoFont* font);
+  std::vector<GlyphRun> extract_glyph_runs(PangoLayout* layout, const AttributedText& text);
+
   PangoFontMap* font_map_ = nullptr;
   PangoContext* context_ = nullptr;
-  std::vector<CacheEntry> cache_;
+
+  std::array<LayoutSlot, kLayoutRingSize> layout_ring_{};
+  size_t ring_cursor_ = 0;
+
+  std::unordered_map<FontDescKey, PangoFontDescription*, FontDescKeyHash> font_desc_objs_;
+  std::unordered_map<MeasureKey, MeasureEntry, MeasureKeyHash> measure_cache_;
+  std::unordered_map<MeasureKey, ShapedEntry, MeasureKeyHash> shaped_cache_;
+  std::unordered_map<PangoFont*, std::string> font_desc_cache_;
 };
 
 }  // namespace cppsh::linux_platform

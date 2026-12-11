@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import ts from "typescript";
-import { watch } from "node:fs";
+import { existsSync, watch } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 
@@ -62,6 +62,50 @@ function isDynamicExpr(node: ts.Node): boolean {
   return dynamic;
 }
 
+// Checks whether an AST expression is a pure JSON-like literal (safe to hoist into module-level template()).
+function isPureStaticLiteral(node: ts.Expression): boolean {
+  if (
+    ts.isStringLiteral(node) ||
+    ts.isNoSubstitutionTemplateLiteral(node) ||
+    ts.isNumericLiteral(node) ||
+    node.kind === ts.SyntaxKind.TrueKeyword ||
+    node.kind === ts.SyntaxKind.FalseKeyword ||
+    node.kind === ts.SyntaxKind.NullKeyword
+  ) {
+    return true;
+  }
+  if (
+    ts.isPrefixUnaryExpression(node) &&
+    (node.operator === ts.SyntaxKind.MinusToken || node.operator === ts.SyntaxKind.PlusToken) &&
+    ts.isNumericLiteral(node.operand)
+  ) {
+    return true;
+  }
+  if (ts.isParenthesizedExpression(node)) {
+    return isPureStaticLiteral(node.expression);
+  }
+  if (ts.isArrayLiteralExpression(node)) {
+    return node.elements.every((el) => !ts.isSpreadElement(el) && isPureStaticLiteral(el));
+  }
+  if (ts.isObjectLiteralExpression(node)) {
+    return node.properties.every((p) => {
+      if (!ts.isPropertyAssignment(p)) return false;
+      if (
+        !ts.isIdentifier(p.name) &&
+        !ts.isStringLiteral(p.name) &&
+        !ts.isNumericLiteral(p.name)
+      ) {
+        return false;
+      }
+      // Don't hoist style objects containing `transform` (could contain animated values if nested)
+      const pname = ts.isIdentifier(p.name) ? p.name.text : p.name.text;
+      if (pname === "transform") return false;
+      return isPureStaticLiteral(p.initializer);
+    });
+  }
+  return false;
+}
+
 function isEventProp(name: string): boolean {
   return name.length > 2 && name.startsWith("on") && name[2] === name[2].toUpperCase();
 }
@@ -70,9 +114,13 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
   const f = ts.factory;
   let needsRuntime = false;
   let tempCounter = 0;
+  let tmplCounter = 0;
 
-  // Track which local identifiers were imported as View/Text from "cppsh"
+  // Track which local identifiers were imported as View/Text/... from "cppsh"
   const primitiveBindings = new Map<string, string>();
+  // Hoisted static templates: key -> { ident, declStmt }
+  const hoistedTemplates = new Map<string, { ident: ts.Identifier; stmt: ts.VariableStatement }>();
+  const printer = ts.createPrinter({ removeComments: true });
 
   const rtIdent = () => {
     needsRuntime = true;
@@ -91,6 +139,75 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
       f.createToken(ts.SyntaxKind.EqualsGreaterThanToken),
       expr
     );
+
+  // Try to extract a static template descriptor `[tag, styleOrNull, ...children]` for pure View/Text subtrees.
+  function tryBuildStaticTemplateSpec(
+    tagName: ts.JsxTagNameExpression,
+    attributes: ts.JsxAttributes,
+    jsxChildren: ts.NodeArray<ts.JsxChild> | undefined
+  ): { expr: ts.ArrayLiteralExpression; nodeCount: number; hasContent: boolean } | null {
+    if (!ts.isIdentifier(tagName)) return null;
+    const prim = primitiveBindings.get(tagName.text);
+    if (prim !== "view" && prim !== "text") return null;
+
+    let styleExpr: ts.Expression = f.createNull();
+    let hasStyle = false;
+    for (const attr of attributes.properties) {
+      if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name)) return null;
+      if (attr.name.text !== "style") return null;
+      if (!attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) {
+        return null;
+      }
+      if (!isPureStaticLiteral(attr.initializer.expression)) return null;
+      styleExpr = attr.initializer.expression;
+      hasStyle = true;
+    }
+
+    const childSpecs: ts.Expression[] = [];
+    let nodeCount = 1;
+    if (jsxChildren) {
+      for (const child of jsxChildren) {
+        if (ts.isJsxText(child)) {
+          const cleaned = cleanJsxText(child.getText());
+          if (cleaned.length > 0) {
+            childSpecs.push(f.createStringLiteral(cleaned));
+            nodeCount += 1;
+          }
+        } else if (ts.isJsxExpression(child)) {
+          if (!child.expression) continue;
+          if (ts.isStringLiteral(child.expression) || ts.isNumericLiteral(child.expression)) {
+            childSpecs.push(child.expression);
+            nodeCount += 1;
+          } else {
+            return null;
+          }
+        } else if (ts.isJsxElement(child)) {
+          const sub = tryBuildStaticTemplateSpec(
+            child.openingElement.tagName,
+            child.openingElement.attributes,
+            child.children
+          );
+          if (!sub) return null;
+          childSpecs.push(sub.expr);
+          nodeCount += sub.nodeCount;
+        } else if (ts.isJsxSelfClosingElement(child)) {
+          const sub = tryBuildStaticTemplateSpec(child.tagName, child.attributes, undefined);
+          if (!sub) return null;
+          childSpecs.push(sub.expr);
+          nodeCount += sub.nodeCount;
+        } else {
+          return null;
+        }
+      }
+    }
+
+    const elems: ts.Expression[] = [f.createStringLiteral(prim), styleExpr, ...childSpecs];
+    return {
+      expr: f.createArrayLiteralExpression(elems, false),
+      nodeCount,
+      hasContent: hasStyle || childSpecs.length > 0,
+    };
+  }
 
   const transformer: ts.TransformerFactory<ts.SourceFile> = (context) => {
     const transformChildren = (
@@ -114,15 +231,17 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
           }
         } else if (ts.isJsxElement(child) || ts.isJsxSelfClosingElement(child) || ts.isJsxFragment(child)) {
           const expr = ts.visitNode(child, visitChild) as ts.Expression;
-          // cond() and each() return dynamic accessors
           const isControlFlow =
             (ts.isJsxElement(child) &&
               ts.isIdentifier(child.openingElement.tagName) &&
               (child.openingElement.tagName.text === "If" ||
-                child.openingElement.tagName.text === "Each")) ||
+                child.openingElement.tagName.text === "Each" ||
+                child.openingElement.tagName.text === "ErrorBoundary")) ||
             (ts.isJsxSelfClosingElement(child) &&
               ts.isIdentifier(child.tagName) &&
-              (child.tagName.text === "If" || child.tagName.text === "Each"));
+              (child.tagName.text === "If" ||
+                child.tagName.text === "Each" ||
+                child.tagName.text === "ErrorBoundary"));
           out.push({ kind: isControlFlow ? "dynamic" : "static", expr });
         }
       }
@@ -133,7 +252,8 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
       tagName: ts.JsxTagNameExpression,
       attributes: ts.JsxAttributes,
       jsxChildren: ts.NodeArray<ts.JsxChild> | undefined,
-      visit: (n: ts.Node) => ts.Node
+      visit: (n: ts.Node) => ts.Node,
+      sourceFile: ts.SourceFile
     ): ts.Expression => {
       const tagText = ts.isIdentifier(tagName) ? tagName.text : null;
 
@@ -209,7 +329,27 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
         return rtCall("each", args);
       }
 
-      // 3. Host primitives: <View>, <Text>
+      // 3. Static subtree hoisting: hoist pure <View>/<Text> subtrees to template() + clone()
+      const staticSpec = tryBuildStaticTemplateSpec(tagName, attributes, jsxChildren);
+      if (staticSpec && staticSpec.hasContent) {
+        const key = printer.printNode(ts.EmitHint.Expression, staticSpec.expr, sourceFile);
+        let entry = hoistedTemplates.get(key);
+        if (!entry) {
+          const ident = f.createIdentifier(`_tmpl${++tmplCounter}`);
+          const stmt = f.createVariableStatement(
+            undefined,
+            f.createVariableDeclarationList(
+              [f.createVariableDeclaration(ident, undefined, undefined, rtCall("template", [staticSpec.expr]))],
+              ts.NodeFlags.Const
+            )
+          );
+          entry = { ident, stmt };
+          hoistedTemplates.set(key, entry);
+        }
+        return rtCall("clone", [entry.ident]);
+      }
+
+      // 4. Host primitives: <View>, <Text>, <Scroll>, <Input>, <Image>, <Overlay>, <Native>
       const primitiveTag = tagText ? primitiveBindings.get(tagText) : undefined;
       if (primitiveTag) {
         const elName = `_el${++tempCounter}`;
@@ -232,6 +372,18 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
         ];
 
         for (const attr of attributes.properties) {
+          if (ts.isJsxSpreadAttribute(attr)) {
+            const visitedExpr = ts.visitNode(attr.expression, visit) as ts.Expression;
+            stmts.push(
+              f.createExpressionStatement(
+                rtCall("spread", [
+                  elId,
+                  isDynamicExpr(attr.expression) ? wrapThunk(visitedExpr) : visitedExpr,
+                ])
+              )
+            );
+            continue;
+          }
           if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name)) continue;
           const propName = attr.name.text;
           const init = attr.initializer;
@@ -254,7 +406,7 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
           } else if (ts.isJsxExpression(init) && init.expression) {
             const rawExpr = init.expression;
             const visitedExpr = ts.visitNode(rawExpr, visit) as ts.Expression;
-            if (!isEventProp(propName) && isDynamicExpr(rawExpr)) {
+            if (propName !== "ref" && !isEventProp(propName) && isDynamicExpr(rawExpr)) {
               stmts.push(
                 f.createExpressionStatement(
                   rtCall("bindProp", [
@@ -290,6 +442,11 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
           }
         }
 
+        // Fast path: bare element with no props/children avoids IIFE closure allocation!
+        if (stmts.length === 1) {
+          return rtCall("element", [f.createStringLiteral(primitiveTag)]);
+        }
+
         stmts.push(f.createReturnStatement(elId));
         return f.createCallExpression(
           f.createParenthesizedExpression(
@@ -307,23 +464,36 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
         );
       }
 
-      // 4. User / Desktop components: <Button ... />, <Window ...>{App}</Window>
-      const propsEntries: ts.ObjectLiteralElementLike[] = [];
+      // 5. User / Desktop / Context / ErrorBoundary components
+      const mergeParts: ts.Expression[] = [];
+      let currentProps: ts.ObjectLiteralElementLike[] = [];
+      const flushPropsObj = () => {
+        if (currentProps.length > 0) {
+          mergeParts.push(f.createObjectLiteralExpression(currentProps, true));
+          currentProps = [];
+        }
+      };
+
       for (const attr of attributes.properties) {
+        if (ts.isJsxSpreadAttribute(attr)) {
+          flushPropsObj();
+          mergeParts.push(ts.visitNode(attr.expression, visit) as ts.Expression);
+          continue;
+        }
         if (!ts.isJsxAttribute(attr) || !ts.isIdentifier(attr.name)) continue;
         const propName = attr.name.text;
         const init = attr.initializer;
         if (!init) {
-          propsEntries.push(f.createPropertyAssignment(propName, f.createTrue()));
+          currentProps.push(f.createPropertyAssignment(propName, f.createTrue()));
         } else if (ts.isStringLiteral(init)) {
-          propsEntries.push(
+          currentProps.push(
             f.createPropertyAssignment(propName, f.createStringLiteral(init.text))
           );
         } else if (ts.isJsxExpression(init) && init.expression) {
           const rawExpr = init.expression;
           const visitedExpr = ts.visitNode(rawExpr, visit) as ts.Expression;
-          if (!isEventProp(propName) && isDynamicExpr(rawExpr)) {
-            propsEntries.push(
+          if (propName !== "ref" && !isEventProp(propName) && isDynamicExpr(rawExpr)) {
+            currentProps.push(
               f.createGetAccessorDeclaration(
                 undefined,
                 propName,
@@ -333,18 +503,23 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
               )
             );
           } else {
-            propsEntries.push(f.createPropertyAssignment(propName, visitedExpr));
+            currentProps.push(f.createPropertyAssignment(propName, visitedExpr));
           }
         }
       }
 
       if (jsxChildren) {
         const kids = transformChildren(jsxChildren, visit);
+        // For ErrorBoundary / Context.Provider, defer children evaluation as getter/thunk
+        const isDeferredChildrenComp =
+          tagText === "ErrorBoundary" ||
+          (ts.isPropertyAccessExpression(tagName) && tagName.name.text === "Provider");
+
         if (kids.length === 1) {
           const k = kids[0];
           const val = k.kind === "text" ? rtCall("text", [k.expr]) : k.expr;
-          if (k.kind === "dynamic") {
-            propsEntries.push(
+          if (k.kind === "dynamic" || isDeferredChildrenComp) {
+            currentProps.push(
               f.createGetAccessorDeclaration(
                 undefined,
                 "children",
@@ -354,26 +529,41 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
               )
             );
           } else {
-            propsEntries.push(f.createPropertyAssignment("children", val));
+            currentProps.push(f.createPropertyAssignment("children", val));
           }
         } else if (kids.length > 1) {
-          propsEntries.push(
-            f.createPropertyAssignment(
-              "children",
-              f.createArrayLiteralExpression(
-                kids.map((k) => (k.kind === "text" ? rtCall("text", [k.expr]) : k.expr))
-              )
-            )
+          const arr = f.createArrayLiteralExpression(
+            kids.map((k) => (k.kind === "text" ? rtCall("text", [k.expr]) : k.expr))
           );
+          if (isDeferredChildrenComp) {
+            currentProps.push(
+              f.createGetAccessorDeclaration(
+                undefined,
+                "children",
+                [],
+                undefined,
+                f.createBlock([f.createReturnStatement(arr)], true)
+              )
+            );
+          } else {
+            currentProps.push(f.createPropertyAssignment("children", arr));
+          }
         }
       }
 
+      flushPropsObj();
+      const propsArg =
+        mergeParts.length === 0
+          ? f.createObjectLiteralExpression([], false)
+          : mergeParts.length === 1
+            ? mergeParts[0]
+            : rtCall("merge", mergeParts);
+
       const compExpr = ts.visitNode(tagName, visit) as ts.Expression;
-      return rtCall("component", [compExpr, f.createObjectLiteralExpression(propsEntries, true)]);
+      return rtCall("component", [compExpr, propsArg]);
     };
 
     return (sourceFile: ts.SourceFile) => {
-      // Collect imports of View / Text from "cppsh" (or "nsh")
       for (const stmt of sourceFile.statements) {
         if (
           ts.isImportDeclaration(stmt) &&
@@ -394,10 +584,16 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
 
       const visit: ts.Visitor = (node) => {
         if (ts.isJsxElement(node)) {
-          return lowerJsx(node.openingElement.tagName, node.openingElement.attributes, node.children, visit);
+          return lowerJsx(
+            node.openingElement.tagName,
+            node.openingElement.attributes,
+            node.children,
+            visit,
+            sourceFile
+          );
         }
         if (ts.isJsxSelfClosingElement(node)) {
-          return lowerJsx(node.tagName, node.attributes, undefined, visit);
+          return lowerJsx(node.tagName, node.attributes, undefined, visit, sourceFile);
         }
         if (ts.isJsxFragment(node)) {
           const kids = transformChildren(node.children, visit);
@@ -411,7 +607,6 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
       const visited = ts.visitNode(sourceFile, visit) as ts.SourceFile;
       if (!needsRuntime) return visited;
 
-      // Prepend `import * as __cppsh_rt from "cppsh:rt";`
       const rtImport = f.createImportDeclaration(
         undefined,
         f.createImportClause(
@@ -421,7 +616,8 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
         ),
         f.createStringLiteral("cppsh:rt")
       );
-      return f.updateSourceFile(visited, [rtImport, ...visited.statements]);
+      const tmplStmts = Array.from(hoistedTemplates.values()).map((e) => e.stmt);
+      return f.updateSourceFile(visited, [rtImport, ...tmplStmts, ...visited.statements]);
     };
   };
 
@@ -441,10 +637,25 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
   return result.outputText;
 }
 
+function findHostBinary(explicitPath?: string): string | null {
+  if (explicitPath && existsSync(explicitPath)) return explicitPath;
+  const candidates = [
+    path.resolve(process.cwd(), "build/release/apps/host/cppsh-host"),
+    path.resolve(process.cwd(), "build/debug/apps/host/cppsh-host"),
+    path.resolve(process.cwd(), "build/debug-asan/apps/host/cppsh-host"),
+  ];
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
 async function buildOnce(
   entryPath: string,
   outPath: string,
-  externals: string[]
+  externals: string[],
+  emitBytecode: boolean,
+  hostBin?: string
 ): Promise<boolean> {
   const t0 = performance.now();
   const buildResult = await Bun.build({
@@ -482,6 +693,21 @@ async function buildOnce(
   console.log(
     `Compiled ${path.relative(process.cwd(), entryPath)} -> ${path.relative(process.cwd(), outPath)} (${output.length} bytes, ${ms} ms)`
   );
+
+  if (emitBytecode) {
+    const bin = findHostBinary(hostBin);
+    if (!bin) {
+      console.error("Error: --bytecode requires cppsh-host binary (pass --host <path> or build release preset)");
+      return false;
+    }
+    const bcPath = outPath.replace(/\.js$/, ".qjsb");
+    const proc = Bun.spawnSync([bin, outPath, "--emit-bytecode", bcPath], {
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    if (proc.exitCode !== 0) return false;
+  }
+
   return true;
 }
 
@@ -489,7 +715,7 @@ async function main() {
   const args = process.argv.slice(2);
   if (args.length < 1) {
     console.error(
-      "Usage: bun run tools/compiler/compile.ts <entry.tsx> [-o <out.js>] [--external <mod>] [--watch]"
+      "Usage: bun run tools/compiler/compile.ts <entry.tsx> [-o <out.js>] [--external <mod>] [--bytecode] [--host <cppsh-host>] [--watch]"
     );
     process.exit(1);
   }
@@ -497,18 +723,24 @@ async function main() {
   const entryPath = path.resolve(args[0]);
   let outPath = path.join(path.dirname(entryPath), "dist", "app.js");
   let watchMode = false;
+  let emitBytecode = false;
+  let hostBin: string | undefined;
   const externals = [...DEFAULT_EXTERNALS];
   for (let i = 1; i < args.length; i++) {
     if ((args[i] === "-o" || args[i] === "--out") && i + 1 < args.length) {
       outPath = path.resolve(args[++i]);
     } else if ((args[i] === "--external" || args[i] === "-e") && i + 1 < args.length) {
       externals.push(args[++i]);
+    } else if (args[i] === "--bytecode" || args[i] === "-b") {
+      emitBytecode = true;
+    } else if (args[i] === "--host" && i + 1 < args.length) {
+      hostBin = path.resolve(args[++i]);
     } else if (args[i] === "--watch" || args[i] === "-w") {
       watchMode = true;
     }
   }
 
-  const ok = await buildOnce(entryPath, outPath, externals);
+  const ok = await buildOnce(entryPath, outPath, externals, emitBytecode, hostBin);
   if (!watchMode) {
     if (!ok) process.exit(1);
     return;
@@ -525,7 +757,7 @@ async function main() {
     if (!/\.(tsx|ts|jsx|js)$/.test(filename)) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
-      void buildOnce(entryPath, outPath, externals);
+      void buildOnce(entryPath, outPath, externals, emitBytecode, hostBin);
     }, 50);
   });
 }

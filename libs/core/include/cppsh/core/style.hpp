@@ -47,6 +47,16 @@ enum class FlexWrap : uint8_t {
   WrapReverse = 2,
 };
 
+enum class PositionType : uint8_t {
+  Relative = 0,
+  Absolute = 1,
+};
+
+enum class Overflow : uint8_t {
+  Visible = 0,
+  Hidden = 1,
+};
+
 enum class FontWeight : uint16_t {
   Normal = 400,
   Medium = 500,
@@ -88,6 +98,12 @@ struct TextStyle {
   std::string font_family;
 
   bool operator==(const TextStyle&) const = default;
+
+  [[nodiscard]] bool metrics_equal(const TextStyle& other) const noexcept {
+    return font_size == other.font_size && font_weight == other.font_weight &&
+           line_height == other.line_height && text_align == other.text_align &&
+           font_family == other.font_family;
+  }
 };
 
 struct ViewStyle {
@@ -96,12 +112,15 @@ struct ViewStyle {
   Points border_width = 0.0f;
   Color border_color = Color::transparent();
   float opacity = 1.0f;
+  Overflow overflow = Overflow::Visible;
+  std::optional<BoxShadow> box_shadow;
+  bool focusable = false;
 
   constexpr bool operator==(const ViewStyle&) const = default;
 };
 
 struct Style {
-  // Layout (Flexbox)
+  // Layout (Flexbox & Positioning)
   std::optional<float> flex;
   std::optional<float> flex_grow;
   std::optional<float> flex_shrink;
@@ -110,6 +129,13 @@ struct Style {
   AlignItems align_items = AlignItems::Stretch;
   AlignSelf align_self = AlignSelf::Auto;
   FlexWrap flex_wrap = FlexWrap::NoWrap;
+
+  PositionType position = PositionType::Relative;
+  Dimension top = Dimension::undefined();
+  Dimension right = Dimension::undefined();
+  Dimension bottom = Dimension::undefined();
+  Dimension left = Dimension::undefined();
+  int32_t z_index = 0;
 
   std::optional<Points> gap;
   std::optional<Points> row_gap;
@@ -137,6 +163,24 @@ struct Style {
   std::optional<std::string> font_family;
 
   bool operator==(const Style&) const = default;
+
+  [[nodiscard]] bool layout_equals(const Style& o) const noexcept {
+    return flex == o.flex && flex_grow == o.flex_grow && flex_shrink == o.flex_shrink &&
+           flex_direction == o.flex_direction && justify_content == o.justify_content &&
+           align_items == o.align_items && align_self == o.align_self &&
+           flex_wrap == o.flex_wrap && position == o.position && top == o.top &&
+           right == o.right && bottom == o.bottom && left == o.left && gap == o.gap &&
+           row_gap == o.row_gap && column_gap == o.column_gap && width == o.width &&
+           height == o.height && min_width == o.min_width && max_width == o.max_width &&
+           min_height == o.min_height && max_height == o.max_height && padding == o.padding &&
+           margin == o.margin && view.border_width == o.view.border_width;
+  }
+
+  [[nodiscard]] bool text_metrics_equal(const Style& o) const noexcept {
+    return font_size == o.font_size && font_weight == o.font_weight &&
+           line_height == o.line_height && text_align == o.text_align &&
+           font_family == o.font_family;
+  }
 };
 
 }  // namespace cppsh

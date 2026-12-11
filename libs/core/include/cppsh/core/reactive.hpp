@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace cppsh {
@@ -31,7 +32,8 @@ struct ComputationId {
   [[nodiscard]] constexpr bool valid() const noexcept { return generation != 0; }
 };
 
-// Solid-style glitch-free reactive graph (value-agnostic; values live in the host or TypedSignal).
+// Solid-style glitch-free reactive graph (zero-alloc steady-state tracking,
+// lazy owner scopes, context propagation, and error boundaries).
 class ReactiveGraph {
  public:
   ReactiveGraph() = default;
@@ -42,12 +44,19 @@ class ReactiveGraph {
 
   // Owner scopes
   OwnerId create_root(const std::function<void(OwnerId)>& fn);
-  OwnerId create_child_owner(std::optional<OwnerId> parent = std::nullopt);
+  OwnerId create_child_owner(std::optional<OwnerId> parent = std::nullopt,
+                             std::optional<OwnerId> context_parent = std::nullopt);
   void run_with_owner(OwnerId owner, const std::function<void()>& fn);
   void dispose_owner(OwnerId owner);
   void on_cleanup(std::function<void()> fn);
-  [[nodiscard]] std::optional<OwnerId> current_owner() const noexcept { return current_owner_; }
+  [[nodiscard]] std::optional<OwnerId> current_owner() const noexcept;
   [[nodiscard]] bool is_owner_alive(OwnerId owner) const noexcept;
+
+  // Context & ErrorBoundary propagation (walks owner/context_parent chain)
+  void set_context(uint32_t context_id, uint32_t value_handle);
+  [[nodiscard]] std::optional<uint32_t> get_context(uint32_t context_id) const noexcept;
+  void set_error_handler(std::function<void(const std::string&)> handler);
+  bool dispatch_error(const std::string& error);
 
   // Signals
   SignalId create_signal();
@@ -80,13 +89,21 @@ class ReactiveGraph {
     constexpr bool operator==(const SourceRef&) const = default;
   };
 
+  struct ContextEntry {
+    uint32_t context_id = 0;
+    uint32_t value_handle = 0;
+  };
+
   struct OwnerSlot {
     uint32_t generation = 0;
     bool alive = false;
     std::optional<OwnerId> parent;
+    std::optional<OwnerId> context_parent;
     std::vector<OwnerId> children;
     std::vector<ComputationId> computations;
     std::vector<std::function<void()>> cleanups;
+    std::vector<ContextEntry> contexts;
+    std::function<void(const std::string&)> error_handler;
   };
 
   struct SignalSlot {
@@ -103,6 +120,7 @@ class ReactiveGraph {
     std::optional<OwnerId> parent_owner;
     OwnerId own_scope{};
     std::vector<SourceRef> sources;
+    uint32_t dep_cursor = 0;
     std::vector<ComputationId> subscribers;  // Memo only
     std::function<bool()> memo_eval;
     std::function<void()> effect_exec;
@@ -115,7 +133,10 @@ class ReactiveGraph {
   CompSlot* get_comp(ComputationId id) noexcept;
   const CompSlot* get_comp(ComputationId id) const noexcept;
 
-  void unlink_sources(ComputationId id);
+  std::optional<OwnerId> ensure_current_owner();
+  void unlink_source_at(ComputationId id, const SourceRef& src);
+  void unlink_sources_from(ComputationId id, size_t start_index);
+  void track_source(const SourceRef& ref);
   void dispose_computation(ComputationId id);
   void mark_downstream(ComputationId id, CompState target_state);
   void update_if_necessary(ComputationId id);
@@ -132,10 +153,12 @@ class ReactiveGraph {
 
   std::optional<OwnerId> current_owner_;
   std::optional<ComputationId> current_observer_;
+  std::optional<ComputationId> lazy_owner_comp_;
 
   uint32_t batch_depth_ = 0;
   bool flushing_ = false;
   std::vector<ComputationId> pending_effects_;
+  std::vector<ComputationId> flush_queue_;
 };
 
 }  // namespace cppsh

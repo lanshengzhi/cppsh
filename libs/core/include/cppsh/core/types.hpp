@@ -24,6 +24,11 @@ enum class Tag : uint8_t {
   Native = 7,
 };
 
+enum class ColorScheme : uint8_t {
+  Light = 0,
+  Dark = 1,
+};
+
 struct Color {
   float r = 0.0f;
   float g = 0.0f;
@@ -60,6 +65,14 @@ struct Size {
   constexpr bool operator==(const Size&) const = default;
 };
 
+struct EnvState {
+  Size window_size{480.0f, 640.0f};
+  ColorScheme color_scheme = ColorScheme::Light;
+  float scale_factor = 1.0f;
+
+  constexpr bool operator==(const EnvState&) const = default;
+};
+
 struct ScrollMetrics {
   Points x = 0.0f;
   Points y = 0.0f;
@@ -92,6 +105,17 @@ struct Edges {
   constexpr bool operator==(const Edges&) const = default;
 };
 
+struct BoxShadow {
+  Points offset_x = 0.0f;
+  Points offset_y = 0.0f;
+  Points blur_radius = 0.0f;
+  Points spread_radius = 0.0f;
+  Color color = Color::transparent();
+  bool inset = false;
+
+  constexpr bool operator==(const BoxShadow&) const = default;
+};
+
 struct EventMask {
   uint32_t bits = 0;
 
@@ -104,6 +128,10 @@ struct EventMask {
   static constexpr uint32_t kClose = 1u << 5;
   static constexpr uint32_t kNativeEvent = 1u << 6;
   static constexpr uint32_t kKeyDown = 1u << 7;
+  static constexpr uint32_t kHoverIn = 1u << 8;
+  static constexpr uint32_t kHoverOut = 1u << 9;
+  static constexpr uint32_t kFocus = 1u << 10;
+  static constexpr uint32_t kBlur = 1u << 11;
 
   constexpr bool operator==(const EventMask&) const = default;
 

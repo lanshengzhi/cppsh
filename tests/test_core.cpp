@@ -1,5 +1,6 @@
 #include "cppsh/core/core.hpp"
 #include "cppsh/core/types.hpp"
+#include "cppsh/platform/linux/pango_text.hpp"
 
 #include <doctest/doctest.h>
 
@@ -183,4 +184,97 @@ TEST_CASE("Core: Scroll measures content unconstrained while viewport stays boun
   CHECK(destroys == 4);
   CHECK_FALSE(core.node_exists(2));
   CHECK(core.node_exists(kRootNodeId));
+}
+
+TEST_CASE("Core: position absolute, zIndex ordering, and zero-layout color recolor") {
+  auto pango = std::make_shared<linux_platform::PangoTextEngine>();
+  Core core(pango);
+  core.set_viewport(Size{400.0f, 300.0f});
+
+  Style container;
+  container.flex = 1.0f;
+
+  Style back_box;
+  back_box.position = PositionType::Absolute;
+  back_box.top = Dimension::points(12.0f);
+  back_box.left = Dimension::points(24.0f);
+  back_box.width = Dimension::points(100.0f);
+  back_box.height = Dimension::points(50.0f);
+  back_box.z_index = 10;
+
+  Style front_box;
+  front_box.position = PositionType::Absolute;
+  front_box.top = Dimension::points(0.0f);
+  front_box.left = Dimension::points(0.0f);
+  front_box.width = Dimension::points(80.0f);
+  front_box.height = Dimension::points(40.0f);
+  front_box.z_index = 2;
+
+  Style text_style;
+  text_style.font_size = 18.0f;
+  text_style.line_height = 30.0f;
+  text_style.color = *Color::parse("#111111");
+
+  core.apply({
+      OpCreateElement{2, Tag::View},
+      OpSetStyle{2, container},
+      OpCreateElement{3, Tag::View},
+      OpSetStyle{3, back_box},
+      OpCreateElement{4, Tag::View},
+      OpSetStyle{4, front_box},
+      OpCreateElement{5, Tag::Text},
+      OpSetStyle{5, text_style},
+      OpCreateText{6, "Hello GskTextNode"},
+      OpInsertChild{5, 6, kInvalidNodeId},
+      OpInsertChild{2, 3, kInvalidNodeId},
+      OpInsertChild{2, 4, kInvalidNodeId},
+      OpInsertChild{2, 5, kInvalidNodeId},
+      OpInsertChild{kRootNodeId, 2, kInvalidNodeId},
+  });
+
+  MountBatch b1 = core.commit();
+  auto f3 = core.node_frame(3);
+  auto f5 = core.node_frame(5);
+  REQUIRE(f3.has_value());
+  REQUIRE(f5.has_value());
+  CHECK(f3->x == doctest::Approx(24.0f));
+  CHECK(f3->y == doctest::Approx(12.0f));
+  CHECK(f5->height >= 28.0f);  // lineHeight=30 applied in Pango!
+
+  // Check zIndex stacking order: node 5 (z=0), node 4 (z=2), node 3 (z=10)
+  std::vector<NodeId> inserted_order;
+  std::shared_ptr<const PreparedText> first_text;
+  for (const auto& item : b1.items) {
+    if (auto* ins = std::get_if<MountInsertView>(&item)) {
+      if (ins->parent == 2) inserted_order.push_back(ins->child);
+    }
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      first_text = tl->layout;
+    }
+  }
+  REQUIRE(inserted_order == std::vector<NodeId>{5, 4, 3});
+  REQUIRE(first_text != nullptr);
+  CHECK(first_text->has_shaped_runs);
+  CHECK_FALSE(first_text->runs.empty());
+
+  // Color-only change on text -> recolor fast path, ZERO frame items emitted!
+  text_style.color = *Color::parse("#ff0000");
+  core.apply({OpSetStyle{5, text_style}});
+  MountBatch b2 = core.commit();
+  int frame_items = 0;
+  int text_items = 0;
+  std::shared_ptr<const PreparedText> recolored;
+  for (const auto& item : b2.items) {
+    if (std::holds_alternative<MountSetFrame>(item)) ++frame_items;
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      ++text_items;
+      recolored = tl->layout;
+    }
+  }
+  CHECK(frame_items == 0);
+  CHECK(text_items == 1);
+  REQUIRE(recolored != nullptr);
+  REQUIRE_FALSE(recolored->runs.empty());
+  CHECK(recolored->runs[0].color.r == doctest::Approx(1.0f));
+  CHECK(recolored->runs[0].color.g == doctest::Approx(0.0f));
 }

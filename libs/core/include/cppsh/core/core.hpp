@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <variant>
 #include <vector>
 
 struct YGConfig;
@@ -28,6 +29,7 @@ class Core {
 
   void set_viewport(Size size);
   void set_window_size(NodeId window_id, Size size);
+  void set_scale_factor(float scale);
   [[nodiscard]] Size viewport() const noexcept { return viewport_; }
 
   void apply(std::span<const Op> ops);
@@ -36,11 +38,10 @@ class Core {
   }
   void apply_op(const Op& op);
 
-  // Runs layout, diffs shadow tree against last mounted state, and emits minimal MountBatch.
+  // Runs incremental layout, diffs only dirty subtrees/nodes, and emits minimal MountBatch.
   MountBatch commit();
 
   // Resets the entire shadow tree under kRootNodeId (for hot reload).
-  // Queues removal & destruction of all mounted descendants to be emitted in the next commit().
   void reset();
 
   // Diagnostic inspection (useful for headless tests)
@@ -55,6 +56,59 @@ class Core {
     TextFragment,
   };
 
+  struct TextExtra {
+    AttributedText cached_attributed_text;
+    std::shared_ptr<const PreparedText> last_prepared_text;
+  };
+
+  struct ScrollExtra {
+    ScrollConfig config;
+    ScrollConfig last_config;
+    Size last_content_size;
+    bool has_last_content_size = false;
+  };
+
+  struct InputExtra {
+    InputProps props;
+    InputProps last_props;
+    bool has_last_props = false;
+  };
+
+  struct ImageExtra {
+    ImageProps props;
+    ImageProps last_props;
+    bool has_last_props = false;
+  };
+
+  struct OverlayExtra {
+    OverlayProps props;
+    OverlayProps last_props;
+    bool has_last_props = false;
+  };
+
+  struct WindowExtra {
+    WindowProps props;
+    WindowProps last_props;
+    bool has_last_props = false;
+    std::optional<Size> runtime_size;
+  };
+
+  struct NativeExtra {
+    NativeProps props;
+    NativeProps last_props;
+    bool has_last_props = false;
+  };
+
+  using ExtraData = std::variant<std::monostate,
+                                 TextExtra,
+                                 ScrollExtra,
+                                 InputExtra,
+                                 ImageExtra,
+                                 OverlayExtra,
+                                 WindowExtra,
+                                 NativeExtra>;
+
+  // Slim Node layout: cold tag-specific props live in `extra` (null for plain View).
   struct Node {
     NodeId id = kInvalidNodeId;
     NodeKind kind = NodeKind::Element;
@@ -63,59 +117,39 @@ class Core {
     NodeId parent = kInvalidNodeId;
     std::vector<NodeId> children;
 
-    // Style & element-specific data
     Style style;
-    std::string text_content;  // For TextFragment
+    std::string text_content;  // TextFragment only
     EventMask event_mask;
-    ScrollConfig scroll_config;
-    InputProps input_props;
-    ImageProps image_props;
-    OverlayProps overlay_props;
-    WindowProps window_props;
-    NativeProps native_props;
-    std::optional<Size> runtime_window_size;
 
-    // Yoga layout node (null for TextFragment and inline nested <Text>)
     YGNode* yg_node = nullptr;
-    // Detached layout root Yoga node (Tag::Scroll, Tag::Overlay, secondary Tag::Window)
     YGNode* content_yg_node = nullptr;
 
-    // Text caching (only for root <Text> elements)
-    AttributedText cached_attributed_text;
-    bool text_dirty = false;
+    std::unique_ptr<ExtraData> extra;
 
-    // Mounted state for minimal diffing
-    bool is_native_view = false;
-    bool mounted = false;
-    bool style_dirty = false;
-    bool event_mask_dirty = false;
-    bool scroll_config_dirty = false;
-    bool input_props_dirty = false;
-    bool image_props_dirty = false;
-    bool overlay_props_dirty = false;
-    bool window_props_dirty = false;
-    bool native_props_dirty = false;
-    bool children_dirty = false;
+    // Optional absolute slot positioning override (used by virtualized <List> without extra wrappers)
+    bool has_slot_offset = false;
+    Points slot_top = 0.0f;
+    Points slot_height = 0.0f;
 
+    // Mounted & diff state
     Bounds last_frame;
-    bool has_last_frame = false;
     ViewStyle last_view_style;
     EventMask last_event_mask;
-    ScrollConfig last_scroll_config;
-    Size last_scroll_content_size;
-    bool has_last_scroll_content_size = false;
-    InputProps last_input_props;
-    bool has_last_input_props = false;
-    ImageProps last_image_props;
-    bool has_last_image_props = false;
-    OverlayProps last_overlay_props;
-    bool has_last_overlay_props = false;
-    WindowProps last_window_props;
-    bool has_last_window_props = false;
-    NativeProps last_native_props;
-    bool has_last_native_props = false;
-    std::shared_ptr<const PreparedText> last_prepared_text;
     std::vector<NodeId> mounted_children;
+
+    bool is_native_view : 1 = false;
+    bool mounted : 1 = false;
+    bool has_last_frame : 1 = false;
+    bool style_dirty : 1 = false;
+    bool event_mask_dirty : 1 = false;
+    bool extra_dirty : 1 = false;
+    bool children_dirty : 1 = false;
+    bool text_dirty : 1 = false;
+    bool text_layout_dirty : 1 = false;
+    bool text_color_dirty : 1 = false;
+    bool subtree_dirty : 1 = false;
+    bool in_dirty_nodes : 1 = false;
+    bool in_dirty_texts : 1 = false;
   };
 
   struct PendingRemoval {
@@ -127,9 +161,35 @@ class Core {
   const Node* get_node(NodeId id) const noexcept;
   Node& ensure_slot(NodeId id);
 
+  template <typename T>
+  T& ensure_extra(Node& node) {
+    if (!node.extra) {
+      node.extra = std::make_unique<ExtraData>(std::in_place_type<T>);
+    } else if (!std::holds_alternative<T>(*node.extra)) {
+      node.extra->emplace<T>();
+    }
+    return std::get<T>(*node.extra);
+  }
+
+  template <typename T>
+  T* get_extra(Node& node) noexcept {
+    if (!node.extra) return nullptr;
+    return std::get_if<T>(node.extra.get());
+  }
+
+  template <typename T>
+  const T* get_extra(const Node& node) const noexcept {
+    if (!node.extra) return nullptr;
+    return std::get_if<T>(node.extra.get());
+  }
+
+  void mark_dirty_node(NodeId id);
+  void mark_subtree_dirty(NodeId id);
+  void mark_dirty_text(NodeId id);
+
   bool is_inside_text(NodeId parent_id) const noexcept;
   NodeId find_enclosing_root_text(NodeId id) const noexcept;
-  void mark_enclosing_text_dirty(NodeId id);
+  void mark_enclosing_text_dirty(NodeId id, bool color_only);
 
   void attach_yoga_node(Node& node);
   void detach_yoga_node(Node& node);
@@ -139,7 +199,9 @@ class Core {
   void collect_text_spans(NodeId id, const TextStyle& inherited, std::vector<TextSpan>& out) const;
   void layout_detached_subtrees_recursive(NodeId id, Size active_viewport);
 
-  void sync_mount_recursive(NodeId id, MountBatch& batch);
+  void emit_node_updates(Node& node, bool check_frame, MountBatch& batch);
+  void reconcile_children(Node& node, MountBatch& batch);
+  void sync_mount_recursive(NodeId id, bool parent_layout_changed, MountBatch& batch);
 
   static void measure_text_node(const YGNode* node,
                                 float width,
@@ -160,8 +222,12 @@ class Core {
   YGConfig* yg_config_ = nullptr;
   Size viewport_{480.0f, 640.0f};
   bool layout_dirty_ = true;
+  bool has_unmounted_nodes_ = false;
+  bool has_detached_roots_ = false;
 
   std::vector<std::optional<Node>> slots_;
+  std::vector<NodeId> dirty_nodes_;
+  std::vector<NodeId> dirty_texts_;
   std::vector<PendingRemoval> pending_removals_;
   std::vector<NodeId> pending_destroys_;
 

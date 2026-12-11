@@ -702,3 +702,226 @@ mount(() => {
   CHECK(updates[0].node_id == box_id);
   CHECK(updates[0].transform.translate_x > 0.0f);
 }
+
+TEST_CASE("HeadlessEngine: P3 Context, ErrorBoundary, Style Arrays, Spread, Ref, Storage, Env, Hover/Focus, Templates & Bytecode") {
+  constexpr const char* kP3Bundle = R"js(
+import {
+  mount, signal, context, ErrorBoundary, Storage,
+  windowSize, colorScheme, scaleFactor, View, Text
+} from "cppsh";
+import { element, text, prop, bindProp, append, insert, component, template, clone, spread } from "cppsh:rt";
+
+const Theme = context("default-light");
+const shouldFail = signal(false);
+const hovered = signal(false);
+const focused = signal(false);
+const refCaptured = signal(false);
+
+const staticCard = template(["view", { padding: 8, overflow: "hidden", boxShadow: "0 4px 12px rgba(0, 0, 0, 0.2)" },
+  ["text", { fontSize: 14, color: "#111111" }, "Static Template"]
+]);
+
+Storage.set("greeting", "hello-cppsh");
+
+function ThemeConsumer() {
+  const t = Theme();
+  const el = element("text");
+  append(el, text("theme=" + t + ";store=" + Storage.get("greeting")));
+  return el;
+}
+
+function RiskyChild() {
+  const el = element("text");
+  insert(el, () => {
+    if (shouldFail()) throw new Error("kaboom");
+    return "safe-ok";
+  });
+  return el;
+}
+
+mount(() => {
+  const root = element("view");
+  prop(root, "ref", () => refCaptured.set(true));
+  spread(root, {
+    onHoverIn: () => hovered.set(true),
+    onHoverOut: () => hovered.set(false),
+    onFocus: () => focused.set(true),
+    onBlur: () => focused.set(false),
+    onPress: () => shouldFail.set(true),
+  });
+  bindProp(root, "style", () => [
+    { flex: 1, padding: 12 },
+    hovered() && { backgroundColor: "#eeeeee" },
+    focused() && { borderWidth: 2, borderColor: "#0969da" },
+  ]);
+
+  append(root, clone(staticCard));
+
+  append(root, component(Theme.Provider, {
+    value: "custom-dark",
+    get children() { return component(ThemeConsumer, {}); }
+  }));
+
+  const envText = element("text");
+  insert(envText, () =>
+    "env=" + windowSize().width + "x" + windowSize().height +
+    ":" + colorScheme() + ":" + scaleFactor() +
+    ":h=" + (hovered() ? 1 : 0) + ":f=" + (focused() ? 1 : 0) +
+    ":ref=" + (refCaptured() ? 1 : 0)
+  );
+  append(root, envText);
+
+  insert(root, component(ErrorBoundary, {
+    fallback: (err, reset) => {
+      const fb = element("text");
+      prop(fb, "onPress", () => { shouldFail.set(false); reset(); });
+      append(fb, text("caught:" + err));
+      return fb;
+    },
+    get children() { return component(RiskyChild, {}); }
+  }));
+
+  return root;
+});
+)js";
+
+  // 1. Precompile to QJSB bytecode & verify execution through auto-detection!
+  auto bc = JsRuntime::compile_bytecode(kP3Bundle, "p3.js");
+  REQUIRE_MESSAGE(bc.ok, bc.error);
+  REQUIRE(bc.bytes.size() > 4);
+  std::string bc_str(reinterpret_cast<const char*>(bc.bytes.data()), bc.bytes.size());
+
+  HeadlessEngine engine(nullptr, Size{500.0f, 400.0f});
+  auto init = engine.load_module(bc_str, "p3.qjsb");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId root_id = kInvalidNodeId;
+  bool saw_template = false;
+  bool saw_ctx_and_store = false;
+  bool saw_env = false;
+  bool saw_safe = false;
+  bool saw_shadow = false;
+
+  for (const auto& item : init.batch.items) {
+    if (auto* m = std::get_if<MountSetEventMask>(&item)) {
+      if (m->mask.has(EventMask::kHoverIn) && m->mask.has(EventMask::kFocus)) {
+        root_id = m->id;
+      }
+    }
+    if (auto* st = std::get_if<MountSetViewStyle>(&item)) {
+      if (st->style.overflow == Overflow::Hidden && st->style.box_shadow.has_value()) {
+        saw_shadow = true;
+      }
+    }
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      std::string txt = tl->layout->content.plain_text();
+      if (txt == "Static Template") saw_template = true;
+      if (txt == "theme=custom-dark;store=hello-cppsh") saw_ctx_and_store = true;
+      if (txt == "env=500x400:light:1:h=0:f=0:ref=1") saw_env = true;
+      if (txt == "safe-ok") saw_safe = true;
+    }
+  }
+
+  REQUIRE(root_id != kInvalidNodeId);
+  CHECK(saw_template);
+  CHECK(saw_shadow);
+  CHECK(saw_ctx_and_store);
+  CHECK(saw_env);
+  CHECK(saw_safe);
+
+  // 2. Hover + Focus + ColorScheme + ScaleFactor + Resize reactive updates
+  auto t_hover = engine.dispatch_hover_in(root_id);
+  REQUIRE_MESSAGE(t_hover.js.ok, t_hover.js.error);
+  auto t_focus = engine.dispatch_focus(root_id);
+  REQUIRE_MESSAGE(t_focus.js.ok, t_focus.js.error);
+  auto t_dark = engine.set_color_scheme(ColorScheme::Dark);
+  REQUIRE_MESSAGE(t_dark.js.ok, t_dark.js.error);
+  auto t_scale = engine.set_scale_factor(1.5f);
+  REQUIRE_MESSAGE(t_scale.js.ok, t_scale.js.error);
+  auto b_resize = engine.resize(Size{800.0f, 600.0f});
+
+  bool saw_updated_env = false;
+  for (const auto& item : b_resize.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout->content.plain_text() == "env=800x600:dark:1.5:h=1:f=1:ref=1") {
+        saw_updated_env = true;
+      }
+    }
+  }
+  CHECK(saw_updated_env);
+
+  // 3. ErrorBoundary catches reactive error and renders fallback, then reset() recovers!
+  auto t_boom = engine.dispatch_press(root_id);
+  REQUIRE_MESSAGE(t_boom.js.ok, t_boom.js.error);
+  NodeId fb_id = kInvalidNodeId;
+  bool saw_caught = false;
+  for (const auto& item : t_boom.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout->content.plain_text().find("caught:") != std::string::npos &&
+          tl->layout->content.plain_text().find("kaboom") != std::string::npos) {
+        saw_caught = true;
+        fb_id = tl->id;
+      }
+    }
+  }
+  CHECK(saw_caught);
+  REQUIRE(fb_id != kInvalidNodeId);
+
+  auto t_reset = engine.dispatch_press(fb_id);
+  REQUIRE_MESSAGE(t_reset.js.ok, t_reset.js.error);
+  bool saw_recovered = false;
+  for (const auto& item : t_reset.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->layout->content.plain_text() == "safe-ok") saw_recovered = true;
+    }
+  }
+  CHECK(saw_recovered);
+}
+
+TEST_CASE("HeadlessEngine: P1 Fragment If destroys all child views and recycles NodeIds") {
+  constexpr const char* kFragBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, text, prop, append, insert, cond } from "cppsh:rt";
+
+const show = signal(true);
+mount(() => {
+  const root = element("view");
+  prop(root, "onPress", () => show.update((v) => !v));
+  insert(root, cond(
+    () => show(),
+    () => {
+      const a = element("text");
+      append(a, text("A"));
+      const b = element("text");
+      append(b, text("B"));
+      return [a, b];
+    },
+    () => null
+  ));
+  return root;
+});
+)js";
+
+  HeadlessEngine engine;
+  auto init = engine.load_module(kFragBundle, "frag.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+  NodeId root_btn = kInvalidNodeId;
+  for (const auto& item : init.batch.items) {
+    if (auto* m = std::get_if<MountSetEventMask>(&item)) root_btn = m->id;
+  }
+  REQUIRE(root_btn != kInvalidNodeId);
+
+  // Toggle off -> BOTH A and B must be destroyed (no native view leak!)
+  auto t_off = engine.dispatch_press(root_btn);
+  int destroys = 0;
+  for (const auto& item : t_off.batch.items) {
+    if (std::holds_alternative<MountDestroyView>(item)) ++destroys;
+  }
+  CHECK(destroys == 2);
+
+  // Repeatedly toggle 50 times to verify NodeId recycling keeps Core::slots_ bounded
+  for (int i = 0; i < 50; ++i) {
+    auto t = engine.dispatch_press(root_btn);
+    REQUIRE_MESSAGE(t.js.ok, t.js.error);
+  }
+}

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <utility>
 
@@ -115,11 +116,7 @@ void apply_edges(YGNodeRef node,
                  const Edges& edges,
                  void (*set_fn)(YGNodeRef, YGEdge, float)) noexcept {
   auto set_one = [&](YGEdge edge, const std::optional<Points>& val) {
-    if (val.has_value()) {
-      set_fn(node, edge, *val);
-    } else {
-      set_fn(node, edge, YGUndefined);
-    }
+    set_fn(node, edge, val.has_value() ? *val : YGUndefined);
   };
   set_one(YGEdgeTop, edges.top);
   set_one(YGEdgeRight, edges.right);
@@ -152,10 +149,22 @@ void apply_dimension(YGNodeRef node,
   }
 }
 
-struct MeasureContext {
-  Core* core = nullptr;
-  NodeId id = kInvalidNodeId;
-};
+void apply_position_edge(YGNodeRef node, YGEdge edge, const Dimension& dim) noexcept {
+  switch (dim.unit) {
+    case Dimension::Unit::Undefined:
+      YGNodeStyleSetPosition(node, edge, YGUndefined);
+      break;
+    case Dimension::Unit::Auto:
+      YGNodeStyleSetPositionAuto(node, edge);
+      break;
+    case Dimension::Unit::Points:
+      YGNodeStyleSetPosition(node, edge, dim.value);
+      break;
+    case Dimension::Unit::Percent:
+      YGNodeStyleSetPositionPercent(node, edge, dim.value);
+      break;
+  }
+}
 
 }  // namespace
 
@@ -165,14 +174,14 @@ Core::Core(std::shared_ptr<TextEngine> text_engine)
     text_engine_ = std::make_shared<FallbackTextEngine>();
   }
   YGConfigSetPointScaleFactor(yg_config_, 1.0f);
+  YGConfigSetContext(yg_config_, this);
 
-  // Create root surface node (id = kRootNodeId)
   Node& root = ensure_slot(kRootNodeId);
   root.id = kRootNodeId;
   root.kind = NodeKind::Element;
   root.tag = Tag::View;
   root.is_native_view = true;
-  root.mounted = true;  // Root view is owned by the host surface
+  root.mounted = true;
   attach_yoga_node(root);
   YGNodeStyleSetWidth(root.yg_node, viewport_.width);
   YGNodeStyleSetHeight(root.yg_node, viewport_.height);
@@ -214,6 +223,36 @@ Core::Node& Core::ensure_slot(NodeId id) {
   return *slots_[id];
 }
 
+void Core::mark_subtree_dirty(NodeId id) {
+  NodeId cur = id;
+  while (cur != kInvalidNodeId) {
+    Node* n = get_node(cur);
+    if (!n || n->subtree_dirty) break;
+    n->subtree_dirty = true;
+    cur = n->parent;
+  }
+}
+
+void Core::mark_dirty_node(NodeId id) {
+  Node* n = get_node(id);
+  if (!n) return;
+  if (!n->in_dirty_nodes) {
+    n->in_dirty_nodes = true;
+    dirty_nodes_.push_back(id);
+  }
+  mark_subtree_dirty(id);
+}
+
+void Core::mark_dirty_text(NodeId id) {
+  Node* n = get_node(id);
+  if (!n) return;
+  if (!n->in_dirty_texts) {
+    n->in_dirty_texts = true;
+    dirty_texts_.push_back(id);
+  }
+  mark_dirty_node(id);
+}
+
 void Core::set_viewport(Size size) {
   if (viewport_ == size) return;
   viewport_ = size;
@@ -224,6 +263,7 @@ void Core::set_viewport(Size size) {
     }
   }
   layout_dirty_ = true;
+  mark_subtree_dirty(kRootNodeId);
 }
 
 void Core::set_window_size(NodeId window_id, Size size) {
@@ -233,9 +273,21 @@ void Core::set_window_size(NodeId window_id, Size size) {
   }
   Node* node = get_node(window_id);
   if (!node || node->tag != Tag::Window) return;
-  if (node->runtime_window_size.has_value() && *node->runtime_window_size == size) return;
-  node->runtime_window_size = size;
+  auto& wx = ensure_extra<WindowExtra>(*node);
+  if (wx.runtime_size.has_value() && *wx.runtime_size == size) return;
+  wx.runtime_size = size;
   layout_dirty_ = true;
+  mark_subtree_dirty(window_id);
+}
+
+void Core::set_scale_factor(float scale) {
+  if (scale <= 0.0f || !std::isfinite(scale)) return;
+  YGConfigSetPointScaleFactor(yg_config_, scale);
+  if (text_engine_) {
+    text_engine_->set_scale_factor(scale);
+  }
+  layout_dirty_ = true;
+  mark_subtree_dirty(kRootNodeId);
 }
 
 void Core::reset() {
@@ -249,6 +301,7 @@ void Core::reset() {
     root->children.clear();
     root->mounted_children.clear();
     root->children_dirty = true;
+    root->subtree_dirty = true;
   }
 
   for (size_t i = kRootNodeId + 1; i < slots_.size(); ++i) {
@@ -261,6 +314,10 @@ void Core::reset() {
     slots_[i].reset();
   }
   slots_.resize(static_cast<size_t>(kRootNodeId) + 1);
+  dirty_nodes_.clear();
+  dirty_texts_.clear();
+  has_unmounted_nodes_ = false;
+  has_detached_roots_ = false;
   layout_dirty_ = true;
 }
 
@@ -291,15 +348,21 @@ NodeId Core::find_enclosing_root_text(NodeId id) const noexcept {
   return top_text;
 }
 
-void Core::mark_enclosing_text_dirty(NodeId id) {
+void Core::mark_enclosing_text_dirty(NodeId id, bool color_only) {
   NodeId root_text_id = find_enclosing_root_text(id);
   if (root_text_id == kInvalidNodeId) return;
   if (Node* rt = get_node(root_text_id)) {
     rt->text_dirty = true;
-    if (rt->yg_node) {
-      YGNodeMarkDirty(rt->yg_node);
+    if (color_only) {
+      rt->text_color_dirty = true;
+    } else {
+      rt->text_layout_dirty = true;
+      if (rt->yg_node) {
+        YGNodeMarkDirty(rt->yg_node);
+      }
+      layout_dirty_ = true;
     }
-    layout_dirty_ = true;
+    mark_dirty_text(root_text_id);
   }
 }
 
@@ -314,8 +377,7 @@ void Core::attach_yoga_node(Node& node) {
   if (node.yg_node != nullptr) return;
   node.yg_node = YGNodeNewWithConfig(yg_config_);
   if (node.tag == Tag::Text) {
-    auto* ctx = new MeasureContext{this, node.id};
-    YGNodeSetContext(node.yg_node, ctx);
+    YGNodeSetContext(node.yg_node, reinterpret_cast<void*>(static_cast<uintptr_t>(node.id)));
     YGNodeSetMeasureFunc(
         node.yg_node,
         [](const YGNode* yg_node,
@@ -335,8 +397,7 @@ void Core::attach_yoga_node(Node& node) {
           return YGSize{out_w, out_h};
         });
   } else if (node.tag == Tag::Input) {
-    auto* ctx = new MeasureContext{this, node.id};
-    YGNodeSetContext(node.yg_node, ctx);
+    YGNodeSetContext(node.yg_node, reinterpret_cast<void*>(static_cast<uintptr_t>(node.id)));
     YGNodeSetMeasureFunc(
         node.yg_node,
         [](const YGNode* yg_node,
@@ -357,6 +418,7 @@ void Core::attach_yoga_node(Node& node) {
         });
   } else if (node.tag == Tag::Scroll || node.tag == Tag::Overlay || node.tag == Tag::Window) {
     node.content_yg_node = YGNodeNewWithConfig(yg_config_);
+    has_detached_roots_ = true;
   }
   sync_yoga_style(node);
 }
@@ -369,8 +431,6 @@ void Core::detach_yoga_node(Node& node) {
   }
   if (node.yg_node == nullptr) return;
   YGNodeRemoveAllChildren(node.yg_node);
-  auto* ctx = static_cast<MeasureContext*>(YGNodeGetContext(node.yg_node));
-  delete ctx;
   YGNodeSetContext(node.yg_node, nullptr);
   YGNodeFree(node.yg_node);
   node.yg_node = nullptr;
@@ -383,14 +443,14 @@ void Core::measure_text_node(const YGNode* yg_node,
                              int /*height_mode*/,
                              float& out_w,
                              float& out_h) {
-  auto* ctx = static_cast<MeasureContext*>(YGNodeGetContext(yg_node));
-  if (!ctx || !ctx->core) {
+  auto* core = static_cast<Core*>(YGConfigGetContext(YGNodeGetConfig(const_cast<YGNode*>(yg_node))));
+  NodeId id = static_cast<NodeId>(reinterpret_cast<uintptr_t>(YGNodeGetContext(yg_node)));
+  if (!core || id == kInvalidNodeId) {
     out_w = 0.0f;
     out_h = 0.0f;
     return;
   }
-  Core* core = ctx->core;
-  Node* node = core->get_node(ctx->id);
+  Node* node = core->get_node(id);
   if (!node) {
     out_w = 0.0f;
     out_h = 0.0f;
@@ -398,6 +458,12 @@ void Core::measure_text_node(const YGNode* yg_node,
   }
   if (node->text_dirty) {
     core->rebuild_root_text(*node);
+  }
+  auto* tx = core->get_extra<TextExtra>(*node);
+  if (!tx) {
+    out_w = 0.0f;
+    out_h = 0.0f;
+    return;
   }
 
   Points max_w = 0.0f;
@@ -408,7 +474,7 @@ void Core::measure_text_node(const YGNode* yg_node,
     }
   }
 
-  Size measured = core->text_engine_->measure(node->cached_attributed_text, max_w);
+  Size measured = core->text_engine_->measure(tx->cached_attributed_text, max_w);
   out_w = (mode == YGMeasureModeExactly && std::isfinite(width)) ? width : measured.width;
   out_h = measured.height;
 }
@@ -420,12 +486,15 @@ void Core::measure_input_node(const YGNode* yg_node,
                               int height_mode,
                               float& out_w,
                               float& out_h) {
-  auto* ctx = static_cast<MeasureContext*>(YGNodeGetContext(yg_node));
+  auto* core = static_cast<Core*>(YGConfigGetContext(YGNodeGetConfig(const_cast<YGNode*>(yg_node))));
+  NodeId id = static_cast<NodeId>(reinterpret_cast<uintptr_t>(YGNodeGetContext(yg_node)));
   Points font_size = 16.0f;
   Points pad_v = 16.0f;
-  if (ctx && ctx->core) {
-    if (const Node* node = ctx->core->get_node(ctx->id)) {
-      font_size = node->input_props.font_size;
+  if (core && id != kInvalidNodeId) {
+    if (const Node* node = core->get_node(id)) {
+      if (const auto* ix = core->get_extra<InputExtra>(*node)) {
+        font_size = ix->props.font_size;
+      }
       float pt = node->style.padding.top.value_or(8.0f);
       float pb = node->style.padding.bottom.value_or(8.0f);
       pad_v = pt + pb;
@@ -444,16 +513,36 @@ void Core::sync_yoga_style(Node& node) {
   YGNodeRef yg = node.yg_node;
   const Style& s = node.style;
 
-  // Overlay and secondary Window nodes occupy zero flow space inside their parent.
-  if (node.tag == Tag::Overlay || (node.tag == Tag::Window && !node.window_props.is_primary)) {
+  bool is_primary_window = false;
+  if (node.tag == Tag::Window) {
+    if (const auto* wx = get_extra<WindowExtra>(node)) {
+      is_primary_window = wx->props.is_primary;
+    }
+  }
+
+  if (node.tag == Tag::Overlay || (node.tag == Tag::Window && !is_primary_window)) {
     YGNodeStyleSetPositionType(yg, YGPositionTypeAbsolute);
     YGNodeStyleSetWidth(yg, 0.0f);
     YGNodeStyleSetHeight(yg, 0.0f);
-  } else if (node.tag == Tag::Window && node.window_props.is_primary) {
+  } else if (node.tag == Tag::Window && is_primary_window) {
     YGNodeStyleSetPositionType(yg, YGPositionTypeRelative);
     YGNodeStyleSetFlex(yg, 1.0f);
   } else {
-    YGNodeStyleSetPositionType(yg, YGPositionTypeRelative);
+    if (node.has_slot_offset) {
+      YGNodeStyleSetPositionType(yg, YGPositionTypeAbsolute);
+      YGNodeStyleSetPosition(yg, YGEdgeTop, node.slot_top);
+      YGNodeStyleSetPosition(yg, YGEdgeLeft, 0.0f);
+      YGNodeStyleSetPosition(yg, YGEdgeRight, 0.0f);
+      YGNodeStyleSetPosition(yg, YGEdgeBottom, YGUndefined);
+    } else {
+      YGNodeStyleSetPositionType(
+          yg, s.position == PositionType::Absolute ? YGPositionTypeAbsolute : YGPositionTypeRelative);
+      apply_position_edge(yg, YGEdgeTop, s.top);
+      apply_position_edge(yg, YGEdgeRight, s.right);
+      apply_position_edge(yg, YGEdgeBottom, s.bottom);
+      apply_position_edge(yg, YGEdgeLeft, s.left);
+    }
+
     if (s.flex.has_value()) {
       YGNodeStyleSetFlex(yg, *s.flex);
     } else {
@@ -467,8 +556,15 @@ void Core::sync_yoga_style(Node& node) {
     if (node.id != kRootNodeId) {
       apply_dimension(
           yg, s.width, YGNodeStyleSetWidth, YGNodeStyleSetWidthPercent, YGNodeStyleSetWidthAuto);
-      apply_dimension(
-          yg, s.height, YGNodeStyleSetHeight, YGNodeStyleSetHeightPercent, YGNodeStyleSetHeightAuto);
+      if (node.has_slot_offset && node.slot_height > 0.0f) {
+        YGNodeStyleSetHeight(yg, node.slot_height);
+      } else {
+        apply_dimension(yg,
+                        s.height,
+                        YGNodeStyleSetHeight,
+                        YGNodeStyleSetHeightPercent,
+                        YGNodeStyleSetHeightAuto);
+      }
     }
     apply_dimension(
         yg, s.min_width, YGNodeStyleSetMinWidth, YGNodeStyleSetMinWidthPercent, nullptr);
@@ -482,13 +578,8 @@ void Core::sync_yoga_style(Node& node) {
     apply_edges(yg, s.margin, YGNodeStyleSetMargin);
   }
 
-  if (s.view.border_width > 0.0f) {
-    YGNodeStyleSetBorder(yg, YGEdgeAll, s.view.border_width);
-  } else {
-    YGNodeStyleSetBorder(yg, YGEdgeAll, YGUndefined);
-  }
+  YGNodeStyleSetBorder(yg, YGEdgeAll, s.view.border_width > 0.0f ? s.view.border_width : YGUndefined);
 
-  // Container layout props: for detached-root containers (Scroll, Overlay, Window), apply to content_yg_node.
   YGNodeRef container = (node.content_yg_node != nullptr) ? node.content_yg_node : yg;
   YGNodeStyleSetFlexDirection(container, to_yg(s.flex_direction));
   YGNodeStyleSetJustifyContent(container, to_yg(s.justify_content));
@@ -506,10 +597,16 @@ void Core::sync_yoga_style(Node& node) {
 
   if (node.content_yg_node != nullptr) {
     apply_edges(yg, Edges{}, YGNodeStyleSetPadding);
-    if (node.tag == Tag::Scroll && node.scroll_config.horizontal) {
-      YGNodeStyleSetFlexDirection(
-          node.content_yg_node,
-          s.flex_direction == FlexDirection::Column ? YGFlexDirectionRow : to_yg(s.flex_direction));
+    if (node.tag == Tag::Scroll) {
+      bool horizontal = false;
+      if (const auto* sx = get_extra<ScrollExtra>(node)) {
+        horizontal = sx->config.horizontal;
+      }
+      if (horizontal) {
+        YGNodeStyleSetFlexDirection(
+            node.content_yg_node,
+            s.flex_direction == FlexDirection::Column ? YGFlexDirectionRow : to_yg(s.flex_direction));
+      }
     }
   }
 }
@@ -545,6 +642,7 @@ void Core::collect_text_spans(NodeId id,
 }
 
 void Core::rebuild_root_text(Node& root_text) {
+  auto& tx = ensure_extra<TextExtra>(root_text);
   AttributedText attr;
   TextStyle base;
   if (root_text.style.color.has_value()) base.color = *root_text.style.color;
@@ -558,8 +656,15 @@ void Core::rebuild_root_text(Node& root_text) {
   for (NodeId child_id : root_text.children) {
     collect_text_spans(child_id, base, attr.spans);
   }
-  root_text.cached_attributed_text = std::move(attr);
+
+  bool metrics_same = tx.cached_attributed_text.metrics_equal(attr);
+  tx.cached_attributed_text = std::move(attr);
   root_text.text_dirty = false;
+  if (!metrics_same) {
+    root_text.text_layout_dirty = true;
+  } else {
+    root_text.text_color_dirty = true;
+  }
 }
 
 void Core::apply(std::span<const Op> ops) {
@@ -575,14 +680,33 @@ void Core::apply_op(const Op& op) {
     node.kind = NodeKind::Element;
     node.tag = create->tag;
     node.is_native_view = true;
-    node.text_dirty = (create->tag == Tag::Text);
-    node.input_props_dirty = (create->tag == Tag::Input);
-    node.scroll_config_dirty = (create->tag == Tag::Scroll);
-    node.overlay_props_dirty = (create->tag == Tag::Overlay);
-    node.window_props_dirty = (create->tag == Tag::Window);
-    node.native_props_dirty = (create->tag == Tag::Native);
+    node.mounted = false;
+    has_unmounted_nodes_ = true;
+    if (create->tag == Tag::Text) {
+      ensure_extra<TextExtra>(node);
+      node.text_dirty = true;
+      node.text_layout_dirty = true;
+      mark_dirty_text(node.id);
+    } else if (create->tag == Tag::Scroll) {
+      ensure_extra<ScrollExtra>(node);
+      node.extra_dirty = true;
+    } else if (create->tag == Tag::Input) {
+      ensure_extra<InputExtra>(node);
+      node.extra_dirty = true;
+    } else if (create->tag == Tag::Image) {
+      ensure_extra<ImageExtra>(node);
+    } else if (create->tag == Tag::Overlay) {
+      ensure_extra<OverlayExtra>(node);
+      node.extra_dirty = true;
+    } else if (create->tag == Tag::Window) {
+      ensure_extra<WindowExtra>(node);
+      node.extra_dirty = true;
+    } else if (create->tag == Tag::Native) {
+      ensure_extra<NativeExtra>(node);
+    }
     attach_yoga_node(node);
     layout_dirty_ = true;
+    mark_dirty_node(node.id);
     return;
   }
 
@@ -595,28 +719,161 @@ void Core::apply_op(const Op& op) {
     return;
   }
 
+  if (const auto* tmpl_op = std::get_if<OpCreateTemplate>(&op)) {
+    if (!tmpl_op->tmpl || tmpl_op->tmpl->nodes.empty()) return;
+    const auto& defs = tmpl_op->tmpl->nodes;
+    auto id_at = [&](size_t idx) -> NodeId {
+      if (!tmpl_op->ids.empty()) return tmpl_op->ids[idx];
+      return tmpl_op->base_id + static_cast<NodeId>(idx);
+    };
+
+    // Pre-size slots_ once to avoid repeated reallocations.
+    NodeId max_id = 0;
+    for (size_t i = 0; i < defs.size(); ++i) {
+      max_id = std::max(max_id, id_at(i));
+    }
+    if (max_id >= slots_.size()) {
+      slots_.resize(static_cast<size_t>(max_id) + 1);
+    }
+
+    for (size_t i = 0; i < defs.size(); ++i) {
+      const auto& def = defs[i];
+      NodeId nid = id_at(i);
+      Node& node = ensure_slot(nid);
+      node.id = nid;
+
+      if (def.is_text_fragment) {
+        node.kind = NodeKind::TextFragment;
+        node.text_content = def.text;
+        node.is_native_view = false;
+      } else {
+        node.kind = NodeKind::Element;
+        node.tag = def.tag;
+        if (def.has_style) {
+          node.style = def.style;
+          if (node.style.view != ViewStyle{}) node.style_dirty = true;
+        }
+        bool inside_txt = (def.parent_index >= 0) &&
+                          is_inside_text(id_at(static_cast<size_t>(def.parent_index)));
+        if (inside_txt) {
+          node.is_native_view = false;
+        } else {
+          node.is_native_view = true;
+          node.mounted = false;
+          has_unmounted_nodes_ = true;
+          if (def.tag == Tag::Text) {
+            ensure_extra<TextExtra>(node);
+            node.text_dirty = true;
+            node.text_layout_dirty = true;
+            mark_dirty_text(nid);
+          }
+          // Attach Yoga node directly; skip sync_yoga_style when node has default style
+          if (node.yg_node == nullptr) {
+            node.yg_node = YGNodeNewWithConfig(yg_config_);
+            if (node.tag == Tag::Text) {
+              YGNodeSetContext(node.yg_node, reinterpret_cast<void*>(static_cast<uintptr_t>(node.id)));
+              YGNodeSetMeasureFunc(
+                  node.yg_node,
+                  [](const YGNode* yg_node,
+                     float width,
+                     YGMeasureMode width_mode,
+                     float height,
+                     YGMeasureMode height_mode) -> YGSize {
+                    float out_w = 0.0f;
+                    float out_h = 0.0f;
+                    Core::measure_text_node(yg_node,
+                                            width,
+                                            static_cast<int>(width_mode),
+                                            height,
+                                            static_cast<int>(height_mode),
+                                            out_w,
+                                            out_h);
+                    return YGSize{out_w, out_h};
+                  });
+            }
+            if (def.has_style) {
+              sync_yoga_style(node);
+            }
+          }
+        }
+      }
+
+      if (def.parent_index >= 0) {
+        NodeId pid = id_at(static_cast<size_t>(def.parent_index));
+        Node* parent = get_node(pid);
+        if (parent) {
+          parent->children.push_back(nid);
+          node.parent = pid;
+          if (!is_inside_text(pid)) {
+            if (YGNode* container = child_yoga_container(*parent); container && node.yg_node) {
+              YGNodeInsertChild(container, node.yg_node, YGNodeGetChildCount(container));
+              parent->children_dirty = true;
+            }
+          } else {
+            mark_enclosing_text_dirty(pid, false);
+          }
+        }
+      }
+    }
+    mark_subtree_dirty(id_at(0));
+    layout_dirty_ = true;
+    return;
+  }
+
   if (const auto* set_style = std::get_if<OpSetStyle>(&op)) {
     Node* node = get_node(set_style->id);
     if (!node) return;
     if (node->style == set_style->style) return;
-    node->style = set_style->style;
-    node->style_dirty = true;
-    if (node->tag == Tag::Input) {
-      if (node->style.color.has_value()) node->input_props.color = *node->style.color;
-      if (node->style.font_size.has_value()) node->input_props.font_size = *node->style.font_size;
-      if (node->style.font_weight.has_value()) {
-        node->input_props.font_weight = *node->style.font_weight;
-      }
-      node->input_props.padding = node->style.padding;
-      node->input_props_dirty = true;
-      if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+
+    const Style& prev = node->style;
+    const Style& next = set_style->style;
+
+    bool layout_changed = !prev.layout_equals(next);
+    bool visual_changed = !(prev.view == next.view);
+    bool z_changed = (prev.z_index != next.z_index);
+    bool text_metric_changed = !prev.text_metrics_equal(next);
+    bool text_color_changed = (prev.color != next.color);
+
+    node->style = next;
+
+    if (visual_changed) {
+      node->style_dirty = true;
+      mark_dirty_node(node->id);
     }
-    if (node->yg_node) {
+
+    if (z_changed && node->parent != kInvalidNodeId) {
+      if (Node* p = get_node(node->parent)) {
+        p->children_dirty = true;
+        mark_dirty_node(p->id);
+      }
+    }
+
+    if (node->tag == Tag::Input) {
+      auto& ix = ensure_extra<InputExtra>(*node);
+      if (node->style.color.has_value()) ix.props.color = *node->style.color;
+      if (node->style.font_size.has_value()) ix.props.font_size = *node->style.font_size;
+      if (node->style.font_weight.has_value()) ix.props.font_weight = *node->style.font_weight;
+      ix.props.padding = node->style.padding;
+      node->extra_dirty = true;
+      mark_dirty_node(node->id);
+      if (layout_changed || text_metric_changed) {
+        if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+        layout_dirty_ = true;
+      }
+    }
+
+    if (layout_changed && node->yg_node) {
       sync_yoga_style(*node);
       layout_dirty_ = true;
+      mark_subtree_dirty(node->id);
     }
+
     if (node->kind == NodeKind::Element && node->tag == Tag::Text) {
-      mark_enclosing_text_dirty(node->id);
+      if (text_metric_changed) {
+        mark_enclosing_text_dirty(node->id, /*color_only=*/false);
+      } else if (text_color_changed) {
+        mark_enclosing_text_dirty(node->id, /*color_only=*/true);
+      }
     }
     return;
   }
@@ -626,7 +883,7 @@ void Core::apply_op(const Op& op) {
     if (!node || node->kind != NodeKind::TextFragment) return;
     if (node->text_content == set_text->text) return;
     node->text_content = set_text->text;
-    mark_enclosing_text_dirty(node->id);
+    mark_enclosing_text_dirty(node->id, /*color_only=*/false);
     return;
   }
 
@@ -636,15 +893,18 @@ void Core::apply_op(const Op& op) {
     if (node->event_mask == set_mask->mask) return;
     node->event_mask = set_mask->mask;
     node->event_mask_dirty = true;
+    mark_dirty_node(node->id);
     return;
   }
 
   if (const auto* sc = std::get_if<OpSetScrollConfig>(&op)) {
     Node* node = get_node(sc->id);
     if (!node || node->tag != Tag::Scroll) return;
-    if (node->scroll_config == sc->config) return;
-    node->scroll_config = sc->config;
-    node->scroll_config_dirty = true;
+    auto& sx = ensure_extra<ScrollExtra>(*node);
+    if (sx.config == sc->config) return;
+    sx.config = sc->config;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
     sync_yoga_style(*node);
     layout_dirty_ = true;
     return;
@@ -653,44 +913,54 @@ void Core::apply_op(const Op& op) {
   if (const auto* ip = std::get_if<OpSetInputProps>(&op)) {
     Node* node = get_node(ip->id);
     if (!node || node->tag != Tag::Input) return;
+    auto& ix = ensure_extra<InputExtra>(*node);
     InputProps merged = ip->props;
-    // Keep text styling synced from node->style when style has explicit overrides
     if (node->style.color.has_value()) merged.color = *node->style.color;
     if (node->style.font_size.has_value()) merged.font_size = *node->style.font_size;
     if (node->style.font_weight.has_value()) merged.font_weight = *node->style.font_weight;
     merged.padding = node->style.padding;
-    if (node->input_props == merged) return;
-    node->input_props = std::move(merged);
-    node->input_props_dirty = true;
-    if (node->yg_node) YGNodeMarkDirty(node->yg_node);
-    layout_dirty_ = true;
+    if (ix.props == merged) return;
+    bool size_changed = (ix.props.font_size != merged.font_size || ix.props.padding != merged.padding);
+    ix.props = std::move(merged);
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
+    if (size_changed) {
+      if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+      layout_dirty_ = true;
+    }
     return;
   }
 
   if (const auto* img = std::get_if<OpSetImageProps>(&op)) {
     Node* node = get_node(img->id);
     if (!node || node->tag != Tag::Image) return;
-    if (node->image_props == img->props) return;
-    node->image_props = img->props;
-    node->image_props_dirty = true;
+    auto& gx = ensure_extra<ImageExtra>(*node);
+    if (gx.props == img->props) return;
+    gx.props = img->props;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
     return;
   }
 
   if (const auto* ov = std::get_if<OpSetOverlayProps>(&op)) {
     Node* node = get_node(ov->id);
     if (!node || node->tag != Tag::Overlay) return;
-    if (node->overlay_props == ov->props) return;
-    node->overlay_props = ov->props;
-    node->overlay_props_dirty = true;
+    auto& ox = ensure_extra<OverlayExtra>(*node);
+    if (ox.props == ov->props) return;
+    ox.props = ov->props;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
     return;
   }
 
   if (const auto* win = std::get_if<OpSetWindowProps>(&op)) {
     Node* node = get_node(win->id);
     if (!node || node->tag != Tag::Window) return;
-    if (node->window_props == win->props) return;
-    node->window_props = win->props;
-    node->window_props_dirty = true;
+    auto& wx = ensure_extra<WindowExtra>(*node);
+    if (wx.props == win->props) return;
+    wx.props = win->props;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
     sync_yoga_style(*node);
     layout_dirty_ = true;
     return;
@@ -699,9 +969,11 @@ void Core::apply_op(const Op& op) {
   if (const auto* nat = std::get_if<OpSetNativeProps>(&op)) {
     Node* node = get_node(nat->id);
     if (!node || node->tag != Tag::Native) return;
-    if (node->native_props == nat->props) return;
-    node->native_props = nat->props;
-    node->native_props_dirty = true;
+    auto& nx = ensure_extra<NativeExtra>(*node);
+    if (nx.props == nat->props) return;
+    nx.props = nat->props;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
     return;
   }
 
@@ -718,8 +990,9 @@ void Core::apply_op(const Op& op) {
           YGNodeRemoveChild(old_container, child->yg_node);
         }
         old_parent->children_dirty = true;
-        if (old_parent->tag == Tag::Text) {
-          mark_enclosing_text_dirty(old_parent->id);
+        mark_dirty_node(old_parent->id);
+        if (old_parent->tag == Tag::Text || is_inside_text(old_parent->id)) {
+          mark_enclosing_text_dirty(old_parent->id, false);
         }
         if (child->mounted && old_parent->mounted) {
           pending_removals_.push_back(PendingRemoval{old_parent->id, child->id});
@@ -744,16 +1017,24 @@ void Core::apply_op(const Op& op) {
         child->is_native_view = false;
         detach_yoga_node(*child);
       }
-      mark_enclosing_text_dirty(parent->id);
+      mark_enclosing_text_dirty(parent->id, false);
     } else if (YGNode* container = child_yoga_container(*parent); container && child->yg_node) {
       size_t yg_idx = 0;
-      for (size_t i = 0; i < insert_idx; ++i) {
-        if (const Node* sib = get_node(parent->children[i]); sib && sib->yg_node) {
-          ++yg_idx;
+      if (insert_idx + 1 == parent->children.size()) {
+        // Fast O(1) append path (avoids O(N^2) scan on containers with thousands of children!)
+        yg_idx = YGNodeGetChildCount(container);
+      } else {
+        for (size_t i = 0; i < insert_idx; ++i) {
+          if (const Node* sib = get_node(parent->children[i]); sib && sib->yg_node) {
+            ++yg_idx;
+          }
         }
       }
       YGNodeInsertChild(container, child->yg_node, yg_idx);
       parent->children_dirty = true;
+      mark_dirty_node(parent->id);
+      if (!child->mounted) has_unmounted_nodes_ = true;
+      mark_subtree_dirty(child->id);
       layout_dirty_ = true;
     }
     return;
@@ -773,13 +1054,14 @@ void Core::apply_op(const Op& op) {
       layout_dirty_ = true;
     }
     if (parent->tag == Tag::Text || is_inside_text(parent->id)) {
-      mark_enclosing_text_dirty(parent->id);
+      mark_enclosing_text_dirty(parent->id, false);
     }
     if (child->mounted && parent->mounted) {
       pending_removals_.push_back(PendingRemoval{parent->id, child->id});
       std::erase(parent->mounted_children, child->id);
     }
     parent->children_dirty = true;
+    mark_dirty_node(parent->id);
     return;
   }
 
@@ -795,12 +1077,14 @@ void Core::apply_op(const Op& op) {
           layout_dirty_ = true;
         }
         if (parent->tag == Tag::Text || is_inside_text(parent->id)) {
-          mark_enclosing_text_dirty(parent->id);
+          mark_enclosing_text_dirty(parent->id, false);
         }
         if (node->mounted && parent->mounted) {
           pending_removals_.push_back(PendingRemoval{parent->id, node->id});
           std::erase(parent->mounted_children, node->id);
         }
+        parent->children_dirty = true;
+        mark_dirty_node(parent->id);
       }
     }
 
@@ -817,6 +1101,30 @@ void Core::apply_op(const Op& op) {
     return;
   }
 
+  if (const auto* so = std::get_if<OpSetSlotOffset>(&op)) {
+    Node* node = get_node(so->id);
+    if (!node) return;
+    if (node->has_slot_offset && std::fabs(node->slot_top - so->top) <= 0.01f &&
+        std::fabs(node->slot_height - so->height) <= 0.01f) {
+      return;
+    }
+    node->has_slot_offset = true;
+    node->slot_top = so->top;
+    node->slot_height = so->height;
+    if (node->yg_node) {
+      YGNodeStyleSetPositionType(node->yg_node, YGPositionTypeAbsolute);
+      YGNodeStyleSetPosition(node->yg_node, YGEdgeTop, node->slot_top);
+      YGNodeStyleSetPosition(node->yg_node, YGEdgeLeft, 0.0f);
+      YGNodeStyleSetPosition(node->yg_node, YGEdgeRight, 0.0f);
+      if (node->slot_height > 0.0f) {
+        YGNodeStyleSetHeight(node->yg_node, node->slot_height);
+      }
+      layout_dirty_ = true;
+      mark_subtree_dirty(node->id);
+    }
+    return;
+  }
+
   if (const auto* anim = std::get_if<OpAnimation>(&op)) {
     pending_anim_ops_.push_back(anim->anim);
     return;
@@ -826,13 +1134,19 @@ void Core::apply_op(const Op& op) {
 void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
   Node* node = get_node(id);
   if (!node || !node->is_native_view) return;
+  bool yg_dirty = node->yg_node && YGNodeGetHasNewLayout(node->yg_node);
+  if (!node->subtree_dirty && !yg_dirty) return;
 
   Size child_viewport = active_viewport;
 
   if (node->tag == Tag::Scroll && node->yg_node && node->content_yg_node) {
     float vw = YGNodeLayoutGetWidth(node->yg_node);
     float vh = YGNodeLayoutGetHeight(node->yg_node);
-    if (node->scroll_config.horizontal) {
+    bool horizontal = false;
+    if (const auto* sx = get_extra<ScrollExtra>(*node)) {
+      horizontal = sx->config.horizontal;
+    }
+    if (horizontal) {
       YGNodeStyleSetWidth(node->content_yg_node, YGUndefined);
       YGNodeStyleSetHeight(node->content_yg_node, vh);
       YGNodeCalculateLayout(node->content_yg_node, YGUndefined, vh, YGDirectionLTR);
@@ -848,9 +1162,10 @@ void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
         node->content_yg_node, active_viewport.width, active_viewport.height, YGDirectionLTR);
   } else if (node->tag == Tag::Window && node->content_yg_node) {
     Size win_sz = active_viewport;
-    if (!node->window_props.is_primary) {
-      win_sz = node->runtime_window_size.value_or(
-          Size{node->window_props.width, node->window_props.height});
+    if (const auto* wx = get_extra<WindowExtra>(*node)) {
+      if (!wx->props.is_primary) {
+        win_sz = wx->runtime_size.value_or(Size{wx->props.width, wx->props.height});
+      }
     }
     child_viewport = win_sz;
     YGNodeStyleSetWidth(node->content_yg_node, win_sz.width);
@@ -863,206 +1178,279 @@ void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
   }
 }
 
-void Core::sync_mount_recursive(NodeId id, MountBatch& batch) {
-  Node* node = get_node(id);
-  if (!node || !node->is_native_view) return;
-
+void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
   // 1. Create view if not yet mounted
-  if (!node->mounted) {
-    batch.items.push_back(MountCreateView{node->id, to_view_kind(node->tag)});
-    node->mounted = true;
-    if (node->style.view != ViewStyle{}) {
-      node->style_dirty = true;
+  if (!node.mounted) {
+    batch.items.push_back(MountCreateView{node.id, to_view_kind(node.tag)});
+    node.mounted = true;
+    if (node.style.view != ViewStyle{}) {
+      node.style_dirty = true;
     }
-    if (!node->event_mask.empty()) {
-      node->event_mask_dirty = true;
+    if (!node.event_mask.empty()) {
+      node.event_mask_dirty = true;
     }
-    if (node->tag == Tag::Scroll) {
-      node->scroll_config_dirty = true;
+    if (node.tag == Tag::Scroll || node.tag == Tag::Input || node.tag == Tag::Overlay ||
+        node.tag == Tag::Window) {
+      node.extra_dirty = true;
+    } else if (node.tag == Tag::Image) {
+      if (const auto* gx = get_extra<ImageExtra>(node); gx && !gx->props.source.empty()) {
+        node.extra_dirty = true;
+      }
+    } else if (node.tag == Tag::Native) {
+      if (const auto* nx = get_extra<NativeExtra>(node); nx && !nx->props.component.empty()) {
+        node.extra_dirty = true;
+      }
     }
-    if (node->tag == Tag::Input) {
-      node->input_props_dirty = true;
-    }
-    if (node->tag == Tag::Image && !node->image_props.source.empty()) {
-      node->image_props_dirty = true;
-    }
-    if (node->tag == Tag::Overlay) {
-      node->overlay_props_dirty = true;
-    }
-    if (node->tag == Tag::Window) {
-      node->window_props_dirty = true;
-    }
-    if (node->tag == Tag::Native && !node->native_props.component.empty()) {
-      node->native_props_dirty = true;
-    }
+    check_frame = true;
   }
 
   // 2. Style diff
-  if (node->style_dirty) {
-    node->style_dirty = false;
-    if (node->style.view != node->last_view_style) {
-      node->last_view_style = node->style.view;
-      batch.items.push_back(MountSetViewStyle{node->id, node->style.view});
+  if (node.style_dirty) {
+    node.style_dirty = false;
+    if (node.style.view != node.last_view_style) {
+      node.last_view_style = node.style.view;
+      batch.items.push_back(MountSetViewStyle{node.id, node.style.view});
     }
   }
 
   // 3. Event mask diff
-  if (node->event_mask_dirty) {
-    node->event_mask_dirty = false;
-    if (node->event_mask != node->last_event_mask) {
-      node->last_event_mask = node->event_mask;
-      batch.items.push_back(MountSetEventMask{node->id, node->event_mask});
+  if (node.event_mask_dirty) {
+    node.event_mask_dirty = false;
+    if (node.event_mask != node.last_event_mask) {
+      node.last_event_mask = node.event_mask;
+      batch.items.push_back(MountSetEventMask{node.id, node.event_mask});
     }
   }
 
-  // 4. Frame diff
-  if (node->yg_node && node->id != kRootNodeId) {
+  // 4. Frame diff (only when layout changed or newly mounted)
+  bool width_changed = false;
+  if (check_frame && node.yg_node && node.id != kRootNodeId) {
     Bounds frame;
-    if ((node->tag == Tag::Overlay || node->tag == Tag::Window) && node->content_yg_node) {
+    if ((node.tag == Tag::Overlay || node.tag == Tag::Window) && node.content_yg_node) {
       frame = Bounds{
           0.0f,
           0.0f,
-          YGNodeLayoutGetWidth(node->content_yg_node),
-          YGNodeLayoutGetHeight(node->content_yg_node),
+          YGNodeLayoutGetWidth(node.content_yg_node),
+          YGNodeLayoutGetHeight(node.content_yg_node),
       };
     } else {
       frame = Bounds{
-          YGNodeLayoutGetLeft(node->yg_node),
-          YGNodeLayoutGetTop(node->yg_node),
-          YGNodeLayoutGetWidth(node->yg_node),
-          YGNodeLayoutGetHeight(node->yg_node),
+          YGNodeLayoutGetLeft(node.yg_node),
+          YGNodeLayoutGetTop(node.yg_node),
+          YGNodeLayoutGetWidth(node.yg_node),
+          YGNodeLayoutGetHeight(node.yg_node),
       };
     }
-    if (!node->has_last_frame || !node->last_frame.approx_equal(frame)) {
-      node->last_frame = frame;
-      node->has_last_frame = true;
-      batch.items.push_back(MountSetFrame{node->id, frame});
+    if (!node.has_last_frame || !node.last_frame.approx_equal(frame)) {
+      width_changed = !node.has_last_frame || std::fabs(node.last_frame.width - frame.width) > 0.01f;
+      node.last_frame = frame;
+      node.has_last_frame = true;
+      batch.items.push_back(MountSetFrame{node.id, frame});
     }
   }
 
   // 5. Element-specific diffs
-  if (node->tag == Tag::Scroll) {
-    if (node->scroll_config_dirty) {
-      node->scroll_config_dirty = false;
-      if (node->scroll_config != node->last_scroll_config || !node->has_last_scroll_content_size) {
-        node->last_scroll_config = node->scroll_config;
-        batch.items.push_back(MountSetScrollConfig{node->id, node->scroll_config});
+  if (node.tag == Tag::Scroll) {
+    auto& sx = ensure_extra<ScrollExtra>(node);
+    if (node.extra_dirty) {
+      node.extra_dirty = false;
+      if (sx.config != sx.last_config || !sx.has_last_content_size) {
+        sx.last_config = sx.config;
+        batch.items.push_back(MountSetScrollConfig{node.id, sx.config});
       }
     }
-    if (node->content_yg_node) {
+    if (check_frame && node.content_yg_node) {
       Size content_sz{
-          YGNodeLayoutGetWidth(node->content_yg_node),
-          YGNodeLayoutGetHeight(node->content_yg_node),
+          YGNodeLayoutGetWidth(node.content_yg_node),
+          YGNodeLayoutGetHeight(node.content_yg_node),
       };
-      if (!node->has_last_scroll_content_size ||
-          std::fabs(node->last_scroll_content_size.width - content_sz.width) > 0.01f ||
-          std::fabs(node->last_scroll_content_size.height - content_sz.height) > 0.01f) {
-        node->last_scroll_content_size = content_sz;
-        node->has_last_scroll_content_size = true;
-        batch.items.push_back(MountSetScrollContentSize{node->id, content_sz});
+      if (!sx.has_last_content_size ||
+          std::fabs(sx.last_content_size.width - content_sz.width) > 0.01f ||
+          std::fabs(sx.last_content_size.height - content_sz.height) > 0.01f) {
+        sx.last_content_size = content_sz;
+        sx.has_last_content_size = true;
+        batch.items.push_back(MountSetScrollContentSize{node.id, content_sz});
       }
     }
-  } else if (node->tag == Tag::Input) {
-    if (node->input_props_dirty) {
-      node->input_props_dirty = false;
-      if (!node->has_last_input_props || node->input_props != node->last_input_props) {
-        node->last_input_props = node->input_props;
-        node->has_last_input_props = true;
-        batch.items.push_back(MountSetInputProps{node->id, node->input_props});
+  } else if (node.tag == Tag::Input) {
+    if (node.extra_dirty) {
+      node.extra_dirty = false;
+      auto& ix = ensure_extra<InputExtra>(node);
+      if (!ix.has_last_props || ix.props != ix.last_props) {
+        ix.last_props = ix.props;
+        ix.has_last_props = true;
+        batch.items.push_back(MountSetInputProps{node.id, ix.props});
       }
     }
-    return;  // Input is a leaf native widget
-  } else if (node->tag == Tag::Image) {
-    if (node->image_props_dirty) {
-      node->image_props_dirty = false;
-      if (!node->has_last_image_props || node->image_props != node->last_image_props) {
-        node->last_image_props = node->image_props;
-        node->has_last_image_props = true;
-        batch.items.push_back(MountSetImageProps{node->id, node->image_props});
+  } else if (node.tag == Tag::Image) {
+    if (node.extra_dirty) {
+      node.extra_dirty = false;
+      auto& gx = ensure_extra<ImageExtra>(node);
+      if (!gx.has_last_props || gx.props != gx.last_props) {
+        gx.last_props = gx.props;
+        gx.has_last_props = true;
+        batch.items.push_back(MountSetImageProps{node.id, gx.props});
       }
     }
-    return;  // Image is a leaf native widget
-  } else if (node->tag == Tag::Native) {
-    if (node->native_props_dirty) {
-      node->native_props_dirty = false;
-      if (!node->has_last_native_props || node->native_props != node->last_native_props) {
-        node->last_native_props = node->native_props;
-        node->has_last_native_props = true;
-        batch.items.push_back(MountSetNativeProps{node->id, node->native_props});
+  } else if (node.tag == Tag::Native) {
+    if (node.extra_dirty) {
+      node.extra_dirty = false;
+      auto& nx = ensure_extra<NativeExtra>(node);
+      if (!nx.has_last_props || nx.props != nx.last_props) {
+        nx.last_props = nx.props;
+        nx.has_last_props = true;
+        batch.items.push_back(MountSetNativeProps{node.id, nx.props});
       }
     }
-    return;  // Native widget is hosted by platform factory
-  } else if (node->tag == Tag::Overlay) {
-    if (node->overlay_props_dirty) {
-      node->overlay_props_dirty = false;
-      if (!node->has_last_overlay_props || node->overlay_props != node->last_overlay_props) {
-        node->last_overlay_props = node->overlay_props;
-        node->has_last_overlay_props = true;
-        batch.items.push_back(MountSetOverlayProps{node->id, node->overlay_props});
+  } else if (node.tag == Tag::Overlay) {
+    if (node.extra_dirty) {
+      node.extra_dirty = false;
+      auto& ox = ensure_extra<OverlayExtra>(node);
+      if (!ox.has_last_props || ox.props != ox.last_props) {
+        ox.last_props = ox.props;
+        ox.has_last_props = true;
+        batch.items.push_back(MountSetOverlayProps{node.id, ox.props});
       }
     }
-  } else if (node->tag == Tag::Window) {
-    if (node->window_props_dirty) {
-      node->window_props_dirty = false;
-      if (!node->has_last_window_props || node->window_props != node->last_window_props) {
-        node->last_window_props = node->window_props;
-        node->has_last_window_props = true;
-        batch.items.push_back(MountSetWindowProps{node->id, node->window_props});
+  } else if (node.tag == Tag::Window) {
+    if (node.extra_dirty) {
+      node.extra_dirty = false;
+      auto& wx = ensure_extra<WindowExtra>(node);
+      if (!wx.has_last_props || wx.props != wx.last_props) {
+        wx.last_props = wx.props;
+        wx.has_last_props = true;
+        batch.items.push_back(MountSetWindowProps{node.id, wx.props});
       }
     }
-  } else if (node->tag == Tag::Text) {
-    if (node->text_dirty) {
-      rebuild_root_text(*node);
+  } else if (node.tag == Tag::Text) {
+    auto& tx = ensure_extra<TextExtra>(node);
+    if (node.text_dirty) {
+      rebuild_root_text(node);
     }
-    Points w = node->yg_node ? YGNodeLayoutGetWidth(node->yg_node) : 0.0f;
-    Points h = node->yg_node ? YGNodeLayoutGetHeight(node->yg_node) : 0.0f;
-    auto prepared = text_engine_->layout(node->cached_attributed_text, w, h);
-    if (!node->last_prepared_text || !(*node->last_prepared_text == *prepared)) {
-      node->last_prepared_text = prepared;
-      batch.items.push_back(MountSetTextLayout{node->id, std::move(prepared)});
+    Points w = node.yg_node ? YGNodeLayoutGetWidth(node.yg_node) : 0.0f;
+    Points h = node.yg_node ? YGNodeLayoutGetHeight(node.yg_node) : 0.0f;
+
+    bool needs_full_layout =
+        node.text_layout_dirty || !tx.last_prepared_text ||
+        (width_changed && std::fabs(w - tx.last_prepared_text->wrap_width) > 0.01f);
+
+    if (needs_full_layout) {
+      node.text_layout_dirty = false;
+      node.text_color_dirty = false;
+      auto prepared = text_engine_->layout(tx.cached_attributed_text, w, h);
+      if (!tx.last_prepared_text || !(*tx.last_prepared_text == *prepared)) {
+        tx.last_prepared_text = prepared;
+        batch.items.push_back(MountSetTextLayout{node.id, std::move(prepared)});
+      }
+    } else if (node.text_color_dirty) {
+      node.text_color_dirty = false;
+      // Fast path: recolor existing shaped runs without Pango re-shaping!
+      auto recolored = text_engine_->recolor(tx.last_prepared_text, tx.cached_attributed_text);
+      if (recolored && !(*tx.last_prepared_text == *recolored)) {
+        tx.last_prepared_text = recolored;
+        batch.items.push_back(MountSetTextLayout{node.id, std::move(recolored)});
+      }
     }
+  }
+}
+
+void Core::reconcile_children(Node& node, MountBatch& batch) {
+  if (!node.children_dirty) return;
+  node.children_dirty = false;
+
+  std::vector<NodeId> desired;
+  desired.reserve(node.children.size());
+  bool has_nonzero_z = false;
+  for (NodeId child_id : node.children) {
+    const Node* child = get_node(child_id);
+    if (!child || !child->is_native_view) continue;
+    if (child->style.z_index != 0) has_nonzero_z = true;
+    desired.push_back(child_id);
+  }
+
+  if (has_nonzero_z && desired.size() > 1) {
+    std::stable_sort(desired.begin(), desired.end(), [this](NodeId a, NodeId b) {
+      const Node* na = get_node(a);
+      const Node* nb = get_node(b);
+      int32_t za = na ? na->style.z_index : 0;
+      int32_t zb = nb ? nb->style.z_index : 0;
+      return za < zb;
+    });
+  }
+
+  if (node.mounted_children == desired) return;
+
+  // Fast O(N) initial-mount path (avoids O(N^2) cur.find/insert on large containers)
+  if (node.mounted_children.empty()) {
+    for (uint32_t i = 0; i < desired.size(); ++i) {
+      batch.items.push_back(MountInsertView{node.id, desired[i], i});
+    }
+    node.mounted_children = std::move(desired);
     return;
   }
 
-  // 6. Recurse into native view children and reconcile native child order
-  std::vector<NodeId> desired_native_children;
-  desired_native_children.reserve(node->children.size());
+  for (NodeId old_id : node.mounted_children) {
+    if (std::find(desired.begin(), desired.end(), old_id) == desired.end()) {
+      batch.items.push_back(MountRemoveView{node.id, old_id});
+    }
+  }
+
+  std::vector<NodeId> cur;
+  cur.reserve(node.mounted_children.size());
+  for (NodeId old_id : node.mounted_children) {
+    if (std::find(desired.begin(), desired.end(), old_id) != desired.end()) {
+      cur.push_back(old_id);
+    }
+  }
+
+  for (uint32_t i = 0; i < desired.size(); ++i) {
+    NodeId target = desired[i];
+    if (i < cur.size() && cur[i] == target) {
+      continue;
+    }
+    auto it = std::find(cur.begin(), cur.end(), target);
+    if (it != cur.end()) {
+      cur.erase(it);
+    }
+    cur.insert(cur.begin() + static_cast<ptrdiff_t>(i), target);
+    batch.items.push_back(MountInsertView{node.id, target, i});
+  }
+  node.mounted_children = std::move(desired);
+}
+
+void Core::sync_mount_recursive(NodeId id, bool parent_layout_changed, MountBatch& batch) {
+  Node* node = get_node(id);
+  if (!node || !node->is_native_view) return;
+
+  bool yg_new_layout = node->yg_node && YGNodeGetHasNewLayout(node->yg_node);
+  bool content_new_layout = node->content_yg_node && YGNodeGetHasNewLayout(node->content_yg_node);
+  bool check_frame = !node->mounted || yg_new_layout || content_new_layout || parent_layout_changed;
+
+  if (!check_frame && !node->subtree_dirty) {
+    return;
+  }
+
+  if (yg_new_layout) YGNodeSetHasNewLayout(node->yg_node, false);
+  if (content_new_layout) YGNodeSetHasNewLayout(node->content_yg_node, false);
+
+  bool was_mounted = node->mounted;
+  emit_node_updates(*node, check_frame, batch);
+  node->subtree_dirty = false;
+  node->in_dirty_nodes = false;
+
+  if (node->tag == Tag::Input || node->tag == Tag::Image || node->tag == Tag::Native ||
+      node->tag == Tag::Text) {
+    return;
+  }
+
+  bool child_layout_hint = !was_mounted || content_new_layout;
   for (NodeId child_id : node->children) {
     Node* child = get_node(child_id);
     if (!child || !child->is_native_view) continue;
-    desired_native_children.push_back(child_id);
-    sync_mount_recursive(child_id, batch);
+    sync_mount_recursive(child_id, child_layout_hint, batch);
   }
 
-  if (node->mounted_children != desired_native_children) {
-    for (NodeId old_id : node->mounted_children) {
-      if (std::find(desired_native_children.begin(), desired_native_children.end(), old_id) ==
-          desired_native_children.end()) {
-        batch.items.push_back(MountRemoveView{node->id, old_id});
-      }
-    }
-    std::vector<NodeId> cur;
-    for (NodeId old_id : node->mounted_children) {
-      if (std::find(desired_native_children.begin(), desired_native_children.end(), old_id) !=
-          desired_native_children.end()) {
-        cur.push_back(old_id);
-      }
-    }
-    for (uint32_t i = 0; i < desired_native_children.size(); ++i) {
-      NodeId target = desired_native_children[i];
-      if (i < cur.size() && cur[i] == target) {
-        continue;
-      }
-      auto it = std::find(cur.begin(), cur.end(), target);
-      if (it != cur.end()) {
-        cur.erase(it);
-      }
-      cur.insert(cur.begin() + static_cast<ptrdiff_t>(i), target);
-      batch.items.push_back(MountInsertView{node->id, target, i});
-    }
-    node->mounted_children = std::move(desired_native_children);
-  }
-  node->children_dirty = false;
+  reconcile_children(*node, batch);
 }
 
 MountBatch Core::commit() {
@@ -1084,25 +1472,60 @@ MountBatch Core::commit() {
   }
   pending_destroys_.clear();
 
-  for (auto& slot : slots_) {
-    if (slot.has_value() && slot->is_native_view && slot->tag == Tag::Text && slot->text_dirty) {
-      rebuild_root_text(*slot);
-      if (slot->yg_node) {
-        YGNodeMarkDirty(slot->yg_node);
+  // Only rebuild dirty text nodes (O(dirty_texts), not O(slots_)!)
+  for (NodeId tid : dirty_texts_) {
+    if (Node* n = get_node(tid)) {
+      n->in_dirty_texts = false;
+      if (n->is_native_view && n->tag == Tag::Text && n->text_dirty) {
+        bool was_layout_dirty = n->text_layout_dirty;
+        rebuild_root_text(*n);
+        if (n->text_layout_dirty || was_layout_dirty) {
+          if (n->yg_node) YGNodeMarkDirty(n->yg_node);
+          layout_dirty_ = true;
+        }
       }
-      layout_dirty_ = true;
     }
   }
+  dirty_texts_.clear();
 
+  bool did_layout = false;
   if (layout_dirty_) {
     if (Node* root = get_node(kRootNodeId); root && root->yg_node) {
       YGNodeCalculateLayout(root->yg_node, viewport_.width, viewport_.height, YGDirectionLTR);
-      layout_detached_subtrees_recursive(kRootNodeId, viewport_);
+      if (has_detached_roots_) {
+        layout_detached_subtrees_recursive(kRootNodeId, viewport_);
+      }
     }
     layout_dirty_ = false;
+    did_layout = true;
   }
 
-  sync_mount_recursive(kRootNodeId, batch);
+  if (did_layout || has_unmounted_nodes_) {
+    if (has_unmounted_nodes_ && slots_.size() > 64) {
+      batch.items.reserve(slots_.size() * 2);
+    }
+    has_unmounted_nodes_ = false;
+    sync_mount_recursive(kRootNodeId, false, batch);
+    // Clear any remaining flags on detached/orphan dirty nodes
+    for (NodeId id : dirty_nodes_) {
+      if (Node* n = get_node(id)) {
+        n->in_dirty_nodes = false;
+      }
+    }
+    dirty_nodes_.clear();
+  } else if (!dirty_nodes_.empty()) {
+    // O(changed) fast path: ZERO tree walk, ZERO Yoga layout!
+    for (NodeId id : dirty_nodes_) {
+      Node* n = get_node(id);
+      if (!n) continue;
+      n->in_dirty_nodes = false;
+      n->subtree_dirty = false;
+      if (!n->is_native_view || !n->mounted) continue;
+      emit_node_updates(*n, /*check_frame=*/false, batch);
+      reconcile_children(*n, batch);
+    }
+    dirty_nodes_.clear();
+  }
 
   for (auto& aop : pending_anim_ops_) {
     batch.items.push_back(MountAnimOp{std::move(aop)});
@@ -1120,15 +1543,21 @@ std::optional<Bounds> Core::node_frame(NodeId id) const noexcept {
 
 std::optional<Size> Core::node_scroll_content_size(NodeId id) const noexcept {
   const Node* node = get_node(id);
-  if (!node || !node->has_last_scroll_content_size) return std::nullopt;
-  return node->last_scroll_content_size;
+  if (!node || node->tag != Tag::Scroll) return std::nullopt;
+  const auto* sx = get_extra<ScrollExtra>(*node);
+  if (!sx || !sx->has_last_content_size) return std::nullopt;
+  return sx->last_content_size;
 }
 
 std::optional<std::string> Core::node_plain_text(NodeId id) const {
   const Node* node = get_node(id);
   if (!node) return std::nullopt;
   if (node->kind == NodeKind::TextFragment) return node->text_content;
-  if (node->tag == Tag::Text) return node->cached_attributed_text.plain_text();
+  if (node->tag == Tag::Text) {
+    if (const auto* tx = get_extra<TextExtra>(*node)) {
+      return tx->cached_attributed_text.plain_text();
+    }
+  }
   return std::nullopt;
 }
 

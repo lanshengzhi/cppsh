@@ -42,12 +42,22 @@ size_t write_header_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
   return total;
 }
 
+int xferinfo_cancel_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+  auto* cancel = static_cast<const std::atomic<bool>*>(clientp);
+  return (cancel && cancel->load(std::memory_order_relaxed)) ? 1 : 0;
+}
+
 }  // namespace
 
-HttpResponse perform_curl_request(const HttpRequest& req) {
+HttpResponse perform_curl_request(const HttpRequest& req, const std::atomic<bool>* cancel_flag) {
   ensure_curl_global_init();
 
   HttpResponse resp;
+  if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
+    resp.error = "request cancelled";
+    return resp;
+  }
+
   CURL* curl = curl_easy_init();
   if (!curl) {
     resp.error = "curl_easy_init failed";
@@ -63,6 +73,12 @@ HttpResponse perform_curl_request(const HttpRequest& req) {
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp.body);
   curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, write_header_cb);
   curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp.headers);
+
+  if (cancel_flag) {
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferinfo_cancel_cb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, const_cast<std::atomic<bool>*>(cancel_flag));
+  }
 
   if (!req.method.empty() && req.method != "GET") {
     curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, req.method.c_str());

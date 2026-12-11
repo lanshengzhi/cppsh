@@ -7,6 +7,11 @@ declare module "cppsh" {
 
   export type Accessor<T> = () => T;
 
+  export interface Context<T> {
+    (): T;
+    Provider(props: { value: T; children?: JSX.Children }): JSX.Element;
+  }
+
   export function signal<T>(initial: T): Signal<T>;
   export function computed<T>(fn: () => T): Accessor<T>;
   export function effect(fn: () => void): void;
@@ -14,8 +19,30 @@ declare module "cppsh" {
   export function untracked<T>(fn: () => T): T;
   export function cleanup(fn: () => void): void;
   export function mount(root: () => JSX.Element): void;
+  export function context<T>(defaultValue: T): Context<T>;
+  export function createContext<T>(defaultValue: T): Context<T>;
+
+  export function ErrorBoundary(props: {
+    fallback: JSX.Children | ((error: string, reset: () => void) => JSX.Element);
+    children?: JSX.Children;
+  }): JSX.Element;
+
+  // Reactive environment signals
+  export const windowSize: Accessor<{ width: number; height: number }>;
+  export const colorScheme: Accessor<"light" | "dark">;
+  export const scaleFactor: Accessor<number>;
+
+  // Persistent key-value storage
+  export const Storage: {
+    get(key: string): string | null;
+    set(key: string, value: string): void;
+    remove(key: string): void;
+    clear(): void;
+    keys(): string[];
+  };
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
+  export type ElementRef = ((el: unknown) => void) | Signal<unknown>;
 
   export interface AnimExpr {
     readonly __cppsh_anim_id: number;
@@ -50,6 +77,15 @@ declare module "cppsh" {
     rotate?: number | AnimExpr;
   }
 
+  export interface BoxShadowObject {
+    offsetX?: number;
+    offsetY?: number;
+    blurRadius?: number;
+    spreadRadius?: number;
+    color: string;
+    inset?: boolean;
+  }
+
   export interface Style {
     flex?: number;
     flexGrow?: number;
@@ -65,6 +101,12 @@ declare module "cppsh" {
     alignItems?: "stretch" | "flex-start" | "center" | "flex-end" | "baseline";
     alignSelf?: "auto" | "stretch" | "flex-start" | "center" | "flex-end" | "baseline";
     flexWrap?: "nowrap" | "wrap" | "wrap-reverse";
+    position?: "relative" | "absolute";
+    top?: Dimension;
+    right?: Dimension;
+    bottom?: Dimension;
+    left?: Dimension;
+    zIndex?: number;
     gap?: number;
     rowGap?: number;
     columnGap?: number;
@@ -93,6 +135,9 @@ declare module "cppsh" {
     borderWidth?: number;
     borderColor?: string;
     opacity?: number | AnimExpr;
+    overflow?: "visible" | "hidden";
+    boxShadow?: string | BoxShadowObject;
+    focusable?: boolean;
     transform?: TransformStyle;
     color?: string;
     fontSize?: number;
@@ -102,14 +147,24 @@ declare module "cppsh" {
     fontFamily?: string;
   }
 
-  export interface ViewProps {
-    style?: Style;
+  export type StyleProp = Style | false | null | undefined | StyleProp[];
+
+  export interface CommonEvents {
     onPress?: () => void;
+    onHoverIn?: () => void;
+    onHoverOut?: () => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
+    ref?: ElementRef;
+  }
+
+  export interface ViewProps extends CommonEvents {
+    style?: StyleProp;
     children?: JSX.Children;
   }
 
-  export interface TextProps {
-    style?: Style;
+  export interface TextProps extends CommonEvents {
+    style?: StyleProp;
     children?: JSX.Children;
   }
 
@@ -120,16 +175,16 @@ declare module "cppsh" {
     viewportHeight: number;
   }
 
-  export interface ScrollProps {
-    style?: Style;
+  export interface ScrollProps extends CommonEvents {
+    style?: StyleProp;
     horizontal?: boolean;
     showsIndicator?: boolean;
     onScroll?: (event: ScrollEvent) => void;
     children?: JSX.Children;
   }
 
-  export interface InputProps {
-    style?: Style;
+  export interface InputProps extends CommonEvents {
+    style?: StyleProp;
     value?: string;
     placeholder?: string;
     placeholderTextColor?: string;
@@ -139,14 +194,14 @@ declare module "cppsh" {
     onSubmit?: (text: string) => void;
   }
 
-  export interface ImageProps {
-    style?: Style;
+  export interface ImageProps extends CommonEvents {
+    style?: StyleProp;
     source: string | { uri: string };
     resizeMode?: "cover" | "contain" | "stretch" | "center";
   }
 
-  export interface OverlayProps {
-    style?: Style;
+  export interface OverlayProps extends CommonEvents {
+    style?: StyleProp;
     modal?: boolean;
     dismissOnOutsidePress?: boolean;
     backdropColor?: string;
@@ -154,10 +209,10 @@ declare module "cppsh" {
     children?: JSX.Children;
   }
 
-  export interface NativeProps {
+  export interface NativeProps extends CommonEvents {
     component: string;
     props?: Record<string, unknown>;
-    style?: Style;
+    style?: StyleProp;
     onNativeEvent?: (event: Record<string, unknown>) => void;
   }
 
@@ -171,7 +226,7 @@ declare module "cppsh" {
     itemHeight: number;
     overscan?: number;
     estimatedViewportHeight?: number;
-    style?: Style;
+    style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
     renderItem?: (item: () => T, index: () => number) => JSX.Element;
     children?: (item: () => T, index: () => number) => JSX.Element;

@@ -6,7 +6,6 @@
 namespace cppsh {
 
 ReactiveGraph::~ReactiveGraph() {
-  // Dispose all live root owners in reverse order so cleanups run deterministically.
   for (size_t i = owners_.size(); i > 0; --i) {
     auto& slot = owners_[i - 1];
     if (slot.alive && !slot.parent.has_value()) {
@@ -65,7 +64,41 @@ bool ReactiveGraph::is_signal_alive(SignalId id) const noexcept {
   return get_signal(id) != nullptr;
 }
 
-OwnerId ReactiveGraph::create_child_owner(std::optional<OwnerId> parent) {
+std::optional<OwnerId> ReactiveGraph::current_owner() const noexcept {
+  if (current_owner_.has_value()) return current_owner_;
+  if (lazy_owner_comp_.has_value()) {
+    if (const auto* c = get_comp(*lazy_owner_comp_)) {
+      if (c->own_scope.valid()) return c->own_scope;
+      return c->parent_owner;
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<OwnerId> ReactiveGraph::ensure_current_owner() {
+  if (current_owner_.has_value()) return current_owner_;
+  if (lazy_owner_comp_.has_value()) {
+    ComputationId cid = *lazy_owner_comp_;
+    auto* c = get_comp(cid);
+    if (!c) return std::nullopt;
+    if (!c->own_scope.valid()) {
+      std::optional<OwnerId> ctx_parent = c->parent_owner;
+      OwnerId scope = create_child_owner(std::nullopt, ctx_parent);
+      c = get_comp(cid);
+      if (!c) {
+        dispose_owner(scope);
+        return std::nullopt;
+      }
+      c->own_scope = scope;
+    }
+    current_owner_ = c->own_scope;
+    return current_owner_;
+  }
+  return std::nullopt;
+}
+
+OwnerId ReactiveGraph::create_child_owner(std::optional<OwnerId> parent,
+                                          std::optional<OwnerId> context_parent) {
   uint32_t idx = 0;
   if (!free_owners_.empty()) {
     idx = free_owners_.back();
@@ -79,9 +112,12 @@ OwnerId ReactiveGraph::create_child_owner(std::optional<OwnerId> parent) {
   if (slot.generation == 0) slot.generation = 1;
   slot.alive = true;
   slot.parent = parent;
+  slot.context_parent = context_parent.has_value() ? context_parent : parent;
   slot.children.clear();
   slot.computations.clear();
   slot.cleanups.clear();
+  slot.contexts.clear();
+  slot.error_handler = nullptr;
 
   OwnerId id{idx, slot.generation};
   if (parent.has_value()) {
@@ -93,51 +129,111 @@ OwnerId ReactiveGraph::create_child_owner(std::optional<OwnerId> parent) {
 }
 
 OwnerId ReactiveGraph::create_root(const std::function<void(OwnerId)>& fn) {
-  OwnerId root = create_child_owner(std::nullopt);
+  OwnerId root = create_child_owner(std::nullopt, current_owner());
   auto prev_owner = current_owner_;
   auto prev_observer = current_observer_;
+  auto prev_lazy = lazy_owner_comp_;
   current_owner_ = root;
   current_observer_ = std::nullopt;
+  lazy_owner_comp_ = std::nullopt;
   try {
     fn(root);
   } catch (...) {
     current_owner_ = prev_owner;
     current_observer_ = prev_observer;
+    lazy_owner_comp_ = prev_lazy;
     throw;
   }
   current_owner_ = prev_owner;
   current_observer_ = prev_observer;
+  lazy_owner_comp_ = prev_lazy;
   return root;
 }
 
 void ReactiveGraph::run_with_owner(OwnerId owner, const std::function<void()>& fn) {
   auto prev_owner = current_owner_;
   auto prev_observer = current_observer_;
+  auto prev_lazy = lazy_owner_comp_;
   current_owner_ = owner;
   current_observer_ = std::nullopt;
+  lazy_owner_comp_ = std::nullopt;
   try {
     fn();
   } catch (...) {
     current_owner_ = prev_owner;
     current_observer_ = prev_observer;
+    lazy_owner_comp_ = prev_lazy;
     throw;
   }
   current_owner_ = prev_owner;
   current_observer_ = prev_observer;
+  lazy_owner_comp_ = prev_lazy;
 }
 
 void ReactiveGraph::on_cleanup(std::function<void()> fn) {
-  if (!current_owner_.has_value()) return;
-  if (auto* owner = get_owner(*current_owner_)) {
+  auto owner_id = ensure_current_owner();
+  if (!owner_id.has_value()) return;
+  if (auto* owner = get_owner(*owner_id)) {
     owner->cleanups.push_back(std::move(fn));
   }
+}
+
+void ReactiveGraph::set_context(uint32_t context_id, uint32_t value_handle) {
+  auto owner_id = ensure_current_owner();
+  if (!owner_id.has_value()) return;
+  if (auto* owner = get_owner(*owner_id)) {
+    for (auto& entry : owner->contexts) {
+      if (entry.context_id == context_id) {
+        entry.value_handle = value_handle;
+        return;
+      }
+    }
+    owner->contexts.push_back(ContextEntry{context_id, value_handle});
+  }
+}
+
+std::optional<uint32_t> ReactiveGraph::get_context(uint32_t context_id) const noexcept {
+  auto cur = current_owner();
+  while (cur.has_value()) {
+    const auto* owner = get_owner(*cur);
+    if (!owner) break;
+    for (const auto& entry : owner->contexts) {
+      if (entry.context_id == context_id) {
+        return entry.value_handle;
+      }
+    }
+    cur = owner->context_parent;
+  }
+  return std::nullopt;
+}
+
+void ReactiveGraph::set_error_handler(std::function<void(const std::string&)> handler) {
+  auto owner_id = ensure_current_owner();
+  if (!owner_id.has_value()) return;
+  if (auto* owner = get_owner(*owner_id)) {
+    owner->error_handler = std::move(handler);
+  }
+}
+
+bool ReactiveGraph::dispatch_error(const std::string& error) {
+  auto cur = current_owner();
+  while (cur.has_value()) {
+    auto* owner = get_owner(*cur);
+    if (!owner) break;
+    if (owner->error_handler) {
+      auto handler = owner->error_handler;
+      untracked([&]() { handler(error); });
+      return true;
+    }
+    cur = owner->context_parent;
+  }
+  return false;
 }
 
 void ReactiveGraph::dispose_owner(OwnerId owner_id) {
   auto* slot = get_owner(owner_id);
   if (!slot) return;
 
-  // Move children, computations, and cleanups out before mutating vectors.
   auto parent = slot->parent;
   auto children = std::move(slot->children);
   auto computations = std::move(slot->computations);
@@ -145,9 +241,12 @@ void ReactiveGraph::dispose_owner(OwnerId owner_id) {
 
   slot->alive = false;
   slot->parent = std::nullopt;
+  slot->context_parent = std::nullopt;
   slot->children.clear();
   slot->computations.clear();
   slot->cleanups.clear();
+  slot->contexts.clear();
+  slot->error_handler = nullptr;
   free_owners_.push_back(owner_id.index);
 
   if (parent.has_value()) {
@@ -156,17 +255,14 @@ void ReactiveGraph::dispose_owner(OwnerId owner_id) {
     }
   }
 
-  // Dispose children in reverse creation order
   for (auto it = children.rbegin(); it != children.rend(); ++it) {
     dispose_owner(*it);
   }
 
-  // Dispose owned computations
   for (auto it = computations.rbegin(); it != computations.rend(); ++it) {
     dispose_computation(*it);
   }
 
-  // Run cleanups untracked in reverse order
   auto prev_observer = current_observer_;
   current_observer_ = std::nullopt;
   for (auto it = cleanups.rbegin(); it != cleanups.rend(); ++it) {
@@ -200,26 +296,66 @@ void ReactiveGraph::dispose_signal(SignalId id) {
   free_signals_.push_back(id.index);
 }
 
+void ReactiveGraph::track_source(const SourceRef& ref) {
+  if (!current_observer_.has_value()) return;
+  ComputationId obs_id = *current_observer_;
+  auto* obs = get_comp(obs_id);
+  if (!obs) return;
+
+  // Fast path: unchanged dependency order -> O(1), zero allocations, zero unlinks!
+  if (obs->dep_cursor < obs->sources.size() && obs->sources[obs->dep_cursor] == ref) {
+    ++obs->dep_cursor;
+    return;
+  }
+
+  // Already tracked earlier in this run? Skip duplicate edge.
+  for (uint32_t i = 0; i < obs->dep_cursor; ++i) {
+    if (obs->sources[i] == ref) return;
+  }
+
+  // Check if ref already exists later in obs->sources; if so, swap into dep_cursor!
+  for (size_t i = obs->dep_cursor + 1; i < obs->sources.size(); ++i) {
+    if (obs->sources[i] == ref) {
+      std::swap(obs->sources[obs->dep_cursor], obs->sources[i]);
+      ++obs->dep_cursor;
+      return;
+    }
+  }
+
+  // New dependency: link it and place at dep_cursor.
+  if (ref.is_memo) {
+    auto* memo = get_comp(ComputationId{ref.index, ref.generation});
+    if (!memo) return;
+    memo->subscribers.push_back(obs_id);
+  } else {
+    auto* sig = get_signal(SignalId{ref.index, ref.generation});
+    if (!sig) return;
+    sig->subscribers.push_back(obs_id);
+  }
+
+  obs = get_comp(obs_id);
+  if (!obs) return;
+  obs->sources.push_back(ref);
+  if (obs->dep_cursor + 1 < obs->sources.size()) {
+    std::swap(obs->sources[obs->dep_cursor], obs->sources.back());
+  }
+  ++obs->dep_cursor;
+}
+
 void ReactiveGraph::track_signal(SignalId id) {
   if (!current_observer_.has_value()) return;
-  auto* sig = get_signal(id);
-  auto* obs = get_comp(*current_observer_);
-  if (!sig || !obs) return;
-
-  SourceRef ref{false, id.index, id.generation};
-  if (std::find(obs->sources.begin(), obs->sources.end(), ref) == obs->sources.end()) {
-    obs->sources.push_back(ref);
-    sig->subscribers.push_back(*current_observer_);
-  }
+  if (!get_signal(id)) return;
+  track_source(SourceRef{false, id.index, id.generation});
 }
 
 void ReactiveGraph::notify_signal(SignalId id) {
   auto* sig = get_signal(id);
   if (!sig) return;
 
-  auto subs = sig->subscribers;  // Copy because downstream may mutate
-  for (ComputationId sub_id : subs) {
-    mark_downstream(sub_id, CompState::Stale);
+  // mark_downstream never mutates signal subscribers, so zero vector copy is needed!
+  const auto& subs = sig->subscribers;
+  for (size_t i = 0; i < subs.size(); ++i) {
+    mark_downstream(subs[i], CompState::Stale);
   }
 
   if (batch_depth_ == 0) {
@@ -228,6 +364,8 @@ void ReactiveGraph::notify_signal(SignalId id) {
 }
 
 ComputationId ReactiveGraph::create_memo(std::function<bool()> evaluate) {
+  auto owner_id = ensure_current_owner();
+
   uint32_t idx = 0;
   if (!free_comps_.empty()) {
     idx = free_comps_.back();
@@ -243,21 +381,21 @@ ComputationId ReactiveGraph::create_memo(std::function<bool()> evaluate) {
   slot.alive = true;
   slot.kind = CompKind::Memo;
   slot.state = CompState::Stale;
-  slot.parent_owner = current_owner_;
+  slot.parent_owner = owner_id;
   slot.own_scope = OwnerId{};
   slot.sources.clear();
+  slot.dep_cursor = 0;
   slot.subscribers.clear();
   slot.memo_eval = std::move(evaluate);
   slot.effect_exec = nullptr;
 
   ComputationId id{idx, slot.generation};
-  if (current_owner_.has_value()) {
-    if (auto* owner = get_owner(*current_owner_)) {
+  if (owner_id.has_value()) {
+    if (auto* owner = get_owner(*owner_id)) {
       owner->computations.push_back(id);
     }
   }
 
-  // Eagerly compute initial value
   run_computation(id);
   return id;
 }
@@ -268,18 +406,13 @@ void ReactiveGraph::track_memo(ComputationId id) {
 
   if (!current_observer_.has_value()) return;
   if (*current_observer_ == id) return;
-  auto* memo = get_comp(id);
-  auto* obs = get_comp(*current_observer_);
-  if (!memo || !obs) return;
-
-  SourceRef ref{true, id.index, id.generation};
-  if (std::find(obs->sources.begin(), obs->sources.end(), ref) == obs->sources.end()) {
-    obs->sources.push_back(ref);
-    memo->subscribers.push_back(*current_observer_);
-  }
+  if (!get_comp(id)) return;
+  track_source(SourceRef{true, id.index, id.generation});
 }
 
 ComputationId ReactiveGraph::create_effect(std::function<void()> execute) {
+  auto owner_id = ensure_current_owner();
+
   uint32_t idx = 0;
   if (!free_comps_.empty()) {
     idx = free_comps_.back();
@@ -295,16 +428,17 @@ ComputationId ReactiveGraph::create_effect(std::function<void()> execute) {
   slot.alive = true;
   slot.kind = CompKind::Effect;
   slot.state = CompState::Stale;
-  slot.parent_owner = current_owner_;
+  slot.parent_owner = owner_id;
   slot.own_scope = OwnerId{};
   slot.sources.clear();
+  slot.dep_cursor = 0;
   slot.subscribers.clear();
   slot.memo_eval = nullptr;
   slot.effect_exec = std::move(execute);
 
   ComputationId id{idx, slot.generation};
-  if (current_owner_.has_value()) {
-    if (auto* owner = get_owner(*current_owner_)) {
+  if (owner_id.has_value()) {
+    if (auto* owner = get_owner(*owner_id)) {
       owner->computations.push_back(id);
     }
   }
@@ -313,28 +447,41 @@ ComputationId ReactiveGraph::create_effect(std::function<void()> execute) {
   return id;
 }
 
-void ReactiveGraph::unlink_sources(ComputationId id) {
-  auto* comp = get_comp(id);
-  if (!comp) return;
-  for (const auto& src : comp->sources) {
-    if (src.is_memo) {
-      if (auto* memo = get_comp(ComputationId{src.index, src.generation})) {
-        std::erase(memo->subscribers, id);
-      }
-    } else {
-      if (auto* sig = get_signal(SignalId{src.index, src.generation})) {
-        std::erase(sig->subscribers, id);
+void ReactiveGraph::unlink_source_at(ComputationId id, const SourceRef& src) {
+  auto swap_pop_erase = [](std::vector<ComputationId>& vec, ComputationId target) {
+    for (size_t i = 0; i < vec.size(); ++i) {
+      if (vec[i] == target) {
+        vec[i] = vec.back();
+        vec.pop_back();
+        return;
       }
     }
+  };
+  if (src.is_memo) {
+    if (auto* memo = get_comp(ComputationId{src.index, src.generation})) {
+      swap_pop_erase(memo->subscribers, id);
+    }
+  } else {
+    if (auto* sig = get_signal(SignalId{src.index, src.generation})) {
+      swap_pop_erase(sig->subscribers, id);
+    }
   }
-  comp->sources.clear();
+}
+
+void ReactiveGraph::unlink_sources_from(ComputationId id, size_t start_index) {
+  auto* comp = get_comp(id);
+  if (!comp || start_index >= comp->sources.size()) return;
+  for (size_t i = start_index; i < comp->sources.size(); ++i) {
+    unlink_source_at(id, comp->sources[i]);
+  }
+  comp->sources.resize(start_index);
 }
 
 void ReactiveGraph::dispose_computation(ComputationId id) {
   auto* comp = get_comp(id);
   if (!comp) return;
 
-  unlink_sources(id);
+  unlink_sources_from(id, 0);
   auto own_scope = comp->own_scope;
   comp->alive = false;
   comp->own_scope = OwnerId{};
@@ -353,7 +500,6 @@ void ReactiveGraph::mark_downstream(ComputationId id, CompState target_state) {
   if (!comp) return;
 
   if (static_cast<uint8_t>(comp->state) >= static_cast<uint8_t>(target_state)) {
-    // Already at least as dirty as target_state
     return;
   }
   comp->state = target_state;
@@ -363,10 +509,10 @@ void ReactiveGraph::mark_downstream(ComputationId id, CompState target_state) {
     return;
   }
 
-  // Memo: propagate Check downstream
-  auto subs = comp->subscribers;
-  for (ComputationId sub : subs) {
-    mark_downstream(sub, CompState::Check);
+  // mark_downstream never modifies subscribers vectors -> zero copy!
+  const auto& subs = comp->subscribers;
+  for (size_t i = 0; i < subs.size(); ++i) {
+    mark_downstream(subs[i], CompState::Check);
   }
 }
 
@@ -375,15 +521,13 @@ void ReactiveGraph::update_if_necessary(ComputationId id) {
   if (!comp) return;
 
   if (comp->state == CompState::Check) {
-    auto sources = comp->sources;
-    for (const auto& src : sources) {
+    // Check upstream memos without copying comp->sources in the common case.
+    for (size_t i = 0;; ++i) {
+      comp = get_comp(id);
+      if (!comp || comp->state == CompState::Stale || i >= comp->sources.size()) break;
+      SourceRef src = comp->sources[i];
       if (src.is_memo) {
         update_if_necessary(ComputationId{src.index, src.generation});
-        comp = get_comp(id);
-        if (!comp) return;
-        if (comp->state == CompState::Stale) {
-          break;
-        }
       }
     }
     comp = get_comp(id);
@@ -402,48 +546,56 @@ void ReactiveGraph::run_computation(ComputationId id) {
   auto* comp = get_comp(id);
   if (!comp) return;
 
-  // Dispose previous inner owner before re-running
+  // Dispose previous inner owner only if one was lazily created.
   if (comp->own_scope.valid()) {
     OwnerId old_scope = comp->own_scope;
     comp->own_scope = OwnerId{};
     dispose_owner(old_scope);
+    comp = get_comp(id);
+    if (!comp) return;
   }
 
-  comp = get_comp(id);
-  if (!comp) return;
-
-  unlink_sources(id);
-  OwnerId scope = create_child_owner(std::nullopt);
-  comp = get_comp(id);
-  if (!comp) {
-    dispose_owner(scope);
-    return;
-  }
-  comp->own_scope = scope;
+  comp->dep_cursor = 0;
   comp->state = CompState::Clean;
 
   auto prev_owner = current_owner_;
   auto prev_observer = current_observer_;
-  current_owner_ = scope;
+  auto prev_lazy = lazy_owner_comp_;
+  current_owner_ = std::nullopt;
   current_observer_ = id;
+  lazy_owner_comp_ = id;
 
-  if (comp->kind == CompKind::Memo) {
-    auto eval = comp->memo_eval;
-    bool changed = false;
-    try {
-      changed = eval ? eval() : false;
-    } catch (...) {
-      current_owner_ = prev_owner;
-      current_observer_ = prev_observer;
-      throw;
-    }
+  auto restore = [&]() {
     current_owner_ = prev_owner;
     current_observer_ = prev_observer;
+    lazy_owner_comp_ = prev_lazy;
+  };
 
-    if (changed) {
-      if (auto* refreshed = get_comp(id)) {
-        auto subs = refreshed->subscribers;
-        for (ComputationId sub : subs) {
+  if (comp->kind == CompKind::Memo) {
+    bool changed = false;
+    try {
+      // Safe to invoke through reference/copy; copy only if re-entrancy could resize comps_.
+      if (comp->memo_eval) {
+        auto eval = comp->memo_eval;
+        changed = eval();
+      }
+    } catch (...) {
+      restore();
+      unlink_sources_from(id, get_comp(id) ? get_comp(id)->dep_cursor : 0);
+      throw;
+    }
+    restore();
+
+    if (auto* refreshed = get_comp(id)) {
+      if (refreshed->dep_cursor < refreshed->sources.size()) {
+        unlink_sources_from(id, refreshed->dep_cursor);
+      }
+      if (changed) {
+        for (size_t i = 0; i < refreshed->subscribers.size(); ++i) {
+          ComputationId sub = refreshed->subscribers[i];
+          if (current_observer_.has_value() && *current_observer_ == sub) {
+            continue;
+          }
           if (auto* sub_comp = get_comp(sub)) {
             if (sub_comp->state != CompState::Stale) {
               sub_comp->state = CompState::Stale;
@@ -456,16 +608,22 @@ void ReactiveGraph::run_computation(ComputationId id) {
       }
     }
   } else {
-    auto exec = comp->effect_exec;
     try {
-      if (exec) exec();
+      if (comp->effect_exec) {
+        auto exec = comp->effect_exec;
+        exec();
+      }
     } catch (...) {
-      current_owner_ = prev_owner;
-      current_observer_ = prev_observer;
+      restore();
+      unlink_sources_from(id, get_comp(id) ? get_comp(id)->dep_cursor : 0);
       throw;
     }
-    current_owner_ = prev_owner;
-    current_observer_ = prev_observer;
+    restore();
+    if (auto* refreshed = get_comp(id)) {
+      if (refreshed->dep_cursor < refreshed->sources.size()) {
+        unlink_sources_from(id, refreshed->dep_cursor);
+      }
+    }
   }
 }
 
@@ -500,11 +658,12 @@ void ReactiveGraph::flush() {
   flushing_ = true;
   try {
     while (!pending_effects_.empty()) {
-      auto queue = std::move(pending_effects_);
+      flush_queue_.swap(pending_effects_);
       pending_effects_.clear();
-      for (ComputationId eff_id : queue) {
-        update_if_necessary(eff_id);
+      for (size_t i = 0; i < flush_queue_.size(); ++i) {
+        update_if_necessary(flush_queue_[i]);
       }
+      flush_queue_.clear();
     }
   } catch (...) {
     flushing_ = false;

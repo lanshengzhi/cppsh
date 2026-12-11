@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -16,8 +17,16 @@
 
 namespace cppsh {
 
+inline constexpr char kBytecodeMagic[4] = {'Q', 'J', 'S', 'B'};
+
 struct JsEvalResult {
   bool ok = true;
+  std::string error;
+};
+
+struct BytecodeResult {
+  bool ok = true;
+  std::vector<uint8_t> bytes;
   std::string error;
 };
 
@@ -37,6 +46,14 @@ struct HttpResponse {
   std::string error;  // Non-empty on network/transport failure
 };
 
+struct StorageBackend {
+  std::function<std::optional<std::string>(std::string_view key)> get;
+  std::function<void(std::string_view key, std::string_view value)> set;
+  std::function<void(std::string_view key)> remove;
+  std::function<void()> clear;
+  std::function<std::vector<std::string>()> keys;
+};
+
 // Host callbacks wired by Engine / HeadlessEngine into JsRuntime.
 struct JsHostServices {
   std::function<void(uint32_t timer_id, uint64_t delay_ms, bool repeat)> schedule_timer;
@@ -45,10 +62,12 @@ struct JsHostServices {
   std::function<void(uint64_t promise_id, std::string text)> clipboard_write;
   std::function<void(uint64_t promise_id)> clipboard_read;
   std::function<void(uint64_t promise_id, NativeAsyncResult result)> post_async_result;
+  StorageBackend storage;
 };
 
 // QuickJS-ng host managing native modules (`cppsh`, `cppsh/desktop`, `cppsh:rt`,
-// plus host-registered C++ modules in NativeRegistry), reactive graph, timers, fetch, and DOM ops.
+// plus host-registered C++ modules in NativeRegistry), reactive graph, timers, fetch,
+// Storage, Context, ErrorBoundary, env signals, templates, and bytecode loading.
 class JsRuntime {
  public:
   explicit JsRuntime(std::shared_ptr<const NativeRegistry> registry = nullptr,
@@ -59,7 +78,16 @@ class JsRuntime {
   JsRuntime& operator=(const JsRuntime&) = delete;
 
   void set_base_dir(std::string dir);
+  void set_env(const EnvState& env);
+
+  // Evaluates ES module JS source or precompiled QJSB bytecode (auto-detected).
   JsEvalResult eval_module(std::string_view source, std::string_view filename = "app.js");
+  JsEvalResult eval_bytecode(std::span<const uint8_t> bytes);
+
+  // Compiles an ES module to QuickJS bytecode prefixed with kBytecodeMagic ("QJSB").
+  static BytecodeResult compile_bytecode(std::string_view source,
+                                         std::string_view filename = "app.js",
+                                         std::shared_ptr<const NativeRegistry> registry = nullptr);
 
   // Dispatch native events to JS handlers registered on node_id.
   JsEvalResult dispatch_press(NodeId node_id);
@@ -70,6 +98,10 @@ class JsRuntime {
   JsEvalResult dispatch_close(NodeId node_id);
   JsEvalResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
   JsEvalResult dispatch_key_down(NodeId node_id, const KeyEvent& key_event);
+  JsEvalResult dispatch_hover_in(NodeId node_id);
+  JsEvalResult dispatch_hover_out(NodeId node_id);
+  JsEvalResult dispatch_focus(NodeId node_id);
+  JsEvalResult dispatch_blur(NodeId node_id);
 
   // Async completions driven by Engine thread
   JsEvalResult fire_timer(uint32_t timer_id);
