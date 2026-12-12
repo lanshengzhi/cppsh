@@ -60,7 +60,7 @@ inline bool parse_tag(std::string_view tag_name, Tag& out) noexcept {
     out = Tag::View;
     return true;
   }
-  if (tag_name == "text") {
+  if (tag_name == "text" || tag_name == "span") {
     out = Tag::Text;
     return true;
   }
@@ -221,6 +221,7 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, uint32_t> focus_handlers;
   std::unordered_map<NodeId, uint32_t> blur_handlers;
 
+  std::unordered_map<NodeId, TextProps> text_props;
   std::unordered_map<NodeId, ScrollConfig> scroll_configs;
   std::unordered_map<NodeId, InputProps> input_props;
   std::unordered_map<NodeId, ImageProps> image_props;

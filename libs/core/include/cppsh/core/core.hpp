@@ -58,6 +58,7 @@ class Core {
   };
 
   struct TextExtra {
+    TextProps props;
     AttributedText cached_attributed_text;
     std::shared_ptr<const PreparedText> last_prepared_text;
   };
@@ -197,7 +198,11 @@ class Core {
   void sync_yoga_style(Node& node);
   YGNode* child_yoga_container(Node& parent) noexcept;
   void rebuild_root_text(Node& root_text);
-  void collect_text_spans(NodeId id, const TextStyle& inherited, std::vector<TextSpan>& out) const;
+  void collect_text_spans(NodeId id,
+                          NodeId owner_element,
+                          const TextStyle& inherited,
+                          NodeId& last_span_owner,
+                          std::vector<TextSpan>& out) const;
   void layout_detached_subtrees_recursive(NodeId id, Size active_viewport);
 
   void emit_node_updates(Node& node, bool check_frame, MountBatch& batch);

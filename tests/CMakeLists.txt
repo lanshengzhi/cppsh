@@ -4,6 +4,7 @@ add_executable(cppsh_tests
   test_animation.cpp
   test_core.cpp
   test_engine.cpp
+  test_rich_text_borders.cpp
 )
 
 target_link_libraries(cppsh_tests

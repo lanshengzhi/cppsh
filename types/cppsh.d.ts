@@ -132,8 +132,20 @@ declare module "cppsh" {
     marginLeft?: number;
     backgroundColor?: string;
     borderRadius?: number;
+    borderTopLeftRadius?: number;
+    borderTopRightRadius?: number;
+    borderBottomRightRadius?: number;
+    borderBottomLeftRadius?: number;
     borderWidth?: number;
+    borderTopWidth?: number;
+    borderRightWidth?: number;
+    borderBottomWidth?: number;
+    borderLeftWidth?: number;
     borderColor?: string;
+    borderTopColor?: string;
+    borderRightColor?: string;
+    borderBottomColor?: string;
+    borderLeftColor?: string;
     opacity?: number | AnimExpr;
     overflow?: "visible" | "hidden";
     boxShadow?: string | BoxShadowObject;
@@ -142,6 +154,9 @@ declare module "cppsh" {
     color?: string;
     fontSize?: number;
     fontWeight?: "normal" | "bold" | 400 | 500 | 600 | 700;
+    fontStyle?: "normal" | "italic";
+    textDecorationLine?: "none" | "underline" | "line-through" | "underline line-through";
+    letterSpacing?: number;
     lineHeight?: number;
     textAlign?: "left" | "center" | "right";
     fontFamily?: string;
@@ -163,7 +178,16 @@ declare module "cppsh" {
     children?: JSX.Children;
   }
 
+  export type EllipsizeMode = "tail" | "middle" | "start" | "clip";
+
   export interface TextProps extends CommonEvents {
+    style?: StyleProp;
+    numberOfLines?: number;
+    ellipsizeMode?: EllipsizeMode;
+    children?: JSX.Children;
+  }
+
+  export interface SpanProps {
     style?: StyleProp;
     children?: JSX.Children;
   }
@@ -234,6 +258,7 @@ declare module "cppsh" {
 
   export function View(props: ViewProps): JSX.Element;
   export function Text(props: TextProps): JSX.Element;
+  export function Span(props: SpanProps): JSX.Element;
   export function Scroll(props: ScrollProps): JSX.Element;
   export function Input(props: InputProps): JSX.Element;
   export function Image(props: ImageProps): JSX.Element;

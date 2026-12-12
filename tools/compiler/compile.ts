@@ -7,6 +7,7 @@ import path from "node:path";
 const HOST_PRIMITIVES: Record<string, string> = {
   View: "view",
   Text: "text",
+  Span: "text",
   Scroll: "scroll",
   Input: "input",
   Image: "image",

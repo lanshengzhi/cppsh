@@ -64,10 +64,29 @@ enum class FontWeight : uint16_t {
   Bold = 700,
 };
 
+enum class FontStyle : uint8_t {
+  Normal = 0,
+  Italic = 1,
+};
+
+enum class TextDecorationLine : uint8_t {
+  None = 0,
+  Underline = 1,
+  LineThrough = 2,
+  UnderlineLineThrough = 3,
+};
+
 enum class TextAlign : uint8_t {
   Left = 0,
   Center = 1,
   Right = 2,
+};
+
+enum class EllipsizeMode : uint8_t {
+  Tail = 0,
+  Middle = 1,
+  Start = 2,
+  Clip = 3,
 };
 
 struct Dimension {
@@ -91,8 +110,12 @@ struct Dimension {
 
 struct TextStyle {
   Color color = Color::black();
+  Color background_color = Color::transparent();
   Points font_size = 16.0f;
   FontWeight font_weight = FontWeight::Normal;
+  FontStyle font_style = FontStyle::Normal;
+  TextDecorationLine text_decoration_line = TextDecorationLine::None;
+  Points letter_spacing = 0.0f;
   std::optional<Points> line_height;
   TextAlign text_align = TextAlign::Left;
   std::string font_family;
@@ -101,16 +124,57 @@ struct TextStyle {
 
   [[nodiscard]] bool metrics_equal(const TextStyle& other) const noexcept {
     return font_size == other.font_size && font_weight == other.font_weight &&
+           font_style == other.font_style && letter_spacing == other.letter_spacing &&
            line_height == other.line_height && text_align == other.text_align &&
            font_family == other.font_family;
   }
 };
 
+struct BorderWidths {
+  Points top = 0.0f;
+  Points right = 0.0f;
+  Points bottom = 0.0f;
+  Points left = 0.0f;
+
+  constexpr bool operator==(const BorderWidths&) const = default;
+  [[nodiscard]] constexpr bool any() const noexcept {
+    return top > 0.0f || right > 0.0f || bottom > 0.0f || left > 0.0f;
+  }
+  static constexpr BorderWidths all(Points w) noexcept { return {w, w, w, w}; }
+};
+
+struct BorderColors {
+  Color top = Color::transparent();
+  Color right = Color::transparent();
+  Color bottom = Color::transparent();
+  Color left = Color::transparent();
+
+  constexpr bool operator==(const BorderColors&) const = default;
+  [[nodiscard]] constexpr bool any_visible() const noexcept {
+    return !top.is_transparent() || !right.is_transparent() || !bottom.is_transparent() ||
+           !left.is_transparent();
+  }
+  static constexpr BorderColors all(Color c) noexcept { return {c, c, c, c}; }
+};
+
+struct BorderRadii {
+  Points top_left = 0.0f;
+  Points top_right = 0.0f;
+  Points bottom_right = 0.0f;
+  Points bottom_left = 0.0f;
+
+  constexpr bool operator==(const BorderRadii&) const = default;
+  [[nodiscard]] constexpr bool any() const noexcept {
+    return top_left > 0.0f || top_right > 0.0f || bottom_right > 0.0f || bottom_left > 0.0f;
+  }
+  static constexpr BorderRadii all(Points r) noexcept { return {r, r, r, r}; }
+};
+
 struct ViewStyle {
   Color background_color = Color::transparent();
-  Points border_radius = 0.0f;
-  Points border_width = 0.0f;
-  Color border_color = Color::transparent();
+  BorderRadii border_radii;
+  BorderWidths border_widths;
+  BorderColors border_colors;
   float opacity = 1.0f;
   Overflow overflow = Overflow::Visible;
   std::optional<BoxShadow> box_shadow;
@@ -154,10 +218,14 @@ struct Style {
   // Visual
   ViewStyle view;
 
-  // Text (optional overrides; inherited from parent <Text> when unset)
+  // Text (optional overrides; inherited from parent <Text>/<Span> when unset)
   std::optional<Color> color;
+  std::optional<Color> inline_background_color;
   std::optional<Points> font_size;
   std::optional<FontWeight> font_weight;
+  std::optional<FontStyle> font_style;
+  std::optional<TextDecorationLine> text_decoration_line;
+  std::optional<Points> letter_spacing;
   std::optional<Points> line_height;
   std::optional<TextAlign> text_align;
   std::optional<std::string> font_family;
@@ -173,11 +241,12 @@ struct Style {
            row_gap == o.row_gap && column_gap == o.column_gap && width == o.width &&
            height == o.height && min_width == o.min_width && max_width == o.max_width &&
            min_height == o.min_height && max_height == o.max_height && padding == o.padding &&
-           margin == o.margin && view.border_width == o.view.border_width;
+           margin == o.margin && view.border_widths == o.view.border_widths;
   }
 
   [[nodiscard]] bool text_metrics_equal(const Style& o) const noexcept {
     return font_size == o.font_size && font_weight == o.font_weight &&
+           font_style == o.font_style && letter_spacing == o.letter_spacing &&
            line_height == o.line_height && text_align == o.text_align &&
            font_family == o.font_family;
   }

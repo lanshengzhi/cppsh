@@ -54,6 +54,7 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
   };
   export_host("View", Tag::View);
   export_host("Text", Tag::Text);
+  export_host("Span", Tag::Text);
   export_host("Scroll", Tag::Scroll);
   export_host("Input", Tag::Input);
   export_host("Image", Tag::Image);
@@ -157,6 +158,7 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
                             "scaleFactor",
                             "View",
                             "Text",
+                            "Span",
                             "Scroll",
                             "Input",
                             "Image",
