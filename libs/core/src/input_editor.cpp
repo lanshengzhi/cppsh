@@ -445,7 +445,12 @@ InputEditResult InputEditor::handle_key_down(const KeyEvent& ev,
       return res;
     }
     if (ch == 'c') {
-      if (has_selection() && !props.secure_text_entry) {
+      if (!has_selection()) {
+        // Do not swallow Ctrl+C when the input has no active selection so <Text>/<Selectable> copy works.
+        res.handled = false;
+        return res;
+      }
+      if (!props.secure_text_entry) {
         auto [a, b] = selection_range();
         res.clipboard_write = text_.substr(a, b - a);
       }

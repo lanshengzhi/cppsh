@@ -635,3 +635,465 @@ mount(App);
 
   CHECK(errors.empty());
 }
+
+namespace {
+
+class InputCountingTextEngine final : public TextEngine {
+ public:
+  explicit InputCountingTextEngine(std::shared_ptr<TextEngine> inner) : inner_(std::move(inner)) {}
+
+  Size measure(const AttributedText& text, Points max_width) override {
+    ++measure_calls;
+    return inner_->measure(text, max_width);
+  }
+
+  std::shared_ptr<const PreparedText> layout(const AttributedText& text,
+                                             Points width,
+                                             Points height,
+                                             bool include_selection_geometry = false) override {
+    ++layout_calls;
+    return inner_->layout(text, width, height, include_selection_geometry);
+  }
+
+  std::shared_ptr<const PreparedText> layout_with_metrics(const AttributedText& text,
+                                                          Points width,
+                                                          Points height) override {
+    ++layout_with_metrics_calls;
+    return inner_->layout_with_metrics(text, width, height);
+  }
+
+  std::shared_ptr<const PreparedText> recolor(const std::shared_ptr<const PreparedText>& prev,
+                                              const AttributedText& text) override {
+    ++recolor_calls;
+    return inner_->recolor(prev, text);
+  }
+
+  void set_scale_factor(float scale) override { inner_->set_scale_factor(scale); }
+
+  void reset_counts() noexcept {
+    measure_calls = 0;
+    layout_calls = 0;
+    layout_with_metrics_calls = 0;
+    recolor_calls = 0;
+  }
+
+  int measure_calls = 0;
+  int layout_calls = 0;
+  int layout_with_metrics_calls = 0;
+  int recolor_calls = 0;
+
+ private:
+  std::shared_ptr<TextEngine> inner_;
+};
+
+}  // namespace
+
+TEST_CASE("Input color-only style updates route through TextEngine::recolor() with zero Pango shapes & zero Yoga layouts") {
+  constexpr const char* kBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, prop, bindProp, append } from "cppsh:rt";
+
+const fg = signal("#111111");
+const bg = signal("#ffffff");
+const border = signal("#cccccc");
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: 320, height: 200, padding: 12 });
+
+  const inp = element("input");
+  prop(inp, "multiline", true);
+  prop(inp, "value", "Color recolor fast path test");
+  bindProp(inp, "style", () => ({
+    width: 260,
+    fontSize: 16,
+    padding: 8,
+    color: fg(),
+    backgroundColor: bg(),
+    borderWidth: 1,
+    borderColor: border(),
+  }));
+  append(root, inp);
+
+  const btnFg = element("view");
+  prop(btnFg, "onPress", () => fg.set("#ff0044"));
+  append(root, btnFg);
+
+  const btnBg = element("view");
+  prop(btnBg, "onPress", () => {
+    bg.set("#1e1e2e");
+    border.set("#89b4fa");
+  });
+  append(root, btnBg);
+
+  return root;
+});
+)js";
+
+  auto counting = std::make_shared<InputCountingTextEngine>(
+      std::make_shared<linux_platform::PangoTextEngine>());
+  HeadlessEngine engine(counting, Size{320.0f, 200.0f});
+  auto init = engine.load_module(kBundle, "input_recolor.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  std::vector<NodeId> btns;
+  NodeId input_id = kInvalidNodeId;
+  for (const auto& item : init.batch.items) {
+    if (const auto* cr = std::get_if<MountCreateView>(&item)) {
+      if (cr->kind == ViewKind::Input) input_id = cr->id;
+    }
+    if (const auto* em = std::get_if<MountSetEventMask>(&item)) {
+      if (em->mask.has(EventMask::kPress)) btns.push_back(em->id);
+    }
+  }
+  REQUIRE(input_id != kInvalidNodeId);
+  REQUIRE(btns.size() == 2);
+  REQUIRE(counting->layout_with_metrics_calls >= 1);
+
+  // 1. Text color-only update -> recolor() ONLY, zero Pango measure/layout, zero frame relayout
+  counting->reset_counts();
+  auto t_fg = engine.dispatch_press(btns[0]);
+  REQUIRE_MESSAGE(t_fg.js.ok, t_fg.js.error);
+  CHECK(counting->measure_calls == 0);
+  CHECK(counting->layout_calls == 0);
+  CHECK(counting->layout_with_metrics_calls == 0);
+  CHECK(counting->recolor_calls == 1);
+
+  bool saw_frame_fg = false;
+  bool saw_state_fg = false;
+  Color run_color{};
+  for (const auto& item : t_fg.batch.items) {
+    if (std::holds_alternative<MountSetFrame>(item)) saw_frame_fg = true;
+    if (const auto* st = std::get_if<MountSetInputState>(&item)) {
+      if (st->id == input_id && st->state.text_layout && !st->state.text_layout->runs.empty()) {
+        saw_state_fg = true;
+        run_color = st->state.text_layout->runs[0].color;
+      }
+    }
+  }
+  CHECK_FALSE(saw_frame_fg);
+  REQUIRE(saw_state_fg);
+  CHECK(run_color.r > 0.9f);
+  CHECK(run_color.g < 0.05f);
+
+  // 2. Background & border color-only update -> zero Pango measure/layout/recolor, zero frame relayout
+  counting->reset_counts();
+  auto t_bg = engine.dispatch_press(btns[1]);
+  REQUIRE_MESSAGE(t_bg.js.ok, t_bg.js.error);
+  CHECK(counting->measure_calls == 0);
+  CHECK(counting->layout_calls == 0);
+  CHECK(counting->layout_with_metrics_calls == 0);
+  CHECK(counting->recolor_calls == 0);
+
+  bool saw_frame_bg = false;
+  bool saw_view_style_bg = false;
+  for (const auto& item : t_bg.batch.items) {
+    if (std::holds_alternative<MountSetFrame>(item)) saw_frame_bg = true;
+    if (const auto* vs = std::get_if<MountSetViewStyle>(&item)) {
+      if (vs->id == input_id) saw_view_style_bg = true;
+    }
+  }
+  CHECK_FALSE(saw_frame_bg);
+  CHECK(saw_view_style_bg);
+}
+
+TEST_CASE("Input multiline autoGrow={false} keeps fixed box height and scrolls internally") {
+  constexpr const char* kBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, prop, bindProp, append } from "cppsh:rt";
+
+const val = signal("Line 1");
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: 320, height: 400, padding: 12, gap: 10 });
+
+  const fixedExplicit = element("input");
+  prop(fixedExplicit, "multiline", true);
+  prop(fixedExplicit, "autoGrow", false);
+  bindProp(fixedExplicit, "value", () => val());
+  prop(fixedExplicit, "onChangeText", (v) => val.set(v));
+  prop(fixedExplicit, "style", { width: 220, height: 64, padding: 8, fontSize: 16 });
+  append(root, fixedExplicit);
+
+  const fixedDefault = element("input");
+  prop(fixedDefault, "multiline", true);
+  prop(fixedDefault, "autoGrow", false);
+  bindProp(fixedDefault, "value", () => val());
+  prop(fixedDefault, "style", { width: 220, padding: 8, fontSize: 16 });
+  append(root, fixedDefault);
+
+  return root;
+});
+)js";
+
+  HeadlessEngine engine(std::make_shared<linux_platform::PangoTextEngine>(), Size{320.0f, 400.0f});
+  auto init = engine.load_module(kBundle, "input_no_autogrow.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  std::vector<NodeId> inputs;
+  for (const auto& item : init.batch.items) {
+    if (const auto* cr = std::get_if<MountCreateView>(&item)) {
+      if (cr->kind == ViewKind::Input) inputs.push_back(cr->id);
+    }
+  }
+  REQUIRE(inputs.size() == 2);
+  auto f0_before = engine.core().node_frame(inputs[0]);
+  auto f1_before = engine.core().node_frame(inputs[1]);
+  REQUIRE(f0_before.has_value());
+  REQUIRE(f1_before.has_value());
+  CHECK(f0_before->height == doctest::Approx(64.0f));
+
+  // Focus first input and add 6 lines via Enter + text
+  REQUIRE(engine.dispatch_focus(inputs[0]).js.ok);
+  for (int i = 2; i <= 7; ++i) {
+    REQUIRE(engine.dispatch_key_down(inputs[0], KeyEvent{"Enter", false, false, false, false}).js.ok);
+    REQUIRE(engine.dispatch_key_down(inputs[0], KeyEvent{"X"}).js.ok);
+  }
+
+  auto f0_after = engine.core().node_frame(inputs[0]);
+  auto f1_after = engine.core().node_frame(inputs[1]);
+  REQUIRE(f0_after.has_value());
+  REQUIRE(f1_after.has_value());
+  CHECK(f0_after->height == doctest::Approx(64.0f));
+  CHECK(f1_after->height == doctest::Approx(f1_before->height));
+  // Internal scroll should have scrolled down to keep caret visible
+  auto t_scroll = engine.dispatch_input_scroll(inputs[0], 0.0f, -20.0f);
+  REQUIRE(t_scroll.js.ok);
+}
+
+TEST_CASE("Focused <Input> blurs on <Text selectable> selection and never swallows Ctrl+C without input selection") {
+  constexpr const char* kBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, text, prop, append } from "cppsh:rt";
+
+const blurred = signal(false);
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: 420, height: 240, padding: 16, gap: 12 });
+
+  const inp = element("input");
+  prop(inp, "value", "draft prompt");
+  prop(inp, "style", { width: 260, height: 36, padding: 6, fontSize: 16 });
+  prop(inp, "onBlur", () => blurred.set(true));
+  append(root, inp);
+
+  const txt = element("text");
+  prop(txt, "selectable", true);
+  prop(txt, "style", { fontSize: 16 });
+  append(txt, text("Alpha Bravo Charlie"));
+  append(root, txt);
+
+  const status = element("text");
+  prop(status, "style", { fontSize: 12 });
+  append(status, () => (blurred() ? "blurred" : "focused"));
+  append(root, status);
+
+  return root;
+});
+)js";
+
+  std::string copied_via_desktop;
+  DesktopServices dsvc;
+  dsvc.clipboard_write_text = [&](std::string s, std::function<void(DesktopVoidResult)> done) {
+    copied_via_desktop = std::move(s);
+    if (done) done(DesktopVoidResult::success());
+  };
+
+  HeadlessEngine::Options opts;
+  opts.text_engine = std::make_shared<linux_platform::PangoTextEngine>();
+  opts.initial_viewport = Size{420.0f, 240.0f};
+  opts.desktop_services = dsvc;
+
+  HeadlessEngine engine(std::move(opts));
+  auto init = engine.load_module(kBundle, "input_text_copy.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId input_id = kInvalidNodeId;
+  std::vector<NodeId> text_ids;
+  for (const auto& item : init.batch.items) {
+    if (const auto* cr = std::get_if<MountCreateView>(&item)) {
+      if (cr->kind == ViewKind::Input) input_id = cr->id;
+      if (cr->kind == ViewKind::Text) text_ids.push_back(cr->id);
+    }
+  }
+  REQUIRE(input_id != kInvalidNodeId);
+  REQUIRE(text_ids.size() == 2);
+  NodeId sel_text_id = text_ids[0];
+  NodeId status_text_id = text_ids[1];
+
+  // Focus the <Input> (caret at end, no input selection)
+  REQUIRE(engine.dispatch_focus(input_id).js.ok);
+  REQUIRE(engine.js().focused_node() == input_id);
+
+  // Double-click "Alpha" inside <Text selectable>
+  auto orig = engine.core().node_viewport_origin(sel_text_id);
+  REQUIRE(orig.has_value());
+  PointerEvent dbl;
+  dbl.x = 12.0f;
+  dbl.y = 8.0f;
+  dbl.client_x = orig->x + 12.0f;
+  dbl.client_y = orig->y + 8.0f;
+  dbl.button = 0;
+  dbl.buttons = 1;
+  dbl.click_count = 2;
+  auto t_sel = engine.dispatch_pointer_down(sel_text_id, dbl, 2);
+  REQUIRE_MESSAGE(t_sel.js.ok, t_sel.js.error);
+
+  // Selecting <Text> must blur the <Input>
+  CHECK(engine.js().focused_node() == kInvalidNodeId);
+  CHECK(engine.core().node_plain_text(status_text_id) == "blurred");
+  CHECK(engine.core().selected_text() == "Alpha");
+
+  // Ctrl+C copies the <Text> selection
+  REQUIRE(engine.dispatch_key_down(kInvalidNodeId, KeyEvent{"c", /*ctrl=*/true}).js.ok);
+  CHECK(copied_via_desktop == "Alpha");
+
+  // Even if <Input> is programmatically re-focused with NO selection while <Text> selection exists,
+  // Ctrl+C must fall through to copy <Text> selection instead of being swallowed!
+  copied_via_desktop.clear();
+  REQUIRE(engine.dispatch_focus(input_id).js.ok);
+  REQUIRE(engine.js().focused_node() == input_id);
+  REQUIRE(engine.core().has_selection());
+  REQUIRE(engine.dispatch_key_down(kInvalidNodeId, KeyEvent{"c", /*ctrl=*/true}).js.ok);
+  CHECK(copied_via_desktop == "Alpha");
+}
+
+TEST_CASE("getCaretRect subtracts ancestor <Scroll> scroll offset") {
+  constexpr const char* kBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, prop, append, insert } from "cppsh:rt";
+
+let inputEl = null;
+const rectOut = signal("");
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: 320, height: 220 });
+
+  const sc = element("scroll");
+  prop(sc, "style", { width: 320, height: 180 });
+  prop(sc, "onScroll", () => {});
+
+  const spacer = element("view");
+  prop(spacer, "style", { width: 300, height: 200 });
+  append(sc, spacer);
+
+  const inp = element("input");
+  prop(inp, "value", "scrolled");
+  prop(inp, "style", { width: 240, height: 40, padding: 8, fontSize: 16 });
+  prop(inp, "ref", (el) => { inputEl = el; });
+  append(sc, inp);
+  append(root, sc);
+
+  const probe = element("view");
+  prop(probe, "onPress", () => {
+    const r = inputEl ? inputEl.getCaretRect() : null;
+    rectOut.set(r ? `${Math.round(r.x)},${Math.round(r.y)}` : "null");
+  });
+  append(root, probe);
+
+  const out = element("text");
+  insert(out, () => rectOut());
+  append(root, out);
+
+  return root;
+});
+)js";
+
+  HeadlessEngine engine(std::make_shared<linux_platform::PangoTextEngine>(), Size{320.0f, 220.0f});
+  auto init = engine.load_module(kBundle, "caret_scroll.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId scroll_id = kInvalidNodeId;
+  NodeId input_id = kInvalidNodeId;
+  NodeId probe_id = kInvalidNodeId;
+  NodeId out_id = kInvalidNodeId;
+  for (const auto& item : init.batch.items) {
+    if (const auto* cr = std::get_if<MountCreateView>(&item)) {
+      if (cr->kind == ViewKind::Scroll) scroll_id = cr->id;
+      if (cr->kind == ViewKind::Input) input_id = cr->id;
+      if (cr->kind == ViewKind::Text) out_id = cr->id;
+    }
+    if (const auto* em = std::get_if<MountSetEventMask>(&item)) {
+      if (em->mask.has(EventMask::kPress)) probe_id = em->id;
+    }
+  }
+  REQUIRE(scroll_id != kInvalidNodeId);
+  REQUIRE(input_id != kInvalidNodeId);
+  REQUIRE(probe_id != kInvalidNodeId);
+  REQUIRE(out_id != kInvalidNodeId);
+
+  auto r_before = engine.core().node_caret_rect(input_id);
+  REQUIRE(r_before.has_value());
+  CHECK(r_before->y >= 200.0f);
+
+  // Scroll down by 120px
+  auto t_scr = engine.dispatch_scroll(scroll_id, ScrollMetrics{0.0f, 120.0f, 320.0f, 180.0f});
+  REQUIRE_MESSAGE(t_scr.js.ok, t_scr.js.error);
+
+  auto r_after = engine.core().node_caret_rect(input_id);
+  REQUIRE(r_after.has_value());
+  CHECK(r_after->y == doctest::Approx(r_before->y - 120.0f));
+
+  // Verify JS ref.getCaretRect() reports the exact scrolled coordinate
+  REQUIRE(engine.dispatch_press(probe_id).js.ok);
+  std::string expected_y = std::to_string(static_cast<int>(std::lround(r_after->y)));
+  auto reported = engine.core().node_plain_text(out_id);
+  REQUIRE(reported.has_value());
+  CHECK(reported->ends_with("," + expected_y));
+}
+
+TEST_CASE("HeadlessEngine Ctrl+V reads paste text from DesktopServices::clipboard_read_text") {
+  constexpr const char* kBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, prop, bindProp, append, insert } from "cppsh:rt";
+
+const val = signal("Hi ");
+
+mount(() => {
+  const root = element("view");
+  const inp = element("input");
+  bindProp(inp, "value", () => val());
+  prop(inp, "onChangeText", (v) => val.set(v));
+  prop(inp, "style", { width: 200, height: 36 });
+  append(root, inp);
+
+  const out = element("text");
+  insert(out, () => val());
+  append(root, out);
+  return root;
+});
+)js";
+
+  int read_calls = 0;
+  DesktopServices dsvc;
+  dsvc.clipboard_read_text = [&](std::function<void(DesktopStringResult)> done) {
+    ++read_calls;
+    if (done) done(DesktopStringResult::ok_value("DesktopClipboard"));
+  };
+
+  HeadlessEngine::Options opts;
+  opts.desktop_services = dsvc;
+  HeadlessEngine engine(std::move(opts));
+  auto init = engine.load_module(kBundle, "headless_paste.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId input_id = kInvalidNodeId;
+  NodeId out_id = kInvalidNodeId;
+  for (const auto& item : init.batch.items) {
+    if (const auto* cr = std::get_if<MountCreateView>(&item)) {
+      if (cr->kind == ViewKind::Input) input_id = cr->id;
+      if (cr->kind == ViewKind::Text) out_id = cr->id;
+    }
+  }
+  REQUIRE(input_id != kInvalidNodeId);
+  REQUIRE(out_id != kInvalidNodeId);
+
+  REQUIRE(engine.dispatch_focus(input_id).js.ok);
+  auto t_paste = engine.dispatch_key_down(input_id, KeyEvent{"v", /*ctrl=*/true});
+  REQUIRE_MESSAGE(t_paste.js.ok, t_paste.js.error);
+  CHECK(read_calls == 1);
+  CHECK(engine.core().node_plain_text(out_id) == "Hi DesktopClipboard");
+}

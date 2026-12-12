@@ -87,31 +87,6 @@ bool parse_window_action_name(std::string_view name, WindowAction& out) noexcept
   return false;
 }
 
-bool extract_binary_bytes(JSContext* ctx, JSValueConst val, std::vector<uint8_t>& out) {
-  size_t ab_size = 0;
-  if (uint8_t* ptr = JS_GetArrayBuffer(ctx, &ab_size, val)) {
-    out.assign(ptr, ptr + ab_size);
-    return true;
-  }
-  size_t byte_offset = 0;
-  size_t byte_length = 0;
-  size_t bpe = 0;
-  JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &byte_offset, &byte_length, &bpe);
-  if (!JS_IsException(ab)) {
-    uint8_t* ptr = JS_GetArrayBuffer(ctx, &ab_size, ab);
-    bool ok = false;
-    if (ptr && byte_offset + byte_length <= ab_size) {
-      out.assign(ptr + byte_offset, ptr + byte_offset + byte_length);
-      ok = true;
-    }
-    JS_FreeValue(ctx, ab);
-    return ok;
-  }
-  // Clear pending TypeError from JS_GetTypedArrayBuffer when val is not a typed array.
-  JS_FreeValue(ctx, JS_GetException(ctx));
-  return false;
-}
-
 }  // namespace
 
 void JsRuntime::Impl::settle_desktop_promise_internal(uint64_t promise_id,
@@ -218,10 +193,10 @@ JSValue JsRuntime::Impl::js_clipboard_write_image(JSContext* ctx,
   }
 
   ClipboardImage img;
-  bool got_bytes = extract_binary_bytes(ctx, argv[0], img.bytes);
+  bool got_bytes = detail::copy_js_buffer_bytes(ctx, argv[0], img.bytes);
   if (!got_bytes && JS_IsObject(argv[0])) {
     JSValue data_v = JS_GetPropertyStr(ctx, argv[0], "data");
-    got_bytes = extract_binary_bytes(ctx, data_v, img.bytes);
+    got_bytes = detail::copy_js_buffer_bytes(ctx, data_v, img.bytes);
     JS_FreeValue(ctx, data_v);
 
     JSValue mime_v = JS_GetPropertyStr(ctx, argv[0], "mimeType");

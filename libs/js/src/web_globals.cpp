@@ -171,97 +171,6 @@ void text_decoder_finalizer(JSRuntime* /*rt*/, JSValue val) {
   delete st;
 }
 
-struct BufferViewSlice {
-  const uint8_t* data = nullptr;
-  size_t length = 0;
-  JSValue owner_ab = JS_UNDEFINED;
-  bool ok = true;
-};
-
-BufferViewSlice extract_buffer_source(JSContext* ctx, JSValueConst input) {
-  BufferViewSlice out;
-  if (JS_IsUndefined(input)) return out;
-
-  if (JS_IsArrayBuffer(input)) {
-    size_t sz = 0;
-    uint8_t* p = JS_GetArrayBuffer(ctx, &sz, input);
-    if (!p && sz == 0) {
-      JSValue exc = JS_GetException(ctx);
-      if (!JS_IsNull(exc) && !JS_IsUndefined(exc)) {
-        JS_Throw(ctx, exc);
-        out.ok = false;
-        return out;
-      }
-      JS_FreeValue(ctx, exc);
-    }
-    out.data = p;
-    out.length = sz;
-    return out;
-  }
-
-  if (JS_GetTypedArrayType(input) >= 0) {
-    size_t byte_offset = 0;
-    size_t byte_length = 0;
-    size_t bpe = 0;
-    JSValue ab = JS_GetTypedArrayBuffer(ctx, input, &byte_offset, &byte_length, &bpe);
-    if (JS_IsException(ab)) {
-      out.ok = false;
-      return out;
-    }
-    size_t ab_size = 0;
-    uint8_t* p = JS_GetArrayBuffer(ctx, &ab_size, ab);
-    if ((!p && byte_length > 0) || byte_offset + byte_length > ab_size) {
-      JS_FreeValue(ctx, ab);
-      JS_ThrowTypeError(ctx, "TextDecoder: detached or invalid ArrayBufferView");
-      out.ok = false;
-      return out;
-    }
-    out.owner_ab = ab;
-    out.data = p ? (p + byte_offset) : nullptr;
-    out.length = byte_length;
-    return out;
-  }
-
-  if (JS_IsDataView(input)) {
-    JSValue ab = JS_GetPropertyStr(ctx, input, "buffer");
-    if (JS_IsException(ab)) {
-      out.ok = false;
-      return out;
-    }
-    JSValue off_v = JS_GetPropertyStr(ctx, input, "byteOffset");
-    JSValue len_v = JS_GetPropertyStr(ctx, input, "byteLength");
-    int64_t offset = 0;
-    int64_t byte_length = 0;
-    bool err = JS_IsException(off_v) || JS_IsException(len_v) ||
-               JS_ToInt64(ctx, &offset, off_v) < 0 ||
-               JS_ToInt64(ctx, &byte_length, len_v) < 0;
-    JS_FreeValue(ctx, off_v);
-    JS_FreeValue(ctx, len_v);
-    if (err || offset < 0 || byte_length < 0) {
-      JS_FreeValue(ctx, ab);
-      out.ok = false;
-      return out;
-    }
-    size_t ab_size = 0;
-    uint8_t* p = JS_GetArrayBuffer(ctx, &ab_size, ab);
-    if ((!p && byte_length > 0) ||
-        static_cast<size_t>(offset) + static_cast<size_t>(byte_length) > ab_size) {
-      JS_FreeValue(ctx, ab);
-      JS_ThrowTypeError(ctx, "TextDecoder: detached or invalid DataView");
-      out.ok = false;
-      return out;
-    }
-    out.owner_ab = ab;
-    out.data = p ? (p + static_cast<size_t>(offset)) : nullptr;
-    out.length = static_cast<size_t>(byte_length);
-    return out;
-  }
-
-  JS_ThrowTypeError(ctx, "TextDecoder.decode expects an ArrayBuffer or ArrayBufferView");
-  out.ok = false;
-  return out;
-}
-
 // ============================================================================
 // URL & URLSearchParams core data & parser
 // ============================================================================
@@ -1180,10 +1089,13 @@ struct JsRuntime::Impl::WebGlobalsState {
     }
     st->do_not_flush = stream;
 
-    BufferViewSlice view;
+    detail::JsBufferView view;
     if (argc >= 1 && !JS_IsUndefined(argv[0])) {
-      view = extract_buffer_source(ctx, argv[0]);
-      if (!view.ok) return JS_EXCEPTION;
+      view = detail::extract_js_buffer_view(ctx, argv[0]);
+      if (view.status == detail::JsBufferResult::Exception) return JS_EXCEPTION;
+      if (view.status == detail::JsBufferResult::NotBuffer) {
+        return JS_ThrowTypeError(ctx, "TextDecoder.decode expects an ArrayBuffer or ArrayBufferView");
+      }
     }
 
     std::vector<uint16_t> out;
@@ -1225,7 +1137,6 @@ struct JsRuntime::Impl::WebGlobalsState {
         } else {
           if (st->fatal) {
             st->reset_stream();
-            JS_FreeValue(ctx, view.owner_ab);
             return JS_ThrowTypeError(ctx, "TextDecoder: invalid UTF-8 byte sequence");
           }
           emit_cp(0xFFFDu);
@@ -1240,7 +1151,6 @@ struct JsRuntime::Impl::WebGlobalsState {
           --i;
           if (st->fatal) {
             st->reset_stream();
-            JS_FreeValue(ctx, view.owner_ab);
             return JS_ThrowTypeError(ctx, "TextDecoder: invalid UTF-8 byte sequence");
           }
           emit_cp(0xFFFDu);
@@ -1259,8 +1169,6 @@ struct JsRuntime::Impl::WebGlobalsState {
         }
       }
     }
-
-    JS_FreeValue(ctx, view.owner_ab);
 
     if (!stream) {
       if (st->bytes_needed != 0) {

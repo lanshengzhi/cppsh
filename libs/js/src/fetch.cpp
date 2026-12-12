@@ -88,6 +88,7 @@ struct JsRuntime::Impl::FetchState {
     struct PendingRead {
       uint32_t resolve_h = 0;
       uint32_t reject_h = 0;
+      std::shared_ptr<bool> auto_release_flag;  // Non-null for `for await` async iterator reads
     };
 
     uint64_t fetch_id = 0;
@@ -162,7 +163,7 @@ struct JsRuntime::Impl::FetchState {
 
   struct ReaderObj {
     std::shared_ptr<StreamState> stream;
-    bool released = false;
+    std::shared_ptr<bool> released = std::make_shared<bool>(false);
     JSValue cached_closed = JS_UNDEFINED;
   };
 
@@ -356,6 +357,10 @@ struct JsRuntime::Impl::FetchState {
     auto reads = std::move(st->pending_reads);
     st->pending_reads.clear();
     for (auto& pr : reads) {
+      if (pr.auto_release_flag && !(*pr.auto_release_flag)) {
+        *pr.auto_release_flag = true;
+        st->reader_locked = false;
+      }
       JSValue arg = JS_DupValue(ctx, reason);
       JSValue r = JS_Call(ctx, self->get_retained(pr.reject_h), JS_UNDEFINED, 1, &arg);
       JS_FreeValue(ctx, arg);
@@ -410,6 +415,10 @@ struct JsRuntime::Impl::FetchState {
     auto reads = std::move(st->pending_reads);
     st->pending_reads.clear();
     for (auto& pr : reads) {
+      if (pr.auto_release_flag && !(*pr.auto_release_flag)) {
+        *pr.auto_release_flag = true;
+        st->reader_locked = false;
+      }
       JSValue res_obj = make_read_result(ctx, true, JS_UNDEFINED);
       JSValue r = JS_Call(ctx, self->get_retained(pr.resolve_h), JS_UNDEFINED, 1, &res_obj);
       JS_FreeValue(ctx, r);
@@ -630,7 +639,7 @@ struct JsRuntime::Impl::FetchState {
                                     JSValueConst*,
                                     int,
                                     JSValue* data) {
-    return js_reader_read(ctx, data[0], 0, nullptr);
+    return read_from_reader(ctx, data[0], /*auto_release_on_end=*/true);
   }
 
   static JSValue js_async_iter_return(JSContext* ctx,
@@ -640,11 +649,11 @@ struct JsRuntime::Impl::FetchState {
                                       int,
                                       JSValue* data) {
     auto* reader = get_reader(ctx, data[0]);
-    if (reader && !reader->released) {
+    if (reader && !(*reader->released)) {
       auto* self = JsRuntime::Impl::from_ctx(ctx);
       reader->stream->chunks.clear();
       close_stream_cleanly(self, reader->stream, /*cancel_transport=*/true);
-      reader->released = true;
+      *reader->released = true;
       reader->stream->reader_locked = false;
     }
     JSValue done_obj = make_read_result(ctx, true, JS_UNDEFINED);
@@ -688,10 +697,18 @@ struct JsRuntime::Impl::FetchState {
   }
 
   // ---- FetchReader prototype methods/getters ----
-  static JSValue js_reader_read(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+  static JSValue read_from_reader(JSContext* ctx,
+                                  JSValueConst this_val,
+                                  bool auto_release_on_end) {
     auto* reader = get_reader(ctx, this_val);
     if (!reader) return JS_EXCEPTION;
-    if (reader->released) {
+    if (*reader->released) {
+      if (auto_release_on_end) {
+        JSValue res_obj = make_read_result(ctx, true, JS_UNDEFINED);
+        JSValue p = make_resolved_promise(ctx, res_obj);
+        JS_FreeValue(ctx, res_obj);
+        return p;
+      }
       JSValue err = make_type_error(ctx, "Reader lock has been released");
       JSValue p = make_rejected_promise(ctx, err);
       JS_FreeValue(ctx, err);
@@ -712,6 +729,10 @@ struct JsRuntime::Impl::FetchState {
     }
 
     if (st->phase == StreamState::Phase::Closed) {
+      if (auto_release_on_end) {
+        *reader->released = true;
+        st->reader_locked = false;
+      }
       JSValue res_obj = make_read_result(ctx, true, JS_UNDEFINED);
       JSValue p = make_resolved_promise(ctx, res_obj);
       JS_FreeValue(ctx, res_obj);
@@ -719,23 +740,34 @@ struct JsRuntime::Impl::FetchState {
     }
 
     if (st->phase == StreamState::Phase::Errored) {
+      if (auto_release_on_end) {
+        *reader->released = true;
+        st->reader_locked = false;
+      }
       return make_rejected_promise(ctx, self->get_retained(st->error_h));
     }
 
     JSValue resolving[2] = {JS_UNDEFINED, JS_UNDEFINED};
     JSValue p = JS_NewPromiseCapability(ctx, resolving);
     if (JS_IsException(p)) return p;
-    st->pending_reads.push_back(
-        StreamState::PendingRead{self->retain(resolving[0]), self->retain(resolving[1])});
+    st->pending_reads.push_back(StreamState::PendingRead{
+        self->retain(resolving[0]),
+        self->retain(resolving[1]),
+        auto_release_on_end ? reader->released : nullptr,
+    });
     JS_FreeValue(ctx, resolving[0]);
     JS_FreeValue(ctx, resolving[1]);
     return p;
   }
 
+  static JSValue js_reader_read(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
+    return read_from_reader(ctx, this_val, /*auto_release_on_end=*/false);
+  }
+
   static JSValue js_reader_cancel(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     auto* reader = get_reader(ctx, this_val);
     if (!reader) return JS_EXCEPTION;
-    if (reader->released) {
+    if (*reader->released) {
       JSValue err = make_type_error(ctx, "Reader lock has been released");
       JSValue p = make_rejected_promise(ctx, err);
       JS_FreeValue(ctx, err);
@@ -750,13 +782,13 @@ struct JsRuntime::Impl::FetchState {
   static JSValue js_reader_release_lock(JSContext* ctx, JSValueConst this_val, int, JSValueConst*) {
     auto* reader = get_reader(ctx, this_val);
     if (!reader) return JS_EXCEPTION;
-    if (reader->released) return JS_UNDEFINED;
+    if (*reader->released) return JS_UNDEFINED;
     auto& st = reader->stream;
     if (!st->pending_reads.empty()) {
       return JS_ThrowTypeError(ctx, "Cannot release lock while read requests are pending");
     }
     auto* self = JsRuntime::Impl::from_ctx(ctx);
-    reader->released = true;
+    *reader->released = true;
     st->reader_locked = false;
     if (st->reader_closed_reject_h != 0) {
       uint32_t res_h = st->reader_closed_resolve_h;
@@ -781,7 +813,7 @@ struct JsRuntime::Impl::FetchState {
     }
     auto* self = JsRuntime::Impl::from_ctx(ctx);
     auto& st = reader->stream;
-    if (reader->released) {
+    if (*reader->released) {
       JSValue err = make_type_error(ctx, "Reader lock has been released");
       reader->cached_closed = make_rejected_promise(ctx, err);
       JS_FreeValue(ctx, err);

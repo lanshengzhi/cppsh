@@ -25,7 +25,7 @@ JSValue JsRuntime::Impl::js_node_focus(JSContext* ctx,
   if (id == kInvalidNodeId || !self->has_node_tag(id)) {
     return JS_UNDEFINED;
   }
-  self->set_focus_internal(id, /*emit_op=*/true, /*report_errors=*/true);
+  self->focus_with_modal_trap(id, /*emit_op_when_allowed=*/true, /*report_errors=*/true);
   return JS_UNDEFINED;
 }
 
@@ -58,10 +58,10 @@ JSValue JsRuntime::Impl::js_node_get_caret_rect(JSContext* ctx,
   if (!rect.has_value()) return JS_NULL;
 
   JSValue obj = JS_NewObject(ctx);
-  JS_DefinePropertyValueStr(ctx, obj, "x", JS_NewFloat64(ctx, rect->x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, obj, "y", JS_NewFloat64(ctx, rect->y), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, obj, "width", JS_NewFloat64(ctx, rect->width), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, obj, "height", JS_NewFloat64(ctx, rect->height), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.x, JS_NewFloat64(ctx, rect->x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.y, JS_NewFloat64(ctx, rect->y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.width, JS_NewFloat64(ctx, rect->width), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.height, JS_NewFloat64(ctx, rect->height), JS_PROP_C_W_E);
   return obj;
 }
 
@@ -117,6 +117,36 @@ JsEvalResult JsRuntime::Impl::set_focus_internal(NodeId target_id,
     }
   }
   return out;
+}
+
+JsEvalResult JsRuntime::Impl::focus_with_modal_trap(NodeId requested_id,
+                                                    bool emit_op_when_allowed,
+                                                    bool report_errors) {
+  // Trap focus on already-mounted nodes outside the active modal overlay.
+  // Newly constructed (not-yet-attached) nodes calling ref.focus() during
+  // component creation—e.g. a child inside a nested modal overlay about to be
+  // mounted—are allowed through so activate_modal_overlay() can preserve them.
+  if (!modal_overlays.empty() && requested_id != kInvalidNodeId &&
+      is_attached_to_root(requested_id)) {
+    NodeId top_ov = modal_overlays.back().overlay_id;
+    if (!is_descendant_of(requested_id, top_ov)) {
+      // Trap focus inside active modal overlay.
+      NodeId keep = (focused_node != kInvalidNodeId && is_descendant_of(focused_node, top_ov))
+                        ? focused_node
+                        : kInvalidNodeId;
+      if (keep == kInvalidNodeId) {
+        std::vector<NodeId> focusables;
+        collect_focusable_descendants(top_ov, focusables);
+        keep = !focusables.empty() ? focusables.front() : top_ov;
+      }
+      if (keep == focused_node) {
+        ops.push_back(OpSetFocus{keep});
+        return JsEvalResult{true, {}, false};
+      }
+      return set_focus_internal(keep, /*emit_op=*/true, report_errors);
+    }
+  }
+  return set_focus_internal(requested_id, emit_op_when_allowed, report_errors);
 }
 
 bool JsRuntime::Impl::is_overlay_modal(NodeId id) const noexcept {
@@ -392,19 +422,19 @@ JSValue JsRuntime::Impl::js_node_has_pointer_capture(JSContext* ctx,
 
 JSValue JsRuntime::Impl::make_pointer_event_js(NodeId target_id, const PointerEvent& event) {
   JSValue ev = JS_NewObject(ctx);
-  JS_DefinePropertyValueStr(ctx, ev, "x", JS_NewFloat64(ctx, event.x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "y", JS_NewFloat64(ctx, event.y), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "clientX", JS_NewFloat64(ctx, event.client_x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "clientY", JS_NewFloat64(ctx, event.client_y), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "button", JS_NewInt32(ctx, event.button), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "buttons", JS_NewUint32(ctx, event.buttons), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "pointerId", JS_NewInt32(ctx, event.pointer_id), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      ctx, ev, "clickCount", JS_NewInt32(ctx, event.click_count), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "ctrl", JS_NewBool(ctx, event.ctrl ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "shift", JS_NewBool(ctx, event.shift ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "alt", JS_NewBool(ctx, event.alt ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "meta", JS_NewBool(ctx, event.meta ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.x, JS_NewFloat64(ctx, event.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.y, JS_NewFloat64(ctx, event.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.clientX, JS_NewFloat64(ctx, event.client_x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.clientY, JS_NewFloat64(ctx, event.client_y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.button, JS_NewInt32(ctx, event.button), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.buttons, JS_NewUint32(ctx, event.buttons), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.pointerId, JS_NewInt32(ctx, event.pointer_id), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, ev, atoms.clickCount, JS_NewInt32(ctx, event.click_count), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.ctrl, JS_NewBool(ctx, event.ctrl ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.shift, JS_NewBool(ctx, event.shift ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.alt, JS_NewBool(ctx, event.alt ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.meta, JS_NewBool(ctx, event.meta ? 1 : 0), JS_PROP_C_W_E);
 
   JSValue data[2] = {JS_NewUint32(ctx, target_id), JS_NewInt32(ctx, event.pointer_id)};
   JSValue set_fn = JS_NewCFunctionData(
@@ -454,9 +484,9 @@ JSValue JsRuntime::Impl::make_pointer_event_js(NodeId target_id, const PointerEv
   JS_FreeValue(ctx, data[0]);
   JS_FreeValue(ctx, data[1]);
 
-  JS_DefinePropertyValueStr(ctx, ev, "setPointerCapture", set_fn, JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "releasePointerCapture", rel_fn, JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "hasPointerCapture", has_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.setPointerCapture, set_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.releasePointerCapture, rel_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.hasPointerCapture, has_fn, JS_PROP_C_W_E);
   return ev;
 }
 
@@ -1056,29 +1086,8 @@ JsEvalResult JsRuntime::dispatch_hover_out(NodeId node_id) {
 }
 
 JsEvalResult JsRuntime::dispatch_focus(NodeId node_id) {
-  if (!impl_->modal_overlays.empty() && node_id != kInvalidNodeId) {
-    NodeId top_ov = impl_->modal_overlays.back().overlay_id;
-    if (!impl_->is_descendant_of(node_id, top_ov)) {
-      // Trap focus inside active modal overlay.
-      NodeId keep = (impl_->focused_node != kInvalidNodeId &&
-                     impl_->is_descendant_of(impl_->focused_node, top_ov))
-                        ? impl_->focused_node
-                        : kInvalidNodeId;
-      if (keep == kInvalidNodeId) {
-        std::vector<NodeId> focusables;
-        impl_->collect_focusable_descendants(top_ov, focusables);
-        keep = !focusables.empty() ? focusables.front() : top_ov;
-      }
-      if (keep == impl_->focused_node) {
-        impl_->ops.push_back(OpSetFocus{keep});
-        return drain_jobs();
-      }
-      auto res = impl_->set_focus_internal(keep, /*emit_op=*/true, /*report_errors=*/false);
-      if (!res.ok) return res;
-      return drain_jobs();
-    }
-  }
-  auto res = impl_->set_focus_internal(node_id, /*emit_op=*/false, /*report_errors=*/false);
+  auto res = impl_->focus_with_modal_trap(node_id, /*emit_op_when_allowed=*/false,
+                                          /*report_errors=*/false);
   if (!res.ok) return res;
   return drain_jobs();
 }
@@ -1088,6 +1097,15 @@ JsEvalResult JsRuntime::dispatch_blur(NodeId node_id) {
     return JsEvalResult{true, {}, false};
   }
   auto res = impl_->set_focus_internal(kInvalidNodeId, /*emit_op=*/false, /*report_errors=*/false);
+  if (!res.ok) return res;
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::blur_focused() {
+  if (impl_->focused_node == kInvalidNodeId) {
+    return JsEvalResult{true, {}, false};
+  }
+  auto res = impl_->set_focus_internal(kInvalidNodeId, /*emit_op=*/true, /*report_errors=*/false);
   if (!res.ok) return res;
   return drain_jobs();
 }
@@ -1154,20 +1172,20 @@ JsEvalResult JsRuntime::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   if (!JS_IsFunction(impl_->ctx, fn)) return drain_jobs();
 
   JSValue ev = JS_NewObject(impl_->ctx);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, metrics.x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, metrics.y), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(impl_->ctx,
-                            ev,
-                            "viewportWidth",
-                            JS_NewFloat64(impl_->ctx, metrics.viewport_width),
-                            JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(impl_->ctx,
-                            ev,
-                            "viewportHeight",
-                            JS_NewFloat64(impl_->ctx, metrics.viewport_height),
-                            JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.x, JS_NewFloat64(impl_->ctx, metrics.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.y, JS_NewFloat64(impl_->ctx, metrics.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx,
+                         ev,
+                         impl_->atoms.viewportWidth,
+                         JS_NewFloat64(impl_->ctx, metrics.viewport_width),
+                         JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx,
+                         ev,
+                         impl_->atoms.viewportHeight,
+                         JS_NewFloat64(impl_->ctx, metrics.viewport_height),
+                         JS_PROP_C_W_E);
 
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
@@ -1272,15 +1290,15 @@ JsEvalResult JsRuntime::Impl::dispatch_key_event(NodeId node_id,
 
   JSValue target_js = wrap_node(target);
   JSValue ev = JS_NewObject(ctx);
-  JS_DefinePropertyValueStr(
-      ctx, ev, "key", JS_NewStringLen(ctx, key_event.key.data(), key_event.key.size()), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "ctrl", JS_NewBool(ctx, key_event.ctrl ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "shift", JS_NewBool(ctx, key_event.shift ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "alt", JS_NewBool(ctx, key_event.alt ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "meta", JS_NewBool(ctx, key_event.meta ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "repeat", JS_NewBool(ctx, key_event.repeat ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "target", JS_DupValue(ctx, target_js), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "currentTarget", JS_DupValue(ctx, target_js), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, ev, atoms.key, JS_NewStringLen(ctx, key_event.key.data(), key_event.key.size()), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.ctrl, JS_NewBool(ctx, key_event.ctrl ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.shift, JS_NewBool(ctx, key_event.shift ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.alt, JS_NewBool(ctx, key_event.alt ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.meta, JS_NewBool(ctx, key_event.meta ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.repeat, JS_NewBool(ctx, key_event.repeat ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.target, JS_DupValue(ctx, target_js), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.currentTarget, JS_DupValue(ctx, target_js), JS_PROP_C_W_E);
 
   JSValue stop_fn = JS_NewCFunctionData(
       ctx,
@@ -1312,14 +1330,15 @@ JsEvalResult JsRuntime::Impl::dispatch_key_event(NodeId node_id,
       1,
       &state_arr);
 
-  JS_DefinePropertyValueStr(ctx, ev, "stopPropagation", stop_fn, JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(ctx, ev, "preventDefault", prevent_fn, JS_PROP_C_W_E);
-  JSAtom dp_atom = JS_NewAtom(ctx, "defaultPrevented");
-  JS_DefinePropertyGetSet(
-      ctx, ev, dp_atom, dp_getter, JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
-  JS_FreeAtom(ctx, dp_atom);
+  JS_DefinePropertyValue(ctx, ev, atoms.stopPropagation, stop_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, ev, atoms.preventDefault, prevent_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyGetSet(ctx,
+                          ev,
+                          atoms.defaultPrevented,
+                          dp_getter,
+                          JS_UNDEFINED,
+                          JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
 
-  JSAtom cur_target_atom = JS_NewAtom(ctx, "currentTarget");
   JsEvalResult out{true, {}, false};
 
   for (NodeId cur : path) {
@@ -1331,7 +1350,7 @@ JsEvalResult JsRuntime::Impl::dispatch_key_event(NodeId node_id,
 
     JSValue fn_dup = JS_DupValue(ctx, fn);
     JSValue cur_js = (cur == target) ? JS_DupValue(ctx, target_js) : wrap_node(cur);
-    JS_SetProperty(ctx, ev, cur_target_atom, cur_js);
+    JS_SetProperty(ctx, ev, atoms.currentTarget, cur_js);
 
     JSValue res = JS_UNDEFINED;
     graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &ev); });
@@ -1355,7 +1374,6 @@ JsEvalResult JsRuntime::Impl::dispatch_key_event(NodeId node_id,
   JS_FreeValue(ctx, dp_v);
   out.default_prevented = default_prevented;
 
-  JS_FreeAtom(ctx, cur_target_atom);
   JS_FreeValue(ctx, target_js);
   JS_FreeValue(ctx, ev);
   JS_FreeValue(ctx, state_arr);
@@ -1540,20 +1558,20 @@ JsEvalResult JsRuntime::dispatch_context_menu(NodeId node_id, const ContextMenuE
   if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
 
   JSValue ev = JS_NewObject(impl_->ctx);
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, event.x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, event.y), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "clientX", JS_NewFloat64(impl_->ctx, event.client_x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "clientY", JS_NewFloat64(impl_->ctx, event.client_y), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "ctrl", JS_NewBool(impl_->ctx, event.ctrl ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "shift", JS_NewBool(impl_->ctx, event.shift ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "alt", JS_NewBool(impl_->ctx, event.alt ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "meta", JS_NewBool(impl_->ctx, event.meta ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, impl_->atoms.x, JS_NewFloat64(impl_->ctx, event.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, impl_->atoms.y, JS_NewFloat64(impl_->ctx, event.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.clientX, JS_NewFloat64(impl_->ctx, event.client_x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.clientY, JS_NewFloat64(impl_->ctx, event.client_y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.ctrl, JS_NewBool(impl_->ctx, event.ctrl ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.shift, JS_NewBool(impl_->ctx, event.shift ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.alt, JS_NewBool(impl_->ctx, event.alt ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, impl_->atoms.meta, JS_NewBool(impl_->ctx, event.meta ? 1 : 0), JS_PROP_C_W_E);
 
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
@@ -1584,10 +1602,10 @@ JsEvalResult JsRuntime::dispatch_file_drop(NodeId node_id, const FileDropEvent& 
                          i,
                          JS_NewStringLen(impl_->ctx, event.uris[i].data(), event.uris[i].size()));
   }
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "paths", paths, JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "uris", uris, JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, event.x), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, event.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, impl_->atoms.paths, paths, JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, impl_->atoms.uris, uris, JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, impl_->atoms.x, JS_NewFloat64(impl_->ctx, event.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, impl_->atoms.y, JS_NewFloat64(impl_->ctx, event.y), JS_PROP_C_W_E);
 
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });

@@ -47,10 +47,10 @@ struct CppshViewData {
   std::string im_preedit;
   bool im_in_key_press = false;
   std::string im_committed_in_key;
-  bool input_pointer_dragging = false;
   guint caret_blink_id = 0;
   bool caret_visible = true;
   cppsh::linux_platform::InputEventCallbacks input_callbacks;
+  cppsh::linux_platform::ClickTracker click_tracker;
 
   // Image & Icon (async GTask raster/SVG decoding + shared HiDPI texture cache)
   cppsh::ImageProps image_props;
@@ -808,52 +808,24 @@ static gboolean on_pointer_legacy_event(GtkEventControllerLegacy* /*ctrl*/,
     return FALSE;
   }
 
-  double sx = 0.0;
-  double sy = 0.0;
-  if (!gdk_event_get_position(event, &sx, &sy)) return FALSE;
-
   GtkWidget* widget = GTK_WIDGET(self);
-  GtkNative* native = gtk_widget_get_native(widget);
-  if (!native) return FALSE;
-  double nx = 0.0;
-  double ny = 0.0;
-  gtk_native_get_surface_transform(native, &nx, &ny);
-
-  graphene_point_t native_pt{static_cast<float>(sx - nx), static_cast<float>(sy - ny)};
-  graphene_point_t local_pt = native_pt;
-  (void)gtk_widget_compute_point(GTK_WIDGET(native), widget, &native_pt, &local_pt);
-
-  graphene_point_t vp_pt = local_pt;
-  GtkWidget* root = find_surface_root_view(widget);
-  if (root) {
-    (void)gtk_widget_compute_point(GTK_WIDGET(native), root, &native_pt, &vp_pt);
+  GtkWidget* root = cppsh::linux_platform::cppsh_view_find_surface_root(widget);
+  cppsh::PointerEvent ev;
+  if (!cppsh::linux_platform::gdk_event_to_pointer_event(event, root, widget, 1, ev)) {
+    return FALSE;
   }
 
-  GdkModifierType state = gdk_event_get_modifier_state(event);
-  cppsh::PointerEvent ev;
-  ev.x = local_pt.x;
-  ev.y = local_pt.y;
-  ev.client_x = vp_pt.x;
-  ev.client_y = vp_pt.y;
-  ev.buttons = gdk_modifiers_to_buttons(state);
-  ev.pointer_id = 1;
-  ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
-  ev.shift = (state & GDK_SHIFT_MASK) != 0;
-  ev.alt = (state & GDK_ALT_MASK) != 0;
-  ev.meta = (state & GDK_SUPER_MASK) != 0;
-
   if (type == GDK_BUTTON_PRESS) {
-    uint32_t bit = 0;
-    ev.button = gdk_button_to_w3c(gdk_button_event_get_button(event), bit);
-    ev.buttons |= bit;
+    if (ev.button == 0) {
+      ev.click_count =
+          d->click_tracker.record_press(gdk_event_get_time(event), ev.client_x, ev.client_y);
+    } else {
+      ev.click_count = 1;
+    }
     d->callbacks.on_pointer_down(d->node_id, ev);
   } else if (type == GDK_MOTION_NOTIFY) {
-    ev.button = -1;
     d->callbacks.on_pointer_move(d->node_id, ev);
   } else if (type == GDK_BUTTON_RELEASE) {
-    uint32_t bit = 0;
-    ev.button = gdk_button_to_w3c(gdk_button_event_get_button(event), bit);
-    ev.buttons &= ~bit;
     d->callbacks.on_pointer_up(d->node_id, ev);
   }
 
@@ -1193,105 +1165,6 @@ static void on_input_im_preedit_end(GtkIMContext*, gpointer user_data) {
   }
 }
 
-static void on_input_click_pressed(GtkGestureClick* gesture,
-                                   int n_press,
-                                   double x,
-                                   double y,
-                                   gpointer user_data) {
-  auto* self = CPPSH_VIEW(user_data);
-  auto* d = self->data;
-  if (!d || d->kind != cppsh::ViewKind::Input) return;
-
-  gtk_widget_grab_focus(GTK_WIDGET(self));
-  restart_caret_blink(self);
-
-  graphene_point_t local_pt{static_cast<float>(x), static_cast<float>(y)};
-  graphene_point_t vp_pt = local_pt;
-  GtkWidget* root = find_surface_root_view(GTK_WIDGET(self));
-  if (root && root != GTK_WIDGET(self)) {
-    (void)gtk_widget_compute_point(GTK_WIDGET(self), root, &local_pt, &vp_pt);
-  }
-
-  GdkModifierType state =
-      gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
-  cppsh::PointerEvent ev;
-  ev.x = local_pt.x;
-  ev.y = local_pt.y;
-  ev.client_x = vp_pt.x;
-  ev.client_y = vp_pt.y;
-  ev.button = 0;
-  ev.buttons = gdk_modifiers_to_buttons(state) | 1u;
-  ev.pointer_id = 1;
-  ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
-  ev.shift = (state & GDK_SHIFT_MASK) != 0;
-  ev.alt = (state & GDK_ALT_MASK) != 0;
-  ev.meta = (state & GDK_SUPER_MASK) != 0;
-
-  d->input_pointer_dragging = (n_press == 1);
-  if (d->input_callbacks.on_pointer_down) {
-    d->input_callbacks.on_pointer_down(d->node_id, ev, n_press);
-  }
-}
-
-static gboolean on_input_pointer_drag_event(GtkEventControllerLegacy*,
-                                            GdkEvent* event,
-                                            gpointer user_data) {
-  auto* self = CPPSH_VIEW(user_data);
-  auto* d = self->data;
-  if (!d || d->kind != cppsh::ViewKind::Input || !event || !d->input_pointer_dragging) return FALSE;
-
-  GdkEventType type = gdk_event_get_event_type(event);
-  if (type != GDK_MOTION_NOTIFY && type != GDK_BUTTON_RELEASE) return FALSE;
-
-  double sx = 0.0;
-  double sy = 0.0;
-  if (!gdk_event_get_position(event, &sx, &sy)) return FALSE;
-
-  GtkWidget* widget = GTK_WIDGET(self);
-  GtkNative* native = gtk_widget_get_native(widget);
-  if (!native) return FALSE;
-  double nx = 0.0;
-  double ny = 0.0;
-  gtk_native_get_surface_transform(native, &nx, &ny);
-
-  graphene_point_t native_pt{static_cast<float>(sx - nx), static_cast<float>(sy - ny)};
-  graphene_point_t local_pt = native_pt;
-  (void)gtk_widget_compute_point(GTK_WIDGET(native), widget, &native_pt, &local_pt);
-  graphene_point_t vp_pt = local_pt;
-  if (GtkWidget* root = find_surface_root_view(widget)) {
-    (void)gtk_widget_compute_point(GTK_WIDGET(native), root, &native_pt, &vp_pt);
-  }
-
-  GdkModifierType state = gdk_event_get_modifier_state(event);
-  cppsh::PointerEvent ev;
-  ev.x = local_pt.x;
-  ev.y = local_pt.y;
-  ev.client_x = vp_pt.x;
-  ev.client_y = vp_pt.y;
-  ev.buttons = gdk_modifiers_to_buttons(state);
-  ev.pointer_id = 1;
-  ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
-  ev.shift = (state & GDK_SHIFT_MASK) != 0;
-  ev.alt = (state & GDK_ALT_MASK) != 0;
-  ev.meta = (state & GDK_SUPER_MASK) != 0;
-
-  if (type == GDK_MOTION_NOTIFY) {
-    ev.button = -1;
-    if (d->input_callbacks.on_pointer_move) {
-      d->input_callbacks.on_pointer_move(d->node_id, ev);
-    }
-  } else {
-    d->input_pointer_dragging = false;
-    uint32_t bit = 0;
-    ev.button = gdk_button_to_w3c(gdk_button_event_get_button(event), bit);
-    ev.buttons &= ~bit;
-    if (d->input_callbacks.on_pointer_up) {
-      d->input_callbacks.on_pointer_up(d->node_id, ev);
-    }
-  }
-  return FALSE;
-}
-
 // Async GTask image/SVG loader payload
 struct AsyncImageJob {
   GWeakRef view_ref;
@@ -1495,6 +1368,91 @@ static void on_media_scale_notify(GObject* obj, GParamSpec*, gpointer) {
 
 namespace cppsh::linux_platform {
 
+int32_t ClickTracker::record_press(guint32 event_time, Points x, Points y) noexcept {
+  gint dbl_time = 400;
+  gint dbl_dist = 5;
+  if (GtkSettings* settings = gtk_settings_get_default()) {
+    g_object_get(settings,
+                 "gtk-double-click-time",
+                 &dbl_time,
+                 "gtk-double-click-distance",
+                 &dbl_dist,
+                 nullptr);
+  }
+  float dx = x - last_x;
+  float dy = y - last_y;
+  bool within_time =
+      (click_count > 0) && (event_time >= last_press_time) &&
+      (event_time - last_press_time <= static_cast<guint32>(std::max(100, dbl_time)));
+  bool within_dist = (dx * dx + dy * dy) <= static_cast<float>(dbl_dist * dbl_dist);
+  click_count = (within_time && within_dist) ? ((click_count % 3) + 1) : 1;
+  last_press_time = event_time;
+  last_x = x;
+  last_y = y;
+  return click_count;
+}
+
+GtkWidget* cppsh_view_find_surface_root(GtkWidget* widget) {
+  return find_surface_root_view(widget);
+}
+
+bool gdk_event_to_pointer_event(GdkEvent* event,
+                                GtkWidget* root_widget,
+                                GtkWidget* target_widget,
+                                int32_t pointer_id,
+                                PointerEvent& out) {
+  double sx = 0.0;
+  double sy = 0.0;
+  if (!event || !gdk_event_get_position(event, &sx, &sy)) return false;
+
+  GtkWidget* ref_widget = target_widget ? target_widget : root_widget;
+  GtkNative* native = ref_widget ? gtk_widget_get_native(ref_widget) : nullptr;
+  if (!native) return false;
+  double nx = 0.0;
+  double ny = 0.0;
+  gtk_native_get_surface_transform(native, &nx, &ny);
+
+  graphene_point_t native_pt{static_cast<float>(sx - nx), static_cast<float>(sy - ny)};
+  graphene_point_t vp_pt = native_pt;
+  if (root_widget) {
+    (void)gtk_widget_compute_point(GTK_WIDGET(native), root_widget, &native_pt, &vp_pt);
+  }
+  graphene_point_t local_pt = vp_pt;
+  if (target_widget) {
+    (void)gtk_widget_compute_point(GTK_WIDGET(native), target_widget, &native_pt, &local_pt);
+  }
+
+  GdkModifierType state = gdk_event_get_modifier_state(event);
+  out.x = local_pt.x;
+  out.y = local_pt.y;
+  out.client_x = vp_pt.x;
+  out.client_y = vp_pt.y;
+  out.buttons = gdk_modifiers_to_buttons(state);
+  out.pointer_id = pointer_id;
+  out.ctrl = (state & GDK_CONTROL_MASK) != 0;
+  out.shift = (state & GDK_SHIFT_MASK) != 0;
+  out.alt = (state & GDK_ALT_MASK) != 0;
+  out.meta = (state & GDK_SUPER_MASK) != 0;
+
+  GdkEventType type = gdk_event_get_event_type(event);
+  if (type == GDK_MOTION_NOTIFY) {
+    out.button = -1;
+  } else if (type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE) {
+    uint32_t bit = 0;
+    out.button = gdk_button_to_w3c(gdk_button_event_get_button(event), bit);
+    if (type == GDK_BUTTON_PRESS) {
+      out.buttons |= bit;
+    } else {
+      out.buttons &= ~bit;
+    }
+  }
+  return true;
+}
+
+void cppsh_view_restart_caret_blink(CppshView* self) {
+  restart_caret_blink(self);
+}
+
 SurfaceRenderCache::~SurfaceRenderCache() {
   clear();
 }
@@ -1577,15 +1535,6 @@ CppshView* cppsh_view_new(NodeId id,
         static_cast<GtkEventControllerScrollFlags>(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL));
     g_signal_connect(scroll_ctrl, "scroll", G_CALLBACK(on_input_scroll_event), self);
     gtk_widget_add_controller(GTK_WIDGET(self), scroll_ctrl);
-
-    GtkGesture* click_g = gtk_gesture_click_new();
-    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click_g), GDK_BUTTON_PRIMARY);
-    g_signal_connect(click_g, "pressed", G_CALLBACK(on_input_click_pressed), self);
-    gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(click_g));
-
-    GtkEventController* drag_ctrl = gtk_event_controller_legacy_new();
-    g_signal_connect(drag_ctrl, "event", G_CALLBACK(on_input_pointer_drag_event), self);
-    gtk_widget_add_controller(GTK_WIDGET(self), drag_ctrl);
 
     sync_focus_controller(self);
     cppsh_view_sync_cursor(self);

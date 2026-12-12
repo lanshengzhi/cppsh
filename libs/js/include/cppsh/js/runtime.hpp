@@ -154,6 +154,7 @@ class JsRuntime {
   JsEvalResult dispatch_hover_out(NodeId node_id);
   JsEvalResult dispatch_focus(NodeId node_id);
   JsEvalResult dispatch_blur(NodeId node_id);
+  JsEvalResult blur_focused();
   JsEvalResult dispatch_pointer_down(NodeId node_id, const PointerEvent& event);
   JsEvalResult dispatch_pointer_move(NodeId node_id, const PointerEvent& event);
   JsEvalResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);

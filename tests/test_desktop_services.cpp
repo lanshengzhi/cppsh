@@ -102,6 +102,8 @@ mount(() => {
   CHECK(aux_wp.is_primary == false);
   CHECK(aux_wp.decorated == true);
   CHECK(aux_wp.resizable == true);
+  CHECK_FALSE(aux_wp.maximized.has_value());
+  CHECK_FALSE(aux_wp.fullscreen.has_value());
   CHECK(aux_wp.titlebar_style == TitlebarStyle::Custom);
 
   // Trigger reactive update of maximized / fullscreen / decorated

@@ -163,6 +163,7 @@ struct PreparedText {
   uint32_t line_count = 0;
   bool is_truncated = false;
   bool has_shaped_runs = false;
+  bool has_selection_geometry = false;
   bool has_line_metrics = false;
 
   bool operator==(const PreparedText&) const = default;
@@ -312,9 +313,14 @@ class TextEngine {
   [[nodiscard]] virtual Size measure(const AttributedText& text, Points max_width) = 0;
 
   // Produce an immutable PreparedText for final layout dimensions.
-  [[nodiscard]] virtual std::shared_ptr<const PreparedText> layout(const AttributedText& text,
-                                                                   Points width,
-                                                                   Points height) {
+  // When `include_selection_geometry` is false (the common case for non-selectable <Text>),
+  // implementations may skip populating `lines` and `clusters` for maximum throughput.
+  [[nodiscard]] virtual std::shared_ptr<const PreparedText> layout(
+      const AttributedText& text,
+      Points width,
+      Points height,
+      bool include_selection_geometry = false) {
+    (void)include_selection_geometry;
     auto prepared = std::make_shared<PreparedText>();
     prepared->content = text;
     prepared->wrap_width = width;
@@ -327,7 +333,7 @@ class TextEngine {
       const AttributedText& text,
       Points width,
       Points height) {
-    return layout(text, width, height);
+    return layout(text, width, height, true);
   }
 
   // Fast path: produce a recolored/re-decorated PreparedText without re-shaping glyphs when only
@@ -359,9 +365,11 @@ class TextEngine {
 class FallbackTextEngine final : public TextEngine {
  public:
   [[nodiscard]] Size measure(const AttributedText& text, Points max_width) override;
-  [[nodiscard]] std::shared_ptr<const PreparedText> layout(const AttributedText& text,
-                                                           Points width,
-                                                           Points height) override;
+  [[nodiscard]] std::shared_ptr<const PreparedText> layout(
+      const AttributedText& text,
+      Points width,
+      Points height,
+      bool include_selection_geometry = false) override;
   [[nodiscard]] std::shared_ptr<const PreparedText> layout_with_metrics(
       const AttributedText& text,
       Points width,

@@ -116,6 +116,35 @@ struct AtomTable {
   JSAtom fallback = JS_ATOM_NULL;
   JSAtom value = JS_ATOM_NULL;
 
+  // Hot event & geometry property atoms (avoid per-event JS_NewAtom / JS_DefinePropertyValueStr)
+  JSAtom x = JS_ATOM_NULL;
+  JSAtom y = JS_ATOM_NULL;
+  JSAtom width = JS_ATOM_NULL;
+  JSAtom height = JS_ATOM_NULL;
+  JSAtom clientX = JS_ATOM_NULL;
+  JSAtom clientY = JS_ATOM_NULL;
+  JSAtom viewportWidth = JS_ATOM_NULL;
+  JSAtom viewportHeight = JS_ATOM_NULL;
+  JSAtom button = JS_ATOM_NULL;
+  JSAtom buttons = JS_ATOM_NULL;
+  JSAtom pointerId = JS_ATOM_NULL;
+  JSAtom clickCount = JS_ATOM_NULL;
+  JSAtom ctrl = JS_ATOM_NULL;
+  JSAtom shift = JS_ATOM_NULL;
+  JSAtom alt = JS_ATOM_NULL;
+  JSAtom meta = JS_ATOM_NULL;
+  JSAtom repeat = JS_ATOM_NULL;
+  JSAtom target = JS_ATOM_NULL;
+  JSAtom currentTarget = JS_ATOM_NULL;
+  JSAtom defaultPrevented = JS_ATOM_NULL;
+  JSAtom preventDefault = JS_ATOM_NULL;
+  JSAtom stopPropagation = JS_ATOM_NULL;
+  JSAtom setPointerCapture = JS_ATOM_NULL;
+  JSAtom releasePointerCapture = JS_ATOM_NULL;
+  JSAtom hasPointerCapture = JS_ATOM_NULL;
+  JSAtom paths = JS_ATOM_NULL;
+  JSAtom uris = JS_ATOM_NULL;
+
   void init(JSContext* ctx) {
     struct Entry {
       const char* name;
@@ -240,6 +269,34 @@ struct AtomTable {
     estimatedViewportHeight = intern("estimatedViewportHeight");
     fallback = intern("fallback");
     value = intern("value");
+
+    x = intern("x");
+    y = intern("y");
+    width = intern("width");
+    height = intern("height");
+    clientX = intern("clientX");
+    clientY = intern("clientY");
+    viewportWidth = intern("viewportWidth");
+    viewportHeight = intern("viewportHeight");
+    button = intern("button");
+    buttons = intern("buttons");
+    pointerId = intern("pointerId");
+    clickCount = intern("clickCount");
+    ctrl = intern("ctrl");
+    shift = intern("shift");
+    alt = intern("alt");
+    meta = intern("meta");
+    repeat = intern("repeat");
+    target = intern("target");
+    currentTarget = intern("currentTarget");
+    defaultPrevented = intern("defaultPrevented");
+    preventDefault = intern("preventDefault");
+    stopPropagation = intern("stopPropagation");
+    setPointerCapture = intern("setPointerCapture");
+    releasePointerCapture = intern("releasePointerCapture");
+    hasPointerCapture = intern("hasPointerCapture");
+    paths = intern("paths");
+    uris = intern("uris");
   }
 
   void destroy(JSContext* ctx) {

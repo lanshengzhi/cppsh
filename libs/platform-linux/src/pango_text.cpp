@@ -1,6 +1,7 @@
 #include "cppsh/platform/linux/pango_text.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -56,14 +57,17 @@ void apply_pango_clamping(PangoLayout* layout, const AttributedText& text) noexc
     pango_layout_set_ellipsize(layout, to_pango_ellipsize(text.ellipsize_mode));
     pango_layout_set_height(layout, -text.number_of_lines);
   } else {
-    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
-    pango_layout_set_height(layout, -1);
+    if (pango_layout_get_ellipsize(layout) != PANGO_ELLIPSIZE_NONE) {
+      pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+    }
+    if (pango_layout_get_height(layout) != -1) {
+      pango_layout_set_height(layout, -1);
+    }
   }
 }
 
 Size measure_pango_layout(PangoLayout* layout, const AttributedText& text) noexcept {
-  int total_lines = pango_layout_get_line_count(layout);
-  if (text.number_of_lines <= 0 || total_lines <= text.number_of_lines) {
+  if (text.number_of_lines <= 0 || pango_layout_get_line_count(layout) <= text.number_of_lines) {
     PangoRectangle logical{};
     pango_layout_get_pixel_extents(layout, nullptr, &logical);
     return Size{
@@ -244,10 +248,11 @@ PangoTextEngine::PangoTextEngine() {
 }
 
 PangoTextEngine::~PangoTextEngine() {
-  font_desc_cache_.clear();
-  font_metrics_cache_.clear();
-  for (auto& [_, desc] : font_desc_objs_) {
-    if (desc) pango_font_description_free(desc);
+  last_font_ = nullptr;
+  last_font_info_ = nullptr;
+  font_info_cache_.clear();
+  for (auto& entry : font_desc_objs_) {
+    if (entry.desc) pango_font_description_free(entry.desc);
   }
   font_desc_objs_.clear();
   for (auto& slot : layout_ring_) {
@@ -269,46 +274,74 @@ PangoTextEngine::~PangoTextEngine() {
 void PangoTextEngine::set_scale_factor(float /*scale*/) {}
 
 PangoFontDescription* PangoTextEngine::get_font_desc(const TextStyle& style) {
-  FontDescKey k{
-      style.font_family.empty() ? std::string("Sans") : style.font_family,
-      static_cast<int32_t>(std::lround(style.font_size * static_cast<float>(PANGO_SCALE))),
-      style.font_weight,
-      style.font_style,
-  };
-  if (auto it = font_desc_objs_.find(k); it != font_desc_objs_.end()) {
-    return it->second;
+  const int32_t size_pu =
+      static_cast<int32_t>(std::lround(style.font_size * static_cast<float>(PANGO_SCALE)));
+  for (const auto& entry : font_desc_objs_) {
+    if (entry.size_pu == size_pu && entry.weight == style.font_weight &&
+        entry.style == style.font_style && entry.family == style.font_family) {
+      return entry.desc;
+    }
   }
   PangoFontDescription* desc = pango_font_description_new();
-  pango_font_description_set_family(desc, k.family.c_str());
-  pango_font_description_set_weight(desc, to_pango_weight(k.weight));
-  pango_font_description_set_style(desc, to_pango_style(k.style));
-  pango_font_description_set_absolute_size(desc, static_cast<double>(k.size_pu));
-  font_desc_objs_.emplace(std::move(k), desc);
+  pango_font_description_set_family(
+      desc, style.font_family.empty() ? "Sans" : style.font_family.c_str());
+  pango_font_description_set_weight(desc, to_pango_weight(style.font_weight));
+  pango_font_description_set_style(desc, to_pango_style(style.font_style));
+  pango_font_description_set_absolute_size(desc, static_cast<double>(size_pu));
+  font_desc_objs_.push_back(
+      FontDescEntry{style.font_family, size_pu, style.font_weight, style.font_style, desc});
   return desc;
 }
 
-void PangoTextEngine::configure_fast(PangoLayout* layout,
+void PangoTextEngine::configure_fast(LayoutSlot& slot,
                                      const AttributedText& text,
                                      Points max_width) {
+  PangoLayout* layout = slot.layout;
+  const bool want_clamping =
+      (text.number_of_lines > 0 && text.ellipsize_mode != EllipsizeMode::Clip);
+  const int target_width_pu =
+      (max_width > 0.0f && std::isfinite(max_width))
+          ? static_cast<int>(std::ceil(max_width * static_cast<float>(PANGO_SCALE)))
+          : -1;
   // Fast path: 99% of texts have 1 span, no explicit line_height, and no letter_spacing -> ZERO PangoAttrList allocs!
   if (text.spans.size() == 1 && !text.spans[0].style.line_height.has_value() &&
       text.spans[0].style.letter_spacing == 0.0f) {
     const auto& span = text.spans[0];
-    pango_layout_set_attributes(layout, nullptr);
-    pango_layout_set_font_description(layout, get_font_desc(span.style));
-    pango_layout_set_text(layout, span.text.data(), static_cast<int>(span.text.size()));
-    pango_layout_set_alignment(layout, to_pango_align(text.align));
-    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
-    if (max_width > 0.0f && std::isfinite(max_width)) {
-      pango_layout_set_width(
-          layout, static_cast<int>(std::ceil(max_width * static_cast<float>(PANGO_SCALE))));
-    } else {
-      pango_layout_set_width(layout, -1);
+    if (slot.has_attrs) {
+      pango_layout_set_attributes(layout, nullptr);
+      slot.has_attrs = false;
     }
-    apply_pango_clamping(layout, text);
+    PangoFontDescription* desc = get_font_desc(span.style);
+    if (slot.last_font_desc != desc) {
+      pango_layout_set_font_description(layout, desc);
+      slot.last_font_desc = desc;
+    }
+    pango_layout_set_text(layout, span.text.data(), static_cast<int>(span.text.size()));
+    if (slot.last_align != text.align) {
+      pango_layout_set_alignment(layout, to_pango_align(text.align));
+      slot.last_align = text.align;
+    }
+    if (!slot.wrap_initialized) {
+      pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+      slot.wrap_initialized = true;
+    }
+    if (slot.last_width_pu != target_width_pu) {
+      pango_layout_set_width(layout, target_width_pu);
+      slot.last_width_pu = target_width_pu;
+    }
+    if (want_clamping || slot.has_clamping) {
+      apply_pango_clamping(layout, text);
+      slot.has_clamping = want_clamping;
+    }
     return;
   }
   configure_pango_layout(layout, text, max_width, /*include_colors=*/false);
+  slot.has_attrs = true;
+  slot.last_font_desc = nullptr;
+  slot.last_align = text.align;
+  slot.wrap_initialized = true;
+  slot.last_width_pu = target_width_pu;
+  slot.has_clamping = want_clamping;
 }
 
 uint64_t PangoTextEngine::hash_text_metrics(const AttributedText& text) noexcept {
@@ -328,52 +361,51 @@ uint64_t PangoTextEngine::hash_text_metrics(const AttributedText& text) noexcept
   return h;
 }
 
-const std::string& PangoTextEngine::describe_font_cached(PangoFont* font) {
-  auto it = font_desc_cache_.find(font);
-  if (it != font_desc_cache_.end()) return it->second;
+const PangoTextEngine::FontInfo& PangoTextEngine::get_font_info_cached(PangoFont* font) {
+  if (font && font == last_font_ && last_font_info_) {
+    return *last_font_info_;
+  }
+  auto it = font_info_cache_.find(font);
+  if (it != font_info_cache_.end()) {
+    last_font_ = font;
+    last_font_info_ = &it->second;
+    return it->second;
+  }
 
-  std::string desc_str;
+  FontInfo info;
   if (font) {
     PangoFontDescription* desc = pango_font_describe_with_absolute_size(font);
     if (desc) {
       char* s = pango_font_description_to_string(desc);
       if (s) {
-        desc_str = s;
+        info.desc = s;
         g_free(s);
       }
       pango_font_description_free(desc);
     }
-  }
-  auto [inserted, _] = font_desc_cache_.emplace(font, std::move(desc_str));
-  return inserted->second;
-}
-
-const PangoTextEngine::FontMetricsInfo& PangoTextEngine::get_font_metrics_cached(PangoFont* font) {
-  auto it = font_metrics_cache_.find(font);
-  if (it != font_metrics_cache_.end()) return it->second;
-
-  FontMetricsInfo info;
-  if (font) {
     PangoFontMetrics* m = pango_font_get_metrics(font, nullptr);
     if (m) {
       constexpr float kInvScale = 1.0f / static_cast<float>(PANGO_SCALE);
-      info.underline_offset =
+      info.metrics.underline_offset =
           -static_cast<float>(pango_font_metrics_get_underline_position(m)) * kInvScale;
-      info.underline_thickness = std::max(
+      info.metrics.underline_thickness = std::max(
           1.0f, static_cast<float>(pango_font_metrics_get_underline_thickness(m)) * kInvScale);
-      info.strikethrough_offset =
+      info.metrics.strikethrough_offset =
           -static_cast<float>(pango_font_metrics_get_strikethrough_position(m)) * kInvScale;
-      info.strikethrough_thickness = std::max(
+      info.metrics.strikethrough_thickness = std::max(
           1.0f, static_cast<float>(pango_font_metrics_get_strikethrough_thickness(m)) * kInvScale);
       pango_font_metrics_unref(m);
     }
   }
-  auto [inserted, _] = font_metrics_cache_.emplace(font, info);
+  auto [inserted, _] = font_info_cache_.emplace(font, std::move(info));
+  last_font_ = font;
+  last_font_info_ = &inserted->second;
   return inserted->second;
 }
 
 std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
                                                           const AttributedText& text,
+                                                          bool include_selection_geometry,
                                                           std::vector<TextLine>& out_lines,
                                                           std::vector<TextCluster>& out_clusters,
                                                           uint32_t& out_text_byte_len,
@@ -391,12 +423,22 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
   for (const auto& s : text.spans) plain_len += static_cast<uint32_t>(s.text.size());
   out_text_byte_len = plain_len;
 
-  int total_lines = pango_layout_get_line_count(layout);
-  int max_lines = (text.number_of_lines > 0) ? text.number_of_lines : total_lines;
-  out_truncated = (pango_layout_is_ellipsized(layout) != FALSE) ||
-                  (text.number_of_lines > 0 && total_lines > text.number_of_lines);
-  out_lines.reserve(static_cast<size_t>(std::max(0, std::min(total_lines, max_lines))));
-  out_clusters.reserve(plain_len);
+  int max_lines = INT_MAX;
+  if (text.number_of_lines > 0) {
+    int total_lines = pango_layout_get_line_count(layout);
+    max_lines = text.number_of_lines;
+    out_truncated = (pango_layout_is_ellipsized(layout) != FALSE) ||
+                    (total_lines > text.number_of_lines);
+    if (include_selection_geometry) {
+      out_lines.reserve(static_cast<size_t>(std::max(0, std::min(total_lines, max_lines))));
+    }
+  } else if (include_selection_geometry) {
+    int total_lines = pango_layout_get_line_count(layout);
+    out_lines.reserve(static_cast<size_t>(std::max(0, total_lines)));
+  }
+  if (include_selection_geometry) {
+    out_clusters.reserve(plain_len);
+  }
 
   const bool single_span = (text.spans.size() == 1);
   std::vector<uint32_t> span_ends;
@@ -417,6 +459,96 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
   };
 
   constexpr float kInvScale = 1.0f / static_cast<float>(PANGO_SCALE);
+
+  // Fast path: single-line left-aligned LTR non-selectable text avoids allocating a PangoLayoutIter.
+  if (!include_selection_geometry && text.align == TextAlign::Left && max_lines >= 1) {
+    GSList* pango_lines = pango_layout_get_lines_readonly(layout);
+    if (pango_lines != nullptr && pango_lines->next == nullptr) {
+      auto* line = static_cast<PangoLayoutLine*>(pango_lines->data);
+      if (line && line->resolved_dir == PANGO_DIRECTION_LTR) {
+        float pen_x_pu = 0.0f;
+        float baseline_y = static_cast<float>(pango_layout_get_baseline(layout)) * kInvScale;
+        float line_y = 0.0f;
+        float line_h = 0.0f;
+        bool need_line_h = false;
+        for (const auto& s : text.spans) {
+          if (!s.style.background_color.is_transparent()) {
+            need_line_h = true;
+            break;
+          }
+        }
+        if (need_line_h) {
+          PangoRectangle line_logical{};
+          pango_layout_line_get_extents(line, nullptr, &line_logical);
+          line_h = static_cast<float>(line_logical.height) * kInvScale;
+        }
+        out.reserve(1);
+        for (GSList* l = line->runs; l != nullptr; l = l->next) {
+          auto* run = static_cast<PangoLayoutRun*>(l->data);
+          if (!run || !run->item || !run->glyphs || run->glyphs->num_glyphs <= 0) continue;
+          PangoItem* item = run->item;
+          PangoGlyphString* gs = run->glyphs;
+          const FontInfo& finfo = get_font_info_cached(item->analysis.font);
+          const std::string& font_desc = finfo.desc;
+          const FontMetricsInfo& fm = finfo.metrics;
+          int i = 0;
+          while (i < gs->num_glyphs) {
+            uint32_t sidx = single_span
+                                ? 0
+                                : find_span(static_cast<uint32_t>(
+                                      std::max(0, item->offset + gs->log_clusters[i])));
+            const auto& span_style = text.spans[sidx].style;
+            GlyphRun gr;
+            gr.font_desc = font_desc;
+            gr.x = pen_x_pu * kInvScale;
+            gr.y = baseline_y;
+            gr.line_y = line_y;
+            gr.line_height = line_h;
+            gr.underline_y = baseline_y + fm.underline_offset;
+            gr.underline_thickness = fm.underline_thickness;
+            gr.strikethrough_y = baseline_y + fm.strikethrough_offset;
+            gr.strikethrough_thickness = fm.strikethrough_thickness;
+            gr.span_index = sidx;
+            gr.color = span_style.color;
+            gr.background_color = span_style.background_color;
+            gr.decoration = span_style.text_decoration_line;
+            gr.glyphs.reserve(static_cast<size_t>(gs->num_glyphs - i));
+
+            float run_start_pu = pen_x_pu;
+            bool has_visible_glyph = false;
+            while (i < gs->num_glyphs) {
+              uint32_t cur_sidx = single_span
+                                      ? 0
+                                      : find_span(static_cast<uint32_t>(
+                                            std::max(0, item->offset + gs->log_clusters[i])));
+              if (cur_sidx != sidx) break;
+              const PangoGlyphInfo& pgi = gs->glyphs[i];
+              GlyphInfo gi;
+              gi.glyph = pgi.glyph;
+              gi.width = pgi.geometry.width;
+              gi.x_offset = pgi.geometry.x_offset;
+              gi.y_offset = pgi.geometry.y_offset;
+              gi.span_index = sidx;
+              gi.is_cluster_start = (pgi.attr.is_cluster_start != 0);
+              gi.is_color = (pgi.attr.is_color != 0);
+              if (gi.glyph != kGlyphEmpty) has_visible_glyph = true;
+              pen_x_pu += static_cast<float>(pgi.geometry.width);
+              gr.glyphs.push_back(gi);
+              ++i;
+            }
+            gr.width = (pen_x_pu - run_start_pu) * kInvScale;
+            gr.has_visible_glyphs = has_visible_glyph;
+            if (!gr.glyphs.empty() && (has_visible_glyph || gr.width > 0.0f)) {
+              out.push_back(std::move(gr));
+            }
+          }
+        }
+        out_line_count = 1;
+        return out;
+      }
+    }
+  }
+
   PangoLayoutIter* iter = pango_layout_get_iter(layout);
   if (!iter) return out;
 
@@ -437,14 +569,17 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
     float line_h = static_cast<float>(line_logical.height) * kInvScale;
 
     TextLine tline;
-    tline.byte_start = std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, line->start_index)));
-    tline.byte_end =
-        std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, line->start_index + line->length)));
-    tline.x = static_cast<Points>(line_logical.x) * kInvScale;
-    tline.y = line_y;
-    tline.width = static_cast<Points>(std::max(0, line_logical.width)) * kInvScale;
-    tline.height = line_h;
-    tline.cluster_start = static_cast<uint32_t>(out_clusters.size());
+    if (include_selection_geometry) {
+      tline.byte_start =
+          std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, line->start_index)));
+      tline.byte_end = std::min<uint32_t>(
+          plain_len, static_cast<uint32_t>(std::max(0, line->start_index + line->length)));
+      tline.x = static_cast<Points>(line_logical.x) * kInvScale;
+      tline.y = line_y;
+      tline.width = static_cast<Points>(std::max(0, line_logical.width)) * kInvScale;
+      tline.height = line_h;
+      tline.cluster_start = static_cast<uint32_t>(out_clusters.size());
+    }
 
     for (GSList* l = line->runs; l != nullptr; l = l->next) {
       auto* run = static_cast<PangoLayoutRun*>(l->data);
@@ -452,14 +587,15 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
 
       PangoItem* item = run->item;
       PangoGlyphString* gs = run->glyphs;
-      const std::string& font_desc = describe_font_cached(item->analysis.font);
-      const FontMetricsInfo& fm = get_font_metrics_cached(item->analysis.font);
+      const FontInfo& finfo = get_font_info_cached(item->analysis.font);
+      const std::string& font_desc = finfo.desc;
+      const FontMetricsInfo& fm = finfo.metrics;
 
-      // Extract cluster geometry directly from this shaped PangoGlyphString (zero extra Pango calls)
-      {
+      // Extract cluster geometry only for selectable text / editable inputs (zero overhead for <List> rows)
+      if (include_selection_geometry) {
         const bool is_rtl = (item->analysis.level & 1) != 0;
-        const uint32_t item_end =
-            std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, item->offset + item->length)));
+        const uint32_t item_end = std::min<uint32_t>(
+            plain_len, static_cast<uint32_t>(std::max(0, item->offset + item->length)));
         float cx_pu = pen_x_pu;
         int g = 0;
         while (g < gs->num_glyphs) {
@@ -470,18 +606,20 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
             cx_pu += static_cast<float>(gs->glyphs[g_end].geometry.width);
             ++g_end;
           }
-          uint32_t cb_start =
-              std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, item->offset + log_c)));
+          uint32_t cb_start = std::min<uint32_t>(
+              plain_len, static_cast<uint32_t>(std::max(0, item->offset + log_c)));
           uint32_t cb_end = item_end;
           if (!is_rtl) {
             if (g_end < gs->num_glyphs) {
               cb_end = std::min<uint32_t>(
-                  plain_len, static_cast<uint32_t>(std::max(0, item->offset + gs->log_clusters[g_end])));
+                  plain_len,
+                  static_cast<uint32_t>(std::max(0, item->offset + gs->log_clusters[g_end])));
             }
           } else {
             if (g > 0) {
               cb_end = std::min<uint32_t>(
-                  plain_len, static_cast<uint32_t>(std::max(0, item->offset + gs->log_clusters[g - 1])));
+                  plain_len,
+                  static_cast<uint32_t>(std::max(0, item->offset + gs->log_clusters[g - 1])));
             }
           }
           if (cb_end < cb_start) std::swap(cb_start, cb_end);
@@ -557,8 +695,10 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
       }
     }
 
-    tline.cluster_count = static_cast<uint32_t>(out_clusters.size()) - tline.cluster_start;
-    out_lines.push_back(tline);
+    if (include_selection_geometry) {
+      tline.cluster_count = static_cast<uint32_t>(out_clusters.size()) - tline.cluster_start;
+      out_lines.push_back(tline);
+    }
   } while (line_idx < max_lines && pango_layout_iter_next_line(iter));
 
   pango_layout_iter_free(iter);
@@ -679,7 +819,7 @@ Size PangoTextEngine::measure(const AttributedText& text, Points max_width) {
     slot.layout = pango_layout_new(context_);
   }
 
-  configure_fast(slot.layout, text, norm_w);
+  configure_fast(slot, text, norm_w);
 
   Size result = measure_pango_layout(slot.layout, text);
 
@@ -697,63 +837,107 @@ Size PangoTextEngine::measure(const AttributedText& text, Points max_width) {
 
 std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText& text,
                                                             Points width,
-                                                            Points height) {
-  return layout_internal(text, width, height, /*include_line_metrics=*/false);
+                                                            Points height,
+                                                            bool include_selection_geometry) {
+  return layout_internal(text, width, height, include_selection_geometry, /*include_line_metrics=*/false);
 }
 
 std::shared_ptr<const PreparedText> PangoTextEngine::layout_with_metrics(const AttributedText& text,
                                                                          Points width,
                                                                          Points height) {
-  return layout_internal(text, width, height, /*include_line_metrics=*/true);
+  return layout_internal(text, width, height, /*include_selection_geometry=*/true,
+                         /*include_line_metrics=*/true);
 }
 
-std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(const AttributedText& text,
-                                                                     Points width,
-                                                                     Points height,
-                                                                     bool include_line_metrics) {
-  auto prepared = std::make_shared<PreparedText>();
-  prepared->content = text;
-  prepared->wrap_width = width;
-  prepared->measured_size = Size{width, height};
-  prepared->has_shaped_runs = true;
-  prepared->has_line_metrics = include_line_metrics;
-
+std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(
+    const AttributedText& text,
+    Points width,
+    Points height,
+    bool include_selection_geometry,
+    bool include_line_metrics) {
   if (text.empty()) {
+    auto prepared = std::make_shared<PreparedText>();
+    prepared->content = text;
+    prepared->wrap_width = width;
+    prepared->measured_size = Size{width, height};
+    prepared->has_shaped_runs = true;
+    prepared->has_selection_geometry = include_selection_geometry;
+    prepared->has_line_metrics = include_line_metrics;
     return prepared;
   }
 
   Points norm_w = (width > 0.0f && std::isfinite(width)) ? width : 0.0f;
   MeasureKey key{hash_text_metrics(text), quantize_width(norm_w)};
 
-  // 1. O(1) shaped-run cache hit
+  // 1. O(1) shaped-run cache hit (zero copies when colors/decorations & box match)
   if (auto it = shaped_cache_.find(key); it != shaped_cache_.end()) {
-    if (it->second.text.metrics_equal(text) &&
-        (!include_line_metrics || it->second.has_line_metrics)) {
-      prepared->runs = it->second.runs;
-      prepared->lines = it->second.lines;
-      prepared->clusters = it->second.clusters;
-      prepared->text_byte_len = it->second.text_byte_len;
-      prepared->line_count = it->second.line_count;
-      prepared->is_truncated = it->second.is_truncated;
-      if (include_line_metrics) {
-        prepared->line_metrics = it->second.line_metrics;
+    const auto& cached = it->second.prepared;
+    if (cached && cached->content.metrics_equal(text) &&
+        (!include_selection_geometry || cached->has_selection_geometry) &&
+        (!include_line_metrics || cached->has_line_metrics)) {
+      bool visuals_equal = true;
+      for (size_t si = 0; si < text.spans.size(); ++si) {
+        const auto& a = cached->content.spans[si].style;
+        const auto& b = text.spans[si].style;
+        if (a.color != b.color || a.background_color != b.background_color ||
+            a.text_decoration_line != b.text_decoration_line) {
+          visuals_equal = false;
+          break;
+        }
       }
-      for (auto& r : prepared->runs) {
-        if (r.span_index < text.spans.size()) {
-          const auto& st = text.spans[r.span_index].style;
-          r.color = st.color;
-          r.background_color = st.background_color;
-          r.decoration = st.text_decoration_line;
+      if (visuals_equal && cached->has_selection_geometry == include_selection_geometry &&
+          cached->has_line_metrics == include_line_metrics &&
+          std::fabs(cached->wrap_width - width) <= 0.01f &&
+          std::fabs(cached->measured_size.width - width) <= 0.01f &&
+          std::fabs(cached->measured_size.height - height) <= 0.01f) {
+        return cached;
+      }
+
+      auto prepared = std::make_shared<PreparedText>();
+      prepared->content = text;
+      prepared->wrap_width = width;
+      prepared->measured_size = Size{width, height};
+      prepared->has_shaped_runs = true;
+      prepared->has_selection_geometry = include_selection_geometry;
+      prepared->has_line_metrics = include_line_metrics;
+      prepared->runs = cached->runs;
+      if (include_selection_geometry) {
+        prepared->lines = cached->lines;
+        prepared->clusters = cached->clusters;
+      }
+      prepared->text_byte_len = cached->text_byte_len;
+      prepared->line_count = cached->line_count;
+      prepared->is_truncated = cached->is_truncated;
+      if (include_line_metrics) {
+        prepared->line_metrics = cached->line_metrics;
+      }
+      if (!visuals_equal) {
+        for (auto& r : prepared->runs) {
+          if (r.span_index < text.spans.size()) {
+            const auto& st = text.spans[r.span_index].style;
+            r.color = st.color;
+            r.background_color = st.background_color;
+            r.decoration = st.text_decoration_line;
+          }
         }
       }
       return prepared;
     }
   }
 
-  // 2. Check the 64-slot recently-measured PangoLayout ring -> ZERO second Pango shaping!
+  auto prepared = std::make_shared<PreparedText>();
+  prepared->content = text;
+  prepared->wrap_width = width;
+  prepared->measured_size = Size{width, height};
+  prepared->has_shaped_runs = true;
+  prepared->has_selection_geometry = include_selection_geometry;
+  prepared->has_line_metrics = include_line_metrics;
+
+  // 2. Check the 64-slot recently-measured PangoLayout ring (most-recent first) -> ZERO second shaping!
   PangoLayout* ready_layout = nullptr;
-  for (size_t i = 0; i < kLayoutRingSize; ++i) {
-    auto& slot = layout_ring_[i];
+  for (size_t step = 1; step <= kLayoutRingSize; ++step) {
+    size_t idx = (ring_cursor_ + kLayoutRingSize - step) % kLayoutRingSize;
+    auto& slot = layout_ring_[idx];
     if (!slot.valid || slot.key.metric_hash != key.metric_hash) continue;
     bool width_ok = (slot.key.width_q == key.width_q) ||
                     (slot.key.width_q == 0 && norm_w >= slot.size.width &&
@@ -774,7 +958,7 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(const Attri
     if (!slot.layout) {
       slot.layout = pango_layout_new(context_);
     }
-    configure_fast(slot.layout, text, norm_w);
+    configure_fast(slot, text, norm_w);
     slot.key = key;
     slot.text = text;
     slot.size = measure_pango_layout(slot.layout, text);
@@ -784,6 +968,7 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(const Attri
 
   prepared->runs = extract_glyph_runs(ready_layout,
                                       text,
+                                      include_selection_geometry,
                                       prepared->lines,
                                       prepared->clusters,
                                       prepared->text_byte_len,
@@ -799,16 +984,7 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(const Attri
   if (shaped_cache_.size() >= kMaxShapedCacheEntries) {
     shaped_cache_.clear();
   }
-  shaped_cache_[key] = ShapedEntry{text,
-                                   Size{width, height},
-                                   prepared->runs,
-                                   prepared->lines,
-                                   prepared->clusters,
-                                   prepared->line_metrics,
-                                   prepared->text_byte_len,
-                                   prepared->line_count,
-                                   prepared->is_truncated,
-                                   include_line_metrics};
+  shaped_cache_.insert_or_assign(key, ShapedEntry{prepared});
   return prepared;
 }
 

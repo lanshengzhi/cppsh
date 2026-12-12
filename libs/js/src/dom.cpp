@@ -95,23 +95,22 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   if (auto bit = cloned_blocks.find(id); bit != cloned_blocks.end()) {
     ClonedBlock blk = std::move(bit->second);
     cloned_blocks.erase(bit);
+    auto destroy_cloned_desc = [&](NodeId cid) {
+      if (is_node_alive(cid)) {
+        clear_node_tag(cid);
+        if (cid < node_parents.size()) node_parents[cid] = kInvalidNodeId;
+        if (cid < node_children.size()) node_children[cid].clear();
+        ops.push_back(OpDestroyNode{cid});
+        pending_free_node_ids.push_back(cid);
+      }
+    };
     if (blk.ids.empty()) {
       for (uint32_t i = blk.count; i-- > 1;) {
-        NodeId cid = blk.base_id + i;
-        if (is_node_alive(cid)) {
-          clear_node_tag(cid);
-          ops.push_back(OpDestroyNode{cid});
-          pending_free_node_ids.push_back(cid);
-        }
+        destroy_cloned_desc(blk.base_id + i);
       }
     } else {
       for (size_t i = blk.ids.size(); i-- > 1;) {
-        NodeId cid = blk.ids[i];
-        if (is_node_alive(cid)) {
-          clear_node_tag(cid);
-          ops.push_back(OpDestroyNode{cid});
-          pending_free_node_ids.push_back(cid);
-        }
+        destroy_cloned_desc(blk.ids[i]);
       }
     }
   }
@@ -574,6 +573,9 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     } else if (key == "multiline") {
       ip.multiline = JS_ToBool(ctx, val) > 0;
       changed = true;
+    } else if (key == "autoGrow") {
+      ip.auto_grow = (JS_IsUndefined(val) || JS_IsNull(val)) ? true : (JS_ToBool(ctx, val) > 0);
+      changed = true;
     } else if (key == "maxHeight") {
       if (JS_IsNull(val) || JS_IsUndefined(val)) {
         if (ip.max_height.has_value()) {
@@ -755,10 +757,18 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
       wp.resizable = JS_ToBool(ctx, val) > 0;
       changed = true;
     } else if (key == "maximized") {
-      wp.maximized = JS_ToBool(ctx, val) > 0;
+      if (JS_IsUndefined(val) || JS_IsNull(val)) {
+        wp.maximized.reset();
+      } else {
+        wp.maximized = JS_ToBool(ctx, val) > 0;
+      }
       changed = true;
     } else if (key == "fullscreen") {
-      wp.fullscreen = JS_ToBool(ctx, val) > 0;
+      if (JS_IsUndefined(val) || JS_IsNull(val)) {
+        wp.fullscreen.reset();
+      } else {
+        wp.fullscreen = JS_ToBool(ctx, val) > 0;
+      }
       changed = true;
     } else if (key == "customTitlebar") {
       wp.titlebar_style = (JS_ToBool(ctx, val) > 0) ? TitlebarStyle::Custom : TitlebarStyle::Default;
@@ -933,6 +943,9 @@ JSValue JsRuntime::Impl::js_rt_clone(JSContext* ctx, JSValueConst, int argc, JSV
     if (op.base_id + n > self->node_parents.size()) {
       self->node_parents.resize(op.base_id + n, kInvalidNodeId);
     }
+    if (op.base_id + n > self->node_children.size()) {
+      self->node_children.resize(op.base_id + n);
+    }
     for (size_t i = 0; i < n; ++i) {
       const auto& def = tmpl->nodes[i];
       NodeId nid = op.base_id + static_cast<NodeId>(i);
@@ -947,10 +960,7 @@ JSValue JsRuntime::Impl::js_rt_clone(JSContext* ctx, JSValueConst, int argc, JSV
       if (def.parent_index >= 0) {
         NodeId pid = op.base_id + static_cast<NodeId>(def.parent_index);
         self->node_parents[nid] = pid;
-        if (def.has_style && def.style.view.focusable) {
-          if (pid >= self->node_children.size()) {
-            self->node_children.resize(static_cast<size_t>(pid) + 1);
-          }
+        if (!def.is_text_fragment) {
           self->node_children[pid].push_back(nid);
         }
       }
@@ -979,7 +989,7 @@ JSValue JsRuntime::Impl::js_rt_clone(JSContext* ctx, JSValueConst, int argc, JSV
       if (def.parent_index >= 0) {
         NodeId pid = op.ids[static_cast<size_t>(def.parent_index)];
         self->set_node_parent(nid, pid);
-        if (def.has_style && def.style.view.focusable) {
+        if (!def.is_text_fragment) {
           if (pid >= self->node_children.size()) {
             self->node_children.resize(static_cast<size_t>(pid) + 1);
           }

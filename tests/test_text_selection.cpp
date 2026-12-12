@@ -31,8 +31,17 @@ TEST_CASE("PreparedText + PangoTextEngine: hit-testing, word boundaries, and sel
     REQUIRE(sz.width > 40.0f);
     REQUIRE(sz.height > 10.0f);
 
-    auto prepared = engine.layout(text, sz.width, sz.height);
+    // Non-selectable default skips lines/clusters for hot-path throughput
+    auto fast_prepared = engine.layout(text, sz.width, sz.height, /*include_selection_geometry=*/false);
+    REQUIRE(fast_prepared != nullptr);
+    CHECK(fast_prepared->has_selection_geometry == false);
+    CHECK(fast_prepared->lines.empty());
+    CHECK(fast_prepared->clusters.empty());
+    CHECK(fast_prepared->line_count == 1);
+
+    auto prepared = engine.layout(text, sz.width, sz.height, /*include_selection_geometry=*/true);
     REQUIRE(prepared != nullptr);
+    CHECK(prepared->has_selection_geometry == true);
     CHECK(prepared->line_count == 1);
     REQUIRE(prepared->lines.size() == 1);
     REQUIRE(prepared->clusters.size() == 11);
@@ -91,7 +100,7 @@ TEST_CASE("PreparedText + PangoTextEngine: hit-testing, word boundaries, and sel
     // Narrow width forces wrapping across >= 2 lines
     Points wrap_w = 120.0f;
     Size sz = engine.measure(text, wrap_w);
-    auto prepared = engine.layout(text, wrap_w, sz.height);
+    auto prepared = engine.layout(text, wrap_w, sz.height, /*include_selection_geometry=*/true);
     REQUIRE(prepared != nullptr);
     REQUIRE(prepared->line_count >= 2);
     REQUIRE(prepared->lines.size() == prepared->line_count);
@@ -133,7 +142,7 @@ TEST_CASE("PreparedText + PangoTextEngine: hit-testing, word boundaries, and sel
     text.spans.push_back(span);
 
     Size sz = engine.measure(text, 0.0f);
-    auto prepared = engine.layout(text, sz.width, sz.height);
+    auto prepared = engine.layout(text, sz.width, sz.height, /*include_selection_geometry=*/true);
     REQUIRE(prepared != nullptr);
 
     // "Hi " (3 bytes) + "你" (3 bytes: [3,6)) + "好" (3 bytes: [6,9)) + " world" (6 bytes: [9,15))
@@ -167,9 +176,10 @@ class CountingTextEngine final : public TextEngine {
 
   std::shared_ptr<const PreparedText> layout(const AttributedText& text,
                                              Points width,
-                                             Points height) override {
+                                             Points height,
+                                             bool include_selection_geometry = false) override {
     ++layout_calls;
-    return inner_->layout(text, width, height);
+    return inner_->layout(text, width, height, include_selection_geometry);
   }
 
   std::shared_ptr<const PreparedText> recolor(const std::shared_ptr<const PreparedText>& prev,
@@ -857,4 +867,78 @@ mount(() => {
   REQUIRE(engine.dispatch_pointer_move(l2_id, move).js.ok);
 
   CHECK(engine.core().selected_text() == "Cloned line one\nCloned line two");
+}
+
+TEST_CASE("Dynamic <Text selectable> toggle lazily builds selection geometry on demand") {
+  constexpr const char* kBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, text, prop, bindProp, append } from "cppsh:rt";
+
+const canSelect = signal(false);
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: 320, height: 120, padding: 8 });
+
+  const t = element("text");
+  bindProp(t, "selectable", () => canSelect());
+  prop(t, "style", { fontSize: 16 });
+  append(t, text("Lazy geometry test"));
+  append(root, t);
+
+  const btn = element("view");
+  prop(btn, "onPress", () => canSelect.set(true));
+  append(root, btn);
+
+  return root;
+});
+)js";
+
+  HeadlessEngine engine(std::make_shared<PangoTextEngine>(), Size{320.0f, 120.0f});
+  auto init = engine.load_module(kBundle, "lazy_sel.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  NodeId text_id = kInvalidNodeId;
+  NodeId btn_id = kInvalidNodeId;
+  bool initial_has_geom = true;
+  for (const auto& item : init.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      text_id = tl->id;
+      if (tl->layout) initial_has_geom = tl->layout->has_selection_geometry;
+    }
+    if (auto* em = std::get_if<MountSetEventMask>(&item)) {
+      if (em->mask.has(EventMask::kPress)) btn_id = em->id;
+    }
+  }
+  REQUIRE(text_id != kInvalidNodeId);
+  REQUIRE(btn_id != kInvalidNodeId);
+  // Non-selectable text must NOT populate selection geometry on initial mount
+  CHECK(initial_has_geom == false);
+
+  // Toggling selectable -> true lazily upgrades PreparedText with selection geometry
+  auto t_en = engine.dispatch_press(btn_id);
+  REQUIRE_MESSAGE(t_en.js.ok, t_en.js.error);
+  bool upgraded_has_geom = false;
+  for (const auto& item : t_en.batch.items) {
+    if (auto* tl = std::get_if<MountSetTextLayout>(&item)) {
+      if (tl->id == text_id && tl->layout) {
+        upgraded_has_geom = tl->layout->has_selection_geometry;
+      }
+    }
+  }
+  CHECK(upgraded_has_geom == true);
+
+  // Double-click now selects "Lazy" cleanly
+  auto orig = engine.core().node_viewport_origin(text_id);
+  REQUIRE(orig.has_value());
+  PointerEvent dbl;
+  dbl.x = 10.0f;
+  dbl.y = 8.0f;
+  dbl.client_x = orig->x + 10.0f;
+  dbl.client_y = orig->y + 8.0f;
+  dbl.button = 0;
+  dbl.buttons = 1;
+  dbl.click_count = 2;
+  REQUIRE(engine.dispatch_pointer_down(text_id, dbl, 2).js.ok);
+  CHECK(engine.core().selected_text() == "Lazy");
 }

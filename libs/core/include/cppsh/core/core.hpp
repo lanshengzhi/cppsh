@@ -60,6 +60,7 @@ class Core {
   [[nodiscard]] std::optional<Point> node_viewport_origin(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Size> node_scroll_content_size(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Point> node_scroll_offset(NodeId id) const noexcept;
+  void record_scroll_offset(NodeId id, Point offset);
   [[nodiscard]] std::optional<std::string> node_plain_text(NodeId id) const;
   [[nodiscard]] bool node_exists(NodeId id) const noexcept;
   [[nodiscard]] size_t node_count() const noexcept;
@@ -119,6 +120,7 @@ class Core {
     bool has_last_render_state = false;
     bool focused = false;
     bool layout_dirty = true;
+    bool color_dirty = false;
     bool render_dirty = true;
     bool scroll_to_caret = false;
   };
@@ -358,6 +360,7 @@ class Core {
   std::vector<OpSetScrollOffset> pending_scroll_offsets_;
   std::vector<MountSetTextSelection> pending_selection_updates_;
   SelectionState selection_;
+  uint32_t selectable_container_count_ = 0;
   uint64_t commit_counter_ = 0;
 };
 

@@ -328,6 +328,7 @@ void Core::reset() {
   focused_node_ = kInvalidNodeId;
   pending_selection_updates_.clear();
   selection_ = SelectionState{};
+  selectable_container_count_ = 0;
   has_unmounted_nodes_ = false;
   has_detached_roots_ = false;
   layout_dirty_ = true;
@@ -520,19 +521,21 @@ void Core::measure_input_node(const YGNode* yg_node,
   Points font_size = 16.0f;
   std::optional<Points> explicit_lh;
   bool multiline = false;
+  bool auto_grow = true;
   const Node* node = (core && id != kInvalidNodeId) ? core->get_node(id) : nullptr;
   const InputExtra* ix = node ? core->get_extra<InputExtra>(*node) : nullptr;
   if (ix) {
     font_size = ix->props.font_size;
     explicit_lh = ix->props.line_height;
     multiline = ix->props.multiline;
+    auto_grow = ix->props.auto_grow;
   }
 
   Points single_line_h = explicit_lh.value_or(std::ceil(font_size * 1.4f));
   auto wmode = static_cast<YGMeasureMode>(width_mode);
   auto hmode = static_cast<YGMeasureMode>(height_mode);
 
-  if (!multiline || !ix || !core || !core->text_engine_) {
+  if (!multiline || !auto_grow || !ix || !core || !core->text_engine_) {
     out_w = (wmode == YGMeasureModeExactly && std::isfinite(width)) ? width : 160.0f;
     out_h = (hmode == YGMeasureModeExactly && std::isfinite(height)) ? height : single_line_h;
     return;
@@ -820,6 +823,7 @@ void Core::apply_op(const Op& op) {
       ensure_extra<NativeExtra>(node);
     } else if (create->tag == Tag::Selectable) {
       ensure_extra<SelectableExtra>(node);
+      ++selectable_container_count_;
     }
     attach_yoga_node(node);
     layout_dirty_ = true;
@@ -883,6 +887,9 @@ void Core::apply_op(const Op& op) {
             node.text_dirty = true;
             node.text_layout_dirty = true;
             mark_dirty_text(nid);
+          } else if (def.tag == Tag::Selectable) {
+            ensure_extra<SelectableExtra>(node);
+            ++selectable_container_count_;
           }
           // Attach Yoga node directly; skip sync_yoga_style when node has default style
           if (node.yg_node == nullptr) {
@@ -973,7 +980,7 @@ void Core::apply_op(const Op& op) {
 
     if (node->tag == Tag::Input) {
       auto& ix = ensure_extra<InputExtra>(*node);
-      if (node->style.color.has_value()) ix.props.color = *node->style.color;
+      ix.props.color = node->style.color.value_or(Color::black());
       if (node->style.font_size.has_value()) ix.props.font_size = *node->style.font_size;
       if (node->style.font_weight.has_value()) ix.props.font_weight = *node->style.font_weight;
       if (node->style.font_style.has_value()) ix.props.font_style = *node->style.font_style;
@@ -982,13 +989,21 @@ void Core::apply_op(const Op& op) {
       if (node->style.text_align.has_value()) ix.props.text_align = *node->style.text_align;
       if (node->style.font_family.has_value()) ix.props.font_family = *node->style.font_family;
       ix.props.padding = node->style.padding;
-      ix.layout_dirty = true;
-      ix.render_dirty = true;
-      node->extra_dirty = true;
-      mark_dirty_node(node->id);
+
       if (layout_changed || text_metric_changed) {
+        ix.layout_dirty = true;
+        ix.color_dirty = false;
+        ix.render_dirty = true;
+        node->extra_dirty = true;
+        mark_dirty_node(node->id);
         if (node->yg_node) YGNodeMarkDirty(node->yg_node);
         layout_dirty_ = true;
+      } else if (color_changed) {
+        // Color-only update: recolor existing PreparedText without Yoga layout or Pango re-shaping.
+        ix.color_dirty = true;
+        ix.render_dirty = true;
+        node->extra_dirty = true;
+        mark_dirty_node(node->id);
       }
     }
 
@@ -1122,17 +1137,30 @@ void Core::apply_op(const Op& op) {
     if (ix.props == merged && !external_text_changed) return;
 
     bool max_h_changed = (ix.props.max_height != merged.max_height);
+    bool auto_grow_changed = (ix.props.auto_grow != merged.auto_grow);
     bool size_changed =
         (ix.props.font_size != merged.font_size || ix.props.padding != merged.padding ||
-         ix.props.multiline != merged.multiline || max_h_changed ||
+         ix.props.multiline != merged.multiline || max_h_changed || auto_grow_changed ||
          ix.props.line_height != merged.line_height || ix.props.font_style != merged.font_style ||
          ix.props.font_weight != merged.font_weight ||
          ix.props.letter_spacing != merged.letter_spacing ||
          ix.props.font_family != merged.font_family ||
-         (merged.multiline && (external_text_changed || ix.props.placeholder != merged.placeholder)));
+         (merged.multiline && merged.auto_grow &&
+          (external_text_changed || ix.props.placeholder != merged.placeholder)));
+    bool text_or_metrics_changed =
+        size_changed || external_text_changed || ix.props.placeholder != merged.placeholder ||
+        ix.props.secure_text_entry != merged.secure_text_entry ||
+        ix.props.text_align != merged.text_align;
+    bool input_color_changed =
+        (ix.props.color != merged.color) || (ix.props.placeholder_color != merged.placeholder_color);
 
     ix.props = std::move(merged);
-    ix.layout_dirty = true;
+    if (text_or_metrics_changed) {
+      ix.layout_dirty = true;
+      ix.color_dirty = false;
+    } else if (input_color_changed) {
+      ix.color_dirty = true;
+    }
     ix.render_dirty = true;
     if (external_text_changed) {
       ix.scroll_to_caret = true;
@@ -1335,6 +1363,10 @@ void Core::apply_op(const Op& op) {
       }
     }
 
+    if (node->kind == NodeKind::Element && node->tag == Tag::Selectable &&
+        selectable_container_count_ > 0) {
+      --selectable_container_count_;
+    }
     if (node->mounted && node->is_native_view) {
       pending_destroys_.push_back(node->id);
     }
@@ -1566,6 +1598,18 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
     bool frame_changed = check_frame || width_changed;
     if (ix.layout_dirty || !ix.prepared_text || (ix.props.multiline && width_changed)) {
       refresh_input_layout(node, cur_frame, /*force_layout=*/true);
+      ix.color_dirty = false;
+      ix.render_dirty = true;
+    } else if (ix.color_dirty) {
+      ix.color_dirty = false;
+      if (text_engine_ && ix.prepared_text) {
+        bool showing_placeholder = false;
+        AttributedText display_attr = ix.editor.build_display_text(ix.props, showing_placeholder);
+        auto recolored = text_engine_->recolor(ix.prepared_text, display_attr);
+        if (recolored) {
+          ix.prepared_text = std::move(recolored);
+        }
+      }
       ix.render_dirty = true;
     } else if (frame_changed) {
       Size inner = resolve_input_inner_size(node, cur_frame);
@@ -1663,12 +1707,13 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
 
     bool needs_full_layout =
         node.text_layout_dirty || !tx.last_prepared_text ||
+        (eff_selectable && !tx.last_prepared_text->has_selection_geometry) ||
         (width_changed && std::fabs(w - tx.last_prepared_text->wrap_width) > 0.01f);
 
     if (needs_full_layout) {
       node.text_layout_dirty = false;
       node.text_color_dirty = false;
-      auto prepared = text_engine_->layout(tx.cached_attributed_text, w, h);
+      auto prepared = text_engine_->layout(tx.cached_attributed_text, w, h, eff_selectable);
       if (!tx.last_prepared_text || !(*tx.last_prepared_text == *prepared)) {
         tx.last_prepared_text = prepared;
         batch.items.push_back(MountSetTextLayout{node.id, std::move(prepared)});
@@ -1897,6 +1942,9 @@ bool Core::is_text_node_selectable(const Node& node) const noexcept {
     if (tx->props.selectable.has_value()) {
       return *tx->props.selectable;
     }
+  }
+  if (selectable_container_count_ == 0) {
+    return false;
   }
   NodeId cur = node.parent;
   for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
@@ -2424,6 +2472,12 @@ std::optional<Point> Core::node_viewport_origin(NodeId id) const noexcept {
     if (n->tag == Tag::Overlay || n->tag == Tag::Window) {
       break;
     }
+    if (cur != id && n->tag == Tag::Scroll) {
+      if (const auto* sx = get_extra<ScrollExtra>(*n); sx && sx->has_last_scroll_offset) {
+        ox -= sx->last_scroll_offset.x;
+        oy -= sx->last_scroll_offset.y;
+      }
+    }
     if (n->has_last_frame) {
       ox += n->last_frame.x;
       oy += n->last_frame.y;
@@ -2447,6 +2501,14 @@ std::optional<Point> Core::node_scroll_offset(NodeId id) const noexcept {
   const auto* sx = get_extra<ScrollExtra>(*node);
   if (!sx || !sx->has_last_scroll_offset) return std::nullopt;
   return sx->last_scroll_offset;
+}
+
+void Core::record_scroll_offset(NodeId id, Point offset) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Scroll) return;
+  auto& sx = ensure_extra<ScrollExtra>(*node);
+  sx.last_scroll_offset = offset;
+  sx.has_last_scroll_offset = true;
 }
 
 std::optional<std::string> Core::node_plain_text(NodeId id) const {
@@ -2593,7 +2655,7 @@ InputEditResult Core::handle_input_key_down(NodeId id, const KeyEvent& ev) {
     ix.scroll_to_caret = true;
     node->extra_dirty = true;
     mark_dirty_node(node->id);
-    if (ix.props.multiline) {
+    if (ix.props.multiline && ix.props.auto_grow) {
       if (node->yg_node) YGNodeMarkDirty(node->yg_node);
       layout_dirty_ = true;
     }
@@ -2617,7 +2679,7 @@ InputEditResult Core::handle_input_paste(NodeId id, std::string_view text) {
     ix.scroll_to_caret = true;
     node->extra_dirty = true;
     mark_dirty_node(node->id);
-    if (ix.props.multiline) {
+    if (ix.props.multiline && ix.props.auto_grow) {
       if (node->yg_node) YGNodeMarkDirty(node->yg_node);
       layout_dirty_ = true;
     }
@@ -2635,7 +2697,7 @@ bool Core::handle_input_ime_preedit(NodeId id, std::string_view preedit, uint32_
   ix.render_dirty = true;
   ix.scroll_to_caret = true;
   mark_dirty_node(node->id);
-  if (ix.props.multiline) {
+  if (ix.props.multiline && ix.props.auto_grow) {
     if (node->yg_node) YGNodeMarkDirty(node->yg_node);
     layout_dirty_ = true;
   }
@@ -2655,7 +2717,7 @@ InputEditResult Core::handle_input_ime_commit(NodeId id, std::string_view text) 
     ix.scroll_to_caret = true;
     node->extra_dirty = true;
     mark_dirty_node(node->id);
-    if (ix.props.multiline) {
+    if (ix.props.multiline && ix.props.auto_grow) {
       if (node->yg_node) YGNodeMarkDirty(node->yg_node);
       layout_dirty_ = true;
     }
@@ -2664,7 +2726,7 @@ InputEditResult Core::handle_input_ime_commit(NodeId id, std::string_view text) 
     ix.render_dirty = true;
     ix.scroll_to_caret = true;
     mark_dirty_node(node->id);
-    if (ix.props.multiline) {
+    if (ix.props.multiline && ix.props.auto_grow) {
       if (node->yg_node) YGNodeMarkDirty(node->yg_node);
       layout_dirty_ = true;
     }

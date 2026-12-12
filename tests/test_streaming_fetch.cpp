@@ -1121,3 +1121,76 @@ TEST_CASE("Streaming fetch (Engine): abort during .text() body buffering, networ
   server.stop();
   CHECK(text_closed.load());
 }
+
+TEST_CASE("Streaming fetch: for-await releases res.body.locked upon normal EOF (sync & async)") {
+  Gate send_second;
+  LoopbackHttpServer server([&](const LoopbackHttpServer::Request& req,
+                                LoopbackHttpServer::Connection& conn) {
+    if (req.path == "/stream") {
+      conn.send_all(
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Type: text/plain\r\n"
+          "Transfer-Encoding: chunked\r\n"
+          "\r\n");
+      conn.send_all(make_chunked("part1-"));
+      if (!send_second.wait(std::chrono::milliseconds(3000))) return;
+      conn.send_all(make_chunked("part2"));
+      conn.send_all("0\r\n\r\n");
+    } else {
+      std::string body = "buffered";
+      conn.send_all(
+          "HTTP/1.1 200 OK\r\n"
+          "Content-Length: " + std::to_string(body.size()) + "\r\n"
+          "\r\n" + body);
+    }
+  });
+
+  EngineTextObserver obs;
+  Engine::Config cfg;
+  cfg.on_mount = obs.mount_sink();
+  cfg.on_error = obs.error_sink();
+
+  std::string script =
+      "import { mount, signal } from 'cppsh';\n"
+      "import { element, insert } from 'cppsh:rt';\n"
+      "const out = signal('init');\n"
+      "(async () => {\n"
+      "  const dec = new TextDecoder();\n"
+      "  // 1. Streaming EOF (pending read resolved on close)\n"
+      "  const r1 = await fetch('" + server.url("/stream") + "');\n"
+      "  const lockBefore1 = r1.body.locked;\n"
+      "  let lockDuring1 = false;\n"
+      "  let txt1 = '';\n"
+      "  for await (const ch of r1.body) {\n"
+      "    if (r1.body.locked) lockDuring1 = true;\n"
+      "    txt1 += dec.decode(ch, { stream: true });\n"
+      "    out.set('MID:' + txt1);\n"
+      "  }\n"
+      "  const lockAfter1 = r1.body.locked;\n"
+      "  // 2. Buffered EOF (stream already closed before final next())\n"
+      "  const r2 = await fetch('" + server.url("/fast") + "');\n"
+      "  await new Promise((res) => setTimeout(res, 20));\n"
+      "  let txt2 = '';\n"
+      "  for await (const ch of r2.body) {\n"
+      "    txt2 += dec.decode(ch);\n"
+      "  }\n"
+      "  const lockAfter2 = r2.body.locked;\n"
+      "  out.set(`OK:${lockBefore1},${lockDuring1},${lockAfter1},${txt1}|${lockAfter2},${txt2}`);\n"
+      "})();\n"
+      "mount(() => { const t = element('text'); insert(t, () => out()); return t; });\n";
+
+  {
+    Engine engine(std::move(cfg));
+    engine.load_module(script, "for_await_unlock.js");
+    bool got_mid = obs.wait_for_contains("MID:part1-", std::chrono::milliseconds(2000));
+    send_second.open();
+    REQUIRE_MESSAGE(got_mid, "got: " << obs.latest());
+    REQUIRE_MESSAGE(
+        obs.wait_for_contains("OK:false,true,false,part1-part2|false,buffered",
+                              std::chrono::milliseconds(3000)),
+        "got: " << obs.latest());
+    CHECK(obs.errors().empty());
+    engine.stop();
+  }
+  server.stop();
+}

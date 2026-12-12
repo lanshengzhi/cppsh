@@ -709,3 +709,115 @@ mount(() => component(Window, { id: "main", title: "AsyncKeys", children: App })
 
   CHECK(errors.empty());
 }
+
+TEST_CASE("Hoisted template/clone nested focusables & ref.focus() modal focus-trap enforcement") {
+  constexpr const char* kBundle = R"js(
+import { mount, signal } from "cppsh";
+import { element, prop, append, template, clone, cond, insert } from "cppsh:rt";
+
+const modalOpen = signal(false);
+const log = signal("");
+const push = (s) => log.update((p) => (p ? p + "|" + s : s));
+
+// Hoisted static subtree with a focusable leaf nested 2 levels below the template root!
+const nestedTmpl = template([
+  "view",
+  { width: 200, height: 80 },
+  [
+    "view",
+    { padding: 4 },
+    ["view", { width: 80, height: 24, focusable: true }],
+  ],
+]);
+
+let outsideRef = null;
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { width: 400, height: 300 });
+
+  const outside = element("view");
+  prop(outside, "style", { focusable: true, width: 80, height: 24 });
+  prop(outside, "onFocus", () => push("outside-focus"));
+  prop(outside, "ref", (el) => { outsideRef = el; });
+  append(root, outside);
+
+  // Hoisted nested template inside main tree
+  append(root, clone(nestedTmpl));
+
+  // Toggle button to open modal + attempt escaping via outsideRef.focus()
+  const openBtn = element("view");
+  prop(openBtn, "onPress", () => modalOpen.set(true));
+  append(root, openBtn);
+
+  const escapeBtn = element("view");
+  prop(escapeBtn, "onPress", () => {
+    if (outsideRef) outsideRef.focus();
+  });
+  append(root, escapeBtn);
+
+  // Modal overlay whose focusable is nested inside a hoisted template/clone subtree!
+  insert(
+    root,
+    cond(
+      () => modalOpen(),
+      () => {
+        const ov = element("overlay");
+        prop(ov, "modal", true);
+        append(ov, clone(nestedTmpl));
+        return ov;
+      }
+    )
+  );
+
+  const out = element("text");
+  insert(out, () => log());
+  append(root, out);
+
+  return root;
+});
+)js";
+
+  HeadlessEngine engine(nullptr, Size{400.0f, 300.0f});
+  auto init = engine.load_module(kBundle, "template_focus_trap.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+
+  std::vector<NodeId> press_btns;
+  NodeId outside_id = kInvalidNodeId;
+  NodeId cloned_focusable_id = kInvalidNodeId;
+  for (const auto& item : init.batch.items) {
+    if (const auto* em = std::get_if<MountSetEventMask>(&item)) {
+      if (em->mask.has(EventMask::kPress)) press_btns.push_back(em->id);
+      if (em->mask.has(EventMask::kFocus)) outside_id = em->id;
+    }
+    if (const auto* vs = std::get_if<MountSetViewStyle>(&item)) {
+      if (vs->style.focusable && vs->id != outside_id) {
+        cloned_focusable_id = vs->id;
+      }
+    }
+  }
+  REQUIRE(press_btns.size() == 2);
+  REQUIRE(outside_id != kInvalidNodeId);
+  REQUIRE(cloned_focusable_id != kInvalidNodeId);
+
+  // 1. Tab traversal discovers the focusable nested 2 levels deep inside hoisted template/clone!
+  REQUIRE(engine.dispatch_focus(outside_id).js.ok);
+  REQUIRE(engine.js().focused_node() == outside_id);
+
+  auto t_tab = engine.dispatch_key_down(kInvalidNodeId, KeyEvent{"Tab"});
+  REQUIRE_MESSAGE(t_tab.js.ok, t_tab.js.error);
+  CHECK(engine.js().focused_node() == cloned_focusable_id);
+
+  // 2. Open modal overlay -> modal discovers its own nested template focusable automatically
+  auto t_open = engine.dispatch_press(press_btns[0]);
+  REQUIRE_MESSAGE(t_open.js.ok, t_open.js.error);
+  NodeId modal_focus_id = engine.js().focused_node();
+  CHECK(modal_focus_id != kInvalidNodeId);
+  CHECK(modal_focus_id != outside_id);
+  CHECK(modal_focus_id != cloned_focusable_id);
+
+  // 3. Calling outsideRef.focus() while modal is open MUST stay trapped inside the modal!
+  auto t_escape = engine.dispatch_press(press_btns[1]);
+  REQUIRE_MESSAGE(t_escape.js.ok, t_escape.js.error);
+  CHECK(engine.js().focused_node() == modal_focus_id);
+}

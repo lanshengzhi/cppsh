@@ -428,6 +428,7 @@ TurnResult HeadlessEngine::dispatch_submit(NodeId node_id, std::string_view text
 
 TurnResult HeadlessEngine::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   TurnResult res;
+  core_.record_scroll_offset(node_id, Point{metrics.x, metrics.y});
   res.js = js_->dispatch_scroll(node_id, metrics);
   res.batch = commit_and_settle(core_, *js_);
   return res;
@@ -482,8 +483,23 @@ TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key
         clipboard_text_ = *edit.clipboard_write;
       }
       if (edit.request_paste) {
-        InputEditResult pasted = core_.handle_input_paste(target, clipboard_text_);
-        if (pasted.text_changed) edit.text_changed = true;
+        std::string paste_text;
+        bool has_paste_text = false;
+        if (desktop_services_.clipboard_read_text) {
+          desktop_services_.clipboard_read_text([&](DesktopStringResult r) {
+            if (r.ok) {
+              paste_text = std::move(r.value);
+              has_paste_text = true;
+            }
+          });
+        } else {
+          paste_text = clipboard_text_;
+          has_paste_text = true;
+        }
+        if (has_paste_text) {
+          InputEditResult pasted = core_.handle_input_paste(target, paste_text);
+          if (pasted.text_changed) edit.text_changed = true;
+        }
       }
       if (edit.text_changed) {
         std::string txt = core_.input_text(target).value_or("");
@@ -583,6 +599,13 @@ TurnResult HeadlessEngine::dispatch_pointer_down(NodeId node_id,
     core_.handle_input_pointer_down(node_id, ev.x, ev.y, ev.shift, effective_click_count);
   } else if (js_->pointer_capture_target(ev.pointer_id) == kInvalidNodeId) {
     core_.handle_pointer_down(node_id, ev);
+    if (core_.is_selecting(ev.pointer_id) && core_.is_input_node(js_->focused_node())) {
+      auto br = js_->blur_focused();
+      if (!br.ok && res.js.ok) res.js = std::move(br);
+      auto bops = js_->take_ops();
+      core_.apply(bops);
+      core_.set_focused_node(js_->focused_node());
+    }
   } else if (ev.button == 0) {
     core_.clear_selection();
   }
@@ -1260,6 +1283,7 @@ void Engine::thread_main() {
         report_eval(js->dispatch_submit(sub->node_id, sub->text), false);
         needs_commit = true;
       } else if (auto* scr = std::get_if<CmdScroll>(&cmd)) {
+        core.record_scroll_offset(scr->node_id, Point{scr->metrics.x, scr->metrics.y});
         report_eval(js->dispatch_scroll(scr->node_id, scr->metrics), false);
         needs_commit = true;
       } else if (auto* dis = std::get_if<CmdDismiss>(&cmd)) {
@@ -1397,6 +1421,12 @@ void Engine::thread_main() {
               pd->node_id, ev.x, ev.y, ev.shift, effective_click_count);
         } else if (js->pointer_capture_target(ev.pointer_id) == kInvalidNodeId) {
           core.handle_pointer_down(pd->node_id, ev);
+          if (core.is_selecting(ev.pointer_id) && core.is_input_node(js->focused_node())) {
+            report_eval(js->blur_focused(), false);
+            auto bops = js->take_ops();
+            core.apply(bops);
+            core.set_focused_node(js->focused_node());
+          }
         } else if (ev.button == 0) {
           core.clear_selection();
         }

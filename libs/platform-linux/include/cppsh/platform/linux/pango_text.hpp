@@ -31,9 +31,11 @@ class PangoTextEngine final : public TextEngine {
   PangoTextEngine& operator=(const PangoTextEngine&) = delete;
 
   [[nodiscard]] Size measure(const AttributedText& text, Points max_width) override;
-  [[nodiscard]] std::shared_ptr<const PreparedText> layout(const AttributedText& text,
-                                                           Points width,
-                                                           Points height) override;
+  [[nodiscard]] std::shared_ptr<const PreparedText> layout(
+      const AttributedText& text,
+      Points width,
+      Points height,
+      bool include_selection_geometry = false) override;
   [[nodiscard]] std::shared_ptr<const PreparedText> layout_with_metrics(
       const AttributedText& text,
       Points width,
@@ -61,35 +63,15 @@ class PangoTextEngine final : public TextEngine {
   };
 
   struct ShapedEntry {
-    AttributedText text;
-    Size size;
-    std::vector<GlyphRun> runs;
-    std::vector<TextLine> lines;
-    std::vector<TextCluster> clusters;
-    std::vector<TextLineMetrics> line_metrics;
-    uint32_t text_byte_len = 0;
-    uint32_t line_count = 0;
-    bool is_truncated = false;
-    bool has_line_metrics = false;
+    std::shared_ptr<const PreparedText> prepared;
   };
 
-  struct FontDescKey {
+  struct FontDescEntry {
     std::string family;
     int32_t size_pu = 0;
     FontWeight weight = FontWeight::Normal;
     FontStyle style = FontStyle::Normal;
-
-    bool operator==(const FontDescKey&) const = default;
-  };
-
-  struct FontDescKeyHash {
-    size_t operator()(const FontDescKey& k) const noexcept {
-      size_t h = std::hash<std::string>{}(k.family);
-      h ^= static_cast<size_t>(k.size_pu) * 0x9e3779b97f4a7c15ULL;
-      h ^= static_cast<size_t>(k.weight) << 1;
-      h ^= static_cast<size_t>(k.style) << 17;
-      return h;
-    }
+    PangoFontDescription* desc = nullptr;
   };
 
   struct FontMetricsInfo {
@@ -99,23 +81,34 @@ class PangoTextEngine final : public TextEngine {
     Points strikethrough_thickness = 1.0f;
   };
 
+  struct FontInfo {
+    std::string desc;
+    FontMetricsInfo metrics;
+  };
+
   static constexpr size_t kLayoutRingSize = 64;
 
   struct LayoutSlot {
     PangoLayout* layout = nullptr;
     MeasureKey key{0, -1};
     bool valid = false;
+    bool has_clamping = false;
+    bool has_attrs = false;
+    bool wrap_initialized = false;
+    const PangoFontDescription* last_font_desc = nullptr;
+    TextAlign last_align = TextAlign::Left;
+    int last_width_pu = -1;
     AttributedText text;
     Size size{};
   };
 
   static uint64_t hash_text_metrics(const AttributedText& text) noexcept;
   PangoFontDescription* get_font_desc(const TextStyle& style);
-  void configure_fast(PangoLayout* layout, const AttributedText& text, Points max_width);
-  const std::string& describe_font_cached(PangoFont* font);
-  const FontMetricsInfo& get_font_metrics_cached(PangoFont* font);
+  void configure_fast(LayoutSlot& slot, const AttributedText& text, Points max_width);
+  const FontInfo& get_font_info_cached(PangoFont* font);
   std::vector<GlyphRun> extract_glyph_runs(PangoLayout* layout,
                                            const AttributedText& text,
+                                           bool include_selection_geometry,
                                            std::vector<TextLine>& out_lines,
                                            std::vector<TextCluster>& out_clusters,
                                            uint32_t& out_text_byte_len,
@@ -126,6 +119,7 @@ class PangoTextEngine final : public TextEngine {
   std::shared_ptr<const PreparedText> layout_internal(const AttributedText& text,
                                                       Points width,
                                                       Points height,
+                                                      bool include_selection_geometry,
                                                       bool include_line_metrics);
 
   PangoFontMap* font_map_ = nullptr;
@@ -134,11 +128,12 @@ class PangoTextEngine final : public TextEngine {
   std::array<LayoutSlot, kLayoutRingSize> layout_ring_{};
   size_t ring_cursor_ = 0;
 
-  std::unordered_map<FontDescKey, PangoFontDescription*, FontDescKeyHash> font_desc_objs_;
+  std::vector<FontDescEntry> font_desc_objs_;
   std::unordered_map<MeasureKey, MeasureEntry, MeasureKeyHash> measure_cache_;
   std::unordered_map<MeasureKey, ShapedEntry, MeasureKeyHash> shaped_cache_;
-  std::unordered_map<PangoFont*, std::string> font_desc_cache_;
-  std::unordered_map<PangoFont*, FontMetricsInfo> font_metrics_cache_;
+  std::unordered_map<PangoFont*, FontInfo> font_info_cache_;
+  PangoFont* last_font_ = nullptr;
+  const FontInfo* last_font_info_ = nullptr;
 };
 
 }  // namespace cppsh::linux_platform

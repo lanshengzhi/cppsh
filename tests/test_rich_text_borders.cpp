@@ -298,11 +298,13 @@ class CountingTextEngine final : public TextEngine {
     return inner_->measure(text, max_width);
   }
 
-  [[nodiscard]] std::shared_ptr<const PreparedText> layout(const AttributedText& text,
-                                                           Points width,
-                                                           Points height) override {
+  [[nodiscard]] std::shared_ptr<const PreparedText> layout(
+      const AttributedText& text,
+      Points width,
+      Points height,
+      bool include_selection_geometry = false) override {
     ++layout_calls;
-    return inner_->layout(text, width, height);
+    return inner_->layout(text, width, height, include_selection_geometry);
   }
 
   [[nodiscard]] std::shared_ptr<const PreparedText> recolor(

@@ -315,6 +315,7 @@ declare module "cppsh" {
     editable?: boolean;
     secureTextEntry?: boolean;
     multiline?: boolean;
+    autoGrow?: boolean;
     maxHeight?: number;
     selectionColor?: string;
     caretColor?: string;
@@ -423,24 +424,11 @@ declare module "cppsh/desktop" {
     ElementHandle,
     ElementRef,
     FileDropEvent,
+    KeyEvent,
     PointerEvent,
   } from "cppsh";
 
-  export type { FileDropEvent };
-
-  export interface KeyEvent {
-    key: string;
-    ctrl: boolean;
-    shift: boolean;
-    alt: boolean;
-    meta: boolean;
-    repeat: boolean;
-    target: import("cppsh").ElementHandle;
-    currentTarget: import("cppsh").ElementHandle;
-    readonly defaultPrevented: boolean;
-    preventDefault(): void;
-    stopPropagation(): void;
-  }
+  export type { FileDropEvent, KeyEvent };
 
   export type TitlebarStyle = "default" | "custom" | "hidden";
 
@@ -641,7 +629,7 @@ declare class WebSocket {
   onclose: ((event: WebSocketCloseEvent) => void) | null;
 
   constructor(
-    url: string,
+    url: string | URL,
     protocolsOrOptions?: string | string[] | WebSocketOptions,
     options?: WebSocketOptions
   );

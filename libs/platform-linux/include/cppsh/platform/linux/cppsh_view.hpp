@@ -42,10 +42,25 @@ struct InputEventCallbacks {
   std::function<void(NodeId, Points, Points)> on_scroll;
   std::function<void(NodeId, std::string, uint32_t)> on_ime_preedit;
   std::function<void(NodeId, std::string)> on_ime_commit;
-  std::function<void(NodeId, PointerEvent, int)> on_pointer_down;
-  std::function<void(NodeId, PointerEvent)> on_pointer_move;
-  std::function<void(NodeId, PointerEvent)> on_pointer_up;
 };
+
+// Tracks multi-click cadence (1, 2, 3) using GTK's double-click time & distance settings.
+struct ClickTracker {
+  guint32 last_press_time = 0;
+  Points last_x = 0.0f;
+  Points last_y = 0.0f;
+  int32_t click_count = 0;
+
+  [[nodiscard]] int32_t record_press(guint32 event_time, Points x, Points y) noexcept;
+};
+
+// Shared GDK surface->root/target coordinate transform + PointerEvent builder.
+[[nodiscard]] bool gdk_event_to_pointer_event(GdkEvent* event,
+                                              GtkWidget* root_widget,
+                                              GtkWidget* target_widget,
+                                              int32_t pointer_id,
+                                              PointerEvent& out);
+[[nodiscard]] GtkWidget* cppsh_view_find_surface_root(GtkWidget* widget);
 
 // Per-Surface main-thread cache for PangoFont and decoded GdkTexture objects.
 // Owned by CppshSurface::State (eliminates cross-Surface global mutable singletons).
@@ -116,6 +131,7 @@ void cppsh_view_set_focus_callbacks(CppshView* self,
                                     std::function<void(NodeId)> on_focus,
                                     std::function<void(NodeId)> on_blur);
 void cppsh_view_grab_focus(CppshView* self);
+void cppsh_view_restart_caret_blink(CppshView* self);
 void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> on_resize);
 
 [[nodiscard]] NodeId cppsh_view_get_node_id(CppshView* self);

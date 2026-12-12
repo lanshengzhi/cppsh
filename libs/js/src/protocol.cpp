@@ -709,4 +709,104 @@ JSValue native_value_to_js(JSContext* ctx, const NativeValue& val) {
   return JS_UNDEFINED;
 }
 
+JsBufferView extract_js_buffer_view(JSContext* ctx, JSValueConst val) {
+  JsBufferView out;
+  out.ctx = ctx;
+
+  if (JS_IsArrayBuffer(val)) {
+    size_t sz = 0;
+    uint8_t* p = JS_GetArrayBuffer(ctx, &sz, val);
+    if (!p && sz == 0) {
+      JSValue exc = JS_GetException(ctx);
+      if (!JS_IsNull(exc) && !JS_IsUndefined(exc)) {
+        JS_Throw(ctx, exc);
+        out.status = JsBufferResult::Exception;
+        return out;
+      }
+      JS_FreeValue(ctx, exc);
+    }
+    out.data = p;
+    out.length = sz;
+    out.status = JsBufferResult::Ok;
+    return out;
+  }
+
+  if (JS_GetTypedArrayType(val) >= 0) {
+    size_t byte_offset = 0;
+    size_t byte_length = 0;
+    size_t bpe = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(ctx, val, &byte_offset, &byte_length, &bpe);
+    if (JS_IsException(ab)) {
+      out.status = JsBufferResult::Exception;
+      return out;
+    }
+    size_t ab_size = 0;
+    uint8_t* p = JS_GetArrayBuffer(ctx, &ab_size, ab);
+    if ((!p && byte_length > 0) || byte_offset + byte_length > ab_size) {
+      JS_FreeValue(ctx, ab);
+      JS_ThrowTypeError(ctx, "detached or invalid ArrayBufferView");
+      out.status = JsBufferResult::Exception;
+      return out;
+    }
+    out.owner_ab = ab;
+    out.data = p ? (p + byte_offset) : nullptr;
+    out.length = byte_length;
+    out.status = JsBufferResult::Ok;
+    return out;
+  }
+
+  if (JS_IsDataView(val)) {
+    JSValue ab = JS_GetPropertyStr(ctx, val, "buffer");
+    if (JS_IsException(ab)) {
+      out.status = JsBufferResult::Exception;
+      return out;
+    }
+    JSValue off_v = JS_GetPropertyStr(ctx, val, "byteOffset");
+    JSValue len_v = JS_GetPropertyStr(ctx, val, "byteLength");
+    int64_t offset = 0;
+    int64_t byte_length = 0;
+    bool err = JS_IsException(off_v) || JS_IsException(len_v) ||
+               JS_ToInt64(ctx, &offset, off_v) < 0 || JS_ToInt64(ctx, &byte_length, len_v) < 0;
+    JS_FreeValue(ctx, off_v);
+    JS_FreeValue(ctx, len_v);
+    if (err || offset < 0 || byte_length < 0) {
+      JS_FreeValue(ctx, ab);
+      out.status = JsBufferResult::Exception;
+      return out;
+    }
+    size_t ab_size = 0;
+    uint8_t* p = JS_GetArrayBuffer(ctx, &ab_size, ab);
+    if ((!p && byte_length > 0) ||
+        static_cast<size_t>(offset) + static_cast<size_t>(byte_length) > ab_size) {
+      JS_FreeValue(ctx, ab);
+      JS_ThrowTypeError(ctx, "detached or invalid DataView");
+      out.status = JsBufferResult::Exception;
+      return out;
+    }
+    out.owner_ab = ab;
+    out.data = p ? (p + static_cast<size_t>(offset)) : nullptr;
+    out.length = static_cast<size_t>(byte_length);
+    out.status = JsBufferResult::Ok;
+    return out;
+  }
+
+  out.status = JsBufferResult::NotBuffer;
+  return out;
+}
+
+bool copy_js_buffer_bytes(JSContext* ctx, JSValueConst val, std::vector<uint8_t>& out) {
+  JsBufferView view = extract_js_buffer_view(ctx, val);
+  if (view.status == JsBufferResult::Exception) {
+    JS_FreeValue(ctx, JS_GetException(ctx));
+    return false;
+  }
+  if (!view.ok()) return false;
+  if (view.length > 0 && view.data) {
+    out.assign(view.data, view.data + view.length);
+  } else {
+    out.clear();
+  }
+  return true;
+}
+
 }  // namespace cppsh::detail

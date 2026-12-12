@@ -565,30 +565,77 @@ Size FallbackTextEngine::measure(const AttributedText& text, Points max_width) {
     return Size{0.0f, 0.0f};
   }
 
-  PreparedText tmp;
-  populate_fallback_prepared(tmp, text, max_width, /*include_metrics=*/false,
-                             /*respect_number_of_lines=*/true);
-  Points out_w = 0.0f;
-  Points out_h = 0.0f;
-  for (const auto& ln : tmp.lines) {
-    out_w = std::max(out_w, std::ceil(ln.width));
-    out_h = std::max(out_h, ln.y + ln.height);
+  Points max_font = 16.0f;
+  std::optional<Points> explicit_lh;
+  for (const auto& span : text.spans) {
+    max_font = std::max(max_font, span.style.font_size);
+    if (span.style.line_height.has_value() && *span.style.line_height > 0.0f) {
+      explicit_lh = explicit_lh.has_value() ? std::max(*explicit_lh, *span.style.line_height)
+                                            : *span.style.line_height;
+    }
   }
-  if (max_width > 0.0f && std::isfinite(max_width) && tmp.lines.size() > 1) {
+  const Points line_h = explicit_lh.value_or(std::ceil(max_font * 1.25f));
+  const bool wrap = (max_width > 0.0f && std::isfinite(max_width));
+  const int32_t max_lines = (text.number_of_lines > 0) ? text.number_of_lines : INT32_MAX;
+
+  Points pen_x = 0.0f;
+  Points max_line_w = 0.0f;
+  int32_t finished_lines = 0;
+
+  for (const auto& span : text.spans) {
+    Points cw = span.style.font_size * 0.6f + span.style.letter_spacing;
+    if (cw <= 0.0f) cw = 9.6f;
+    size_t pos = 0;
+    while (pos < span.text.size()) {
+      if (finished_lines >= max_lines) break;
+      uint32_t cp = decode_utf8_next(span.text, pos);
+      if (cp == '\n') {
+        max_line_w = std::max(max_line_w, std::ceil(pen_x));
+        ++finished_lines;
+        pen_x = 0.0f;
+        continue;
+      }
+      if (wrap && pen_x > 0.0f && pen_x + cw > max_width && finished_lines + 1 < max_lines) {
+        max_line_w = std::max(max_line_w, std::ceil(pen_x));
+        ++finished_lines;
+        pen_x = 0.0f;
+      }
+      pen_x += cw;
+    }
+  }
+
+  int32_t total_lines = finished_lines;
+  if (finished_lines < max_lines) {
+    max_line_w = std::max(max_line_w, std::ceil(pen_x));
+    ++total_lines;
+  }
+  Points out_w = max_line_w;
+  if (wrap && total_lines > 1) {
     out_w = std::min(out_w, max_width);
   }
-  return Size{out_w, out_h};
+  return Size{out_w, static_cast<Points>(total_lines) * line_h};
 }
 
 std::shared_ptr<const PreparedText> FallbackTextEngine::layout(const AttributedText& text,
                                                                Points width,
-                                                               Points height) {
+                                                               Points height,
+                                                               bool include_selection_geometry) {
   auto prepared = std::make_shared<PreparedText>();
   prepared->content = text;
   prepared->wrap_width = width;
   prepared->measured_size = Size{width, height};
-  populate_fallback_prepared(*prepared, text, width, /*include_metrics=*/false,
-                             /*respect_number_of_lines=*/true);
+  if (include_selection_geometry) {
+    populate_fallback_prepared(*prepared, text, width, /*include_metrics=*/false,
+                               /*respect_number_of_lines=*/true);
+    prepared->has_selection_geometry = true;
+  } else {
+    uint32_t total_bytes = 0;
+    for (const auto& span : text.spans) {
+      total_bytes += static_cast<uint32_t>(span.text.size());
+    }
+    prepared->text_byte_len = total_bytes;
+    prepared->has_selection_geometry = false;
+  }
   return prepared;
 }
 
@@ -602,6 +649,7 @@ std::shared_ptr<const PreparedText> FallbackTextEngine::layout_with_metrics(
   prepared->measured_size = Size{width, height};
   populate_fallback_prepared(*prepared, text, width, /*include_metrics=*/true,
                              /*respect_number_of_lines=*/false);
+  prepared->has_selection_geometry = true;
   return prepared;
 }
 

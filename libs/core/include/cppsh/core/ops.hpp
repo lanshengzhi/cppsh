@@ -43,6 +43,7 @@ struct InputProps {
   bool editable = true;
   bool secure_text_entry = false;
   bool multiline = false;
+  bool auto_grow = true;
   std::optional<Points> max_height;
   Color color = Color::black();
   Color placeholder_color = Color::rgba(0.43f, 0.47f, 0.51f, 1.0f);
@@ -100,8 +101,8 @@ struct WindowProps {
   bool is_primary = false;
   bool decorated = true;
   bool resizable = true;
-  bool maximized = false;
-  bool fullscreen = false;
+  std::optional<bool> maximized;
+  std::optional<bool> fullscreen;
   TitlebarStyle titlebar_style = TitlebarStyle::Default;
   Points titlebar_height = 0.0f;
 

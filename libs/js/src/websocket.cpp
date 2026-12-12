@@ -335,30 +335,17 @@ struct JsRuntime::Impl::WsOps {
       frame.data.assign(
           reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + len);
       JS_FreeCString(ctx, s);
-    } else if (JS_IsArrayBuffer(arg)) {
-      size_t len = 0;
-      uint8_t* ptr = JS_GetArrayBuffer(ctx, &len, arg);
-      if (!ptr && len > 0) return JS_EXCEPTION;
-      frame.is_binary = true;
-      if (len > 0) frame.data.assign(ptr, ptr + len);
     } else if (JS_IsObject(arg)) {
-      size_t byte_offset = 0;
-      size_t byte_len = 0;
-      size_t elem_size = 0;
-      JSValue ab = JS_GetTypedArrayBuffer(ctx, arg, &byte_offset, &byte_len, &elem_size);
-      if (!JS_IsException(ab)) {
-        size_t ab_len = 0;
-        uint8_t* ab_ptr = JS_GetArrayBuffer(ctx, &ab_len, ab);
-        if (ab_ptr && byte_offset + byte_len <= ab_len) {
-          frame.is_binary = true;
-          if (byte_len > 0) {
-            frame.data.assign(ab_ptr + byte_offset, ab_ptr + byte_offset + byte_len);
-          }
+      detail::JsBufferView bv = detail::extract_js_buffer_view(ctx, arg);
+      if (bv.status == detail::JsBufferResult::Exception) {
+        return JS_EXCEPTION;
+      }
+      if (bv.ok()) {
+        frame.is_binary = true;
+        if (bv.length > 0 && bv.data) {
+          frame.data.assign(bv.data, bv.data + bv.length);
         }
-        JS_FreeValue(ctx, ab);
       } else {
-        JSValue exc = JS_GetException(ctx);
-        JS_FreeValue(ctx, exc);
         std::string s = js_to_std_string(ctx, arg);
         frame.is_binary = false;
         frame.data.assign(s.begin(), s.end());

@@ -1038,3 +1038,29 @@ TEST_CASE("Engine: abrupt WebSocket cancellation during hot reload and shutdown,
   CHECK(errors.empty());
   CHECK(stall_server.accepted_count() >= 1);
 }
+
+TEST_CASE("WebSocket constructor accepts URL instance") {
+  std::vector<WsConnectRequest> connects;
+  HeadlessEngine::Options opts;
+  opts.ws_transport.connect = [&](uint64_t, WsConnectRequest req) {
+    connects.push_back(std::move(req));
+  };
+
+  constexpr const char* kBundle = R"js(
+import { mount } from "cppsh";
+import { element } from "cppsh:rt";
+
+const u = new URL("ws://127.0.0.1:9000/chat?room=ade");
+const ws = new WebSocket(u);
+if (ws.url !== "ws://127.0.0.1:9000/chat?room=ade") {
+  throw new Error("unexpected ws.url: " + ws.url);
+}
+mount(() => element("view"));
+)js";
+
+  HeadlessEngine engine(std::move(opts));
+  auto init = engine.load_module(kBundle, "ws_url_obj.js");
+  REQUIRE_MESSAGE(init.js.ok, init.js.error);
+  REQUIRE(connects.size() == 1);
+  CHECK(connects[0].url == "ws://127.0.0.1:9000/chat?room=ade");
+}
