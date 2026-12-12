@@ -20,6 +20,13 @@ struct ScrollConfig {
   constexpr bool operator==(const ScrollConfig&) const = default;
 };
 
+struct TextProps {
+  int32_t number_of_lines = 0;  // 0 => unlimited
+  EllipsizeMode ellipsize_mode = EllipsizeMode::Tail;
+
+  constexpr bool operator==(const TextProps&) const = default;
+};
+
 struct InputProps {
   std::string value;
   std::string placeholder;
@@ -150,6 +157,11 @@ struct OpSetText {
   std::string text;
 };
 
+struct OpSetTextProps {
+  NodeId id = kInvalidNodeId;
+  TextProps props;
+};
+
 struct OpSetEventMask {
   NodeId id = kInvalidNodeId;
   EventMask mask;
@@ -225,6 +237,7 @@ using Op = std::variant<OpCreateElement,
                         OpCreateTemplate,
                         OpSetStyle,
                         OpSetText,
+                        OpSetTextProps,
                         OpSetEventMask,
                         OpSetScrollConfig,
                         OpSetInputProps,

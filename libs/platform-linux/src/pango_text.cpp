@@ -27,6 +27,70 @@ PangoWeight to_pango_weight(FontWeight w) noexcept {
   return PANGO_WEIGHT_NORMAL;
 }
 
+PangoStyle to_pango_style(FontStyle s) noexcept {
+  switch (s) {
+    case FontStyle::Normal:
+      return PANGO_STYLE_NORMAL;
+    case FontStyle::Italic:
+      return PANGO_STYLE_ITALIC;
+  }
+  return PANGO_STYLE_NORMAL;
+}
+
+PangoEllipsizeMode to_pango_ellipsize(EllipsizeMode m) noexcept {
+  switch (m) {
+    case EllipsizeMode::Tail:
+      return PANGO_ELLIPSIZE_END;
+    case EllipsizeMode::Middle:
+      return PANGO_ELLIPSIZE_MIDDLE;
+    case EllipsizeMode::Start:
+      return PANGO_ELLIPSIZE_START;
+    case EllipsizeMode::Clip:
+      return PANGO_ELLIPSIZE_NONE;
+  }
+  return PANGO_ELLIPSIZE_END;
+}
+
+void apply_pango_clamping(PangoLayout* layout, const AttributedText& text) noexcept {
+  if (text.number_of_lines > 0 && text.ellipsize_mode != EllipsizeMode::Clip) {
+    pango_layout_set_ellipsize(layout, to_pango_ellipsize(text.ellipsize_mode));
+    pango_layout_set_height(layout, -text.number_of_lines);
+  } else {
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_NONE);
+    pango_layout_set_height(layout, -1);
+  }
+}
+
+Size measure_pango_layout(PangoLayout* layout, const AttributedText& text) noexcept {
+  int total_lines = pango_layout_get_line_count(layout);
+  if (text.number_of_lines <= 0 || total_lines <= text.number_of_lines) {
+    PangoRectangle logical{};
+    pango_layout_get_pixel_extents(layout, nullptr, &logical);
+    return Size{
+        static_cast<Points>(std::max(0, logical.width)),
+        static_cast<Points>(std::max(0, logical.height)),
+    };
+  }
+  PangoLayoutIter* iter = pango_layout_get_iter(layout);
+  if (!iter) return Size{0.0f, 0.0f};
+  int max_w_pu = 0;
+  int max_bottom_pu = 0;
+  int line_idx = 0;
+  do {
+    PangoRectangle line_logical{};
+    pango_layout_iter_get_line_extents(iter, nullptr, &line_logical);
+    max_w_pu = std::max(max_w_pu, line_logical.width);
+    max_bottom_pu = std::max(max_bottom_pu, line_logical.y + line_logical.height);
+    ++line_idx;
+  } while (line_idx < text.number_of_lines && pango_layout_iter_next_line(iter));
+  pango_layout_iter_free(iter);
+  constexpr Points kInvScale = 1.0f / static_cast<Points>(PANGO_SCALE);
+  return Size{
+      std::ceil(static_cast<Points>(std::max(0, max_w_pu)) * kInvScale),
+      std::ceil(static_cast<Points>(std::max(0, max_bottom_pu)) * kInvScale),
+  };
+}
+
 PangoAlignment to_pango_align(TextAlign a) noexcept {
   switch (a) {
     case TextAlign::Left:
@@ -96,6 +160,13 @@ void configure_pango_layout(PangoLayout* layout,
     insert_attr(pango_attr_size_new_absolute(
         static_cast<int>(std::lround(span.style.font_size * static_cast<float>(PANGO_SCALE)))));
     insert_attr(pango_attr_weight_new(to_pango_weight(span.style.font_weight)));
+    if (span.style.font_style != FontStyle::Normal) {
+      insert_attr(pango_attr_style_new(to_pango_style(span.style.font_style)));
+    }
+    if (span.style.letter_spacing != 0.0f) {
+      insert_attr(pango_attr_letter_spacing_new(static_cast<int>(
+          std::lround(span.style.letter_spacing * static_cast<float>(PANGO_SCALE)))));
+    }
 
     if (!span.style.font_family.empty()) {
       insert_attr(pango_attr_family_new(span.style.font_family.c_str()));
@@ -115,6 +186,23 @@ void configure_pango_layout(PangoLayout* layout,
       if (span.style.color.a < 1.0f) {
         insert_attr(pango_attr_foreground_alpha_new(to_u16_color(span.style.color.a)));
       }
+      if (!span.style.background_color.is_transparent()) {
+        insert_attr(pango_attr_background_new(to_u16_color(span.style.background_color.r),
+                                              to_u16_color(span.style.background_color.g),
+                                              to_u16_color(span.style.background_color.b)));
+        if (span.style.background_color.a < 1.0f) {
+          insert_attr(
+              pango_attr_background_alpha_new(to_u16_color(span.style.background_color.a)));
+        }
+      }
+      if (span.style.text_decoration_line == TextDecorationLine::Underline ||
+          span.style.text_decoration_line == TextDecorationLine::UnderlineLineThrough) {
+        insert_attr(pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+      }
+      if (span.style.text_decoration_line == TextDecorationLine::LineThrough ||
+          span.style.text_decoration_line == TextDecorationLine::UnderlineLineThrough) {
+        insert_attr(pango_attr_strikethrough_new(TRUE));
+      }
     }
   }
 
@@ -132,6 +220,7 @@ void configure_pango_layout(PangoLayout* layout,
   } else {
     pango_layout_set_width(layout, -1);
   }
+  apply_pango_clamping(layout, text);
 }
 
 PangoTextEngine::PangoTextEngine() {
@@ -147,6 +236,7 @@ PangoTextEngine::PangoTextEngine() {
 
 PangoTextEngine::~PangoTextEngine() {
   font_desc_cache_.clear();
+  font_metrics_cache_.clear();
   for (auto& [_, desc] : font_desc_objs_) {
     if (desc) pango_font_description_free(desc);
   }
@@ -174,6 +264,7 @@ PangoFontDescription* PangoTextEngine::get_font_desc(const TextStyle& style) {
       style.font_family.empty() ? std::string("Sans") : style.font_family,
       static_cast<int32_t>(std::lround(style.font_size * static_cast<float>(PANGO_SCALE))),
       style.font_weight,
+      style.font_style,
   };
   if (auto it = font_desc_objs_.find(k); it != font_desc_objs_.end()) {
     return it->second;
@@ -181,6 +272,7 @@ PangoFontDescription* PangoTextEngine::get_font_desc(const TextStyle& style) {
   PangoFontDescription* desc = pango_font_description_new();
   pango_font_description_set_family(desc, k.family.c_str());
   pango_font_description_set_weight(desc, to_pango_weight(k.weight));
+  pango_font_description_set_style(desc, to_pango_style(k.style));
   pango_font_description_set_absolute_size(desc, static_cast<double>(k.size_pu));
   font_desc_objs_.emplace(std::move(k), desc);
   return desc;
@@ -189,8 +281,9 @@ PangoFontDescription* PangoTextEngine::get_font_desc(const TextStyle& style) {
 void PangoTextEngine::configure_fast(PangoLayout* layout,
                                      const AttributedText& text,
                                      Points max_width) {
-  // Fast path: 99% of texts have 1 span and no explicit line_height -> ZERO PangoAttrList allocs!
-  if (text.spans.size() == 1 && !text.spans[0].style.line_height.has_value()) {
+  // Fast path: 99% of texts have 1 span, no explicit line_height, and no letter_spacing -> ZERO PangoAttrList allocs!
+  if (text.spans.size() == 1 && !text.spans[0].style.line_height.has_value() &&
+      text.spans[0].style.letter_spacing == 0.0f) {
     const auto& span = text.spans[0];
     pango_layout_set_attributes(layout, nullptr);
     pango_layout_set_font_description(layout, get_font_desc(span.style));
@@ -203,6 +296,7 @@ void PangoTextEngine::configure_fast(PangoLayout* layout,
     } else {
       pango_layout_set_width(layout, -1);
     }
+    apply_pango_clamping(layout, text);
     return;
   }
   configure_pango_layout(layout, text, max_width, /*include_colors=*/false);
@@ -210,11 +304,15 @@ void PangoTextEngine::configure_fast(PangoLayout* layout,
 
 uint64_t PangoTextEngine::hash_text_metrics(const AttributedText& text) noexcept {
   uint64_t h = static_cast<uint64_t>(text.align) + 1;
+  hash_combine(h, static_cast<uint64_t>(text.number_of_lines));
+  hash_combine(h, static_cast<uint64_t>(text.ellipsize_mode));
   hash_combine(h, text.spans.size());
   for (const auto& s : text.spans) {
     hash_combine(h, hash_bytes(s.text));
     hash_combine(h, float_bits(s.style.font_size));
     hash_combine(h, static_cast<uint64_t>(s.style.font_weight));
+    hash_combine(h, static_cast<uint64_t>(s.style.font_style));
+    hash_combine(h, float_bits(s.style.letter_spacing));
     hash_combine(h, s.style.line_height.has_value() ? float_bits(*s.style.line_height) : 0ULL);
     hash_combine(h, hash_bytes(s.style.font_family));
   }
@@ -241,10 +339,43 @@ const std::string& PangoTextEngine::describe_font_cached(PangoFont* font) {
   return inserted->second;
 }
 
+const PangoTextEngine::FontMetricsInfo& PangoTextEngine::get_font_metrics_cached(PangoFont* font) {
+  auto it = font_metrics_cache_.find(font);
+  if (it != font_metrics_cache_.end()) return it->second;
+
+  FontMetricsInfo info;
+  if (font) {
+    PangoFontMetrics* m = pango_font_get_metrics(font, nullptr);
+    if (m) {
+      constexpr float kInvScale = 1.0f / static_cast<float>(PANGO_SCALE);
+      info.underline_offset =
+          -static_cast<float>(pango_font_metrics_get_underline_position(m)) * kInvScale;
+      info.underline_thickness = std::max(
+          1.0f, static_cast<float>(pango_font_metrics_get_underline_thickness(m)) * kInvScale);
+      info.strikethrough_offset =
+          -static_cast<float>(pango_font_metrics_get_strikethrough_position(m)) * kInvScale;
+      info.strikethrough_thickness = std::max(
+          1.0f, static_cast<float>(pango_font_metrics_get_strikethrough_thickness(m)) * kInvScale);
+      pango_font_metrics_unref(m);
+    }
+  }
+  auto [inserted, _] = font_metrics_cache_.emplace(font, info);
+  return inserted->second;
+}
+
 std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
-                                                          const AttributedText& text) {
+                                                          const AttributedText& text,
+                                                          uint32_t& out_line_count,
+                                                          bool& out_truncated) {
   std::vector<GlyphRun> out;
+  out_line_count = 0;
+  out_truncated = false;
   if (text.spans.empty()) return out;
+
+  int total_lines = pango_layout_get_line_count(layout);
+  int max_lines = (text.number_of_lines > 0) ? text.number_of_lines : total_lines;
+  out_truncated = (pango_layout_is_ellipsized(layout) != FALSE) ||
+                  (text.number_of_lines > 0 && total_lines > text.number_of_lines);
 
   const bool single_span = (text.spans.size() == 1);
   std::vector<uint32_t> span_ends;
@@ -268,7 +399,11 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
   PangoLayoutIter* iter = pango_layout_get_iter(layout);
   if (!iter) return out;
 
+  int line_idx = 0;
   do {
+    if (line_idx >= max_lines) break;
+    ++line_idx;
+
     int baseline_pu = pango_layout_iter_get_baseline(iter);
     PangoRectangle line_logical{};
     pango_layout_iter_get_line_extents(iter, nullptr, &line_logical);
@@ -277,6 +412,8 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
 
     float pen_x_pu = static_cast<float>(line_logical.x);
     float baseline_y = static_cast<float>(baseline_pu) * kInvScale;
+    float line_y = static_cast<float>(line_logical.y) * kInvScale;
+    float line_h = static_cast<float>(line_logical.height) * kInvScale;
 
     for (GSList* l = line->runs; l != nullptr; l = l->next) {
       auto* run = static_cast<PangoLayoutRun*>(l->data);
@@ -285,6 +422,7 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
       PangoItem* item = run->item;
       PangoGlyphString* gs = run->glyphs;
       const std::string& font_desc = describe_font_cached(item->analysis.font);
+      const FontMetricsInfo& fm = get_font_metrics_cached(item->analysis.font);
 
       int i = 0;
       while (i < gs->num_glyphs) {
@@ -293,14 +431,24 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
                             : find_span(static_cast<uint32_t>(
                                   std::max(0, item->offset + gs->log_clusters[i])));
 
+        const auto& span_style = text.spans[sidx].style;
         GlyphRun gr;
         gr.font_desc = font_desc;
         gr.x = pen_x_pu * kInvScale;
         gr.y = baseline_y;
+        gr.line_y = line_y;
+        gr.line_height = line_h;
+        gr.underline_y = baseline_y + fm.underline_offset;
+        gr.underline_thickness = fm.underline_thickness;
+        gr.strikethrough_y = baseline_y + fm.strikethrough_offset;
+        gr.strikethrough_thickness = fm.strikethrough_thickness;
         gr.span_index = sidx;
-        gr.color = text.spans[sidx].style.color;
+        gr.color = span_style.color;
+        gr.background_color = span_style.background_color;
+        gr.decoration = span_style.text_decoration_line;
         gr.glyphs.reserve(static_cast<size_t>(gs->num_glyphs - i));
 
+        float run_start_pu = pen_x_pu;
         bool has_visible_glyph = false;
         while (i < gs->num_glyphs) {
           uint32_t cur_sidx = single_span
@@ -325,14 +473,17 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
           ++i;
         }
 
-        if (has_visible_glyph && !gr.glyphs.empty()) {
+        gr.width = (pen_x_pu - run_start_pu) * kInvScale;
+        gr.has_visible_glyphs = has_visible_glyph;
+        if (!gr.glyphs.empty() && (has_visible_glyph || gr.width > 0.0f)) {
           out.push_back(std::move(gr));
         }
       }
     }
-  } while (pango_layout_iter_next_line(iter));
+  } while (line_idx < max_lines && pango_layout_iter_next_line(iter));
 
   pango_layout_iter_free(iter);
+  out_line_count = static_cast<uint32_t>(line_idx);
   return out;
 }
 
@@ -360,13 +511,7 @@ Size PangoTextEngine::measure(const AttributedText& text, Points max_width) {
 
   configure_fast(slot.layout, text, norm_w);
 
-  PangoRectangle logical{};
-  pango_layout_get_pixel_extents(slot.layout, nullptr, &logical);
-
-  Size result{
-      static_cast<Points>(std::max(0, logical.width)),
-      static_cast<Points>(std::max(0, logical.height)),
-  };
+  Size result = measure_pango_layout(slot.layout, text);
 
   slot.key = key;
   slot.text = text;
@@ -400,9 +545,14 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText
   if (auto it = shaped_cache_.find(key); it != shaped_cache_.end()) {
     if (it->second.text.metrics_equal(text)) {
       prepared->runs = it->second.runs;
+      prepared->line_count = it->second.line_count;
+      prepared->is_truncated = it->second.is_truncated;
       for (auto& r : prepared->runs) {
         if (r.span_index < text.spans.size()) {
-          r.color = text.spans[r.span_index].style.color;
+          const auto& st = text.spans[r.span_index].style;
+          r.color = st.color;
+          r.background_color = st.background_color;
+          r.decoration = st.text_decoration_line;
         }
       }
       return prepared;
@@ -417,7 +567,8 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText
     bool width_ok = (slot.key.width_q == key.width_q) ||
                     (slot.key.width_q == 0 && norm_w >= slot.size.width &&
                      text.align == TextAlign::Left) ||
-                    (slot.key.width_q > 0 && norm_w >= slot.size.width &&
+                    (text.number_of_lines <= 0 && slot.key.width_q > 0 &&
+                     norm_w >= slot.size.width &&
                      slot.size.width < (static_cast<float>(slot.key.width_q) / 100.0f - 1.0f) &&
                      text.align == TextAlign::Left);
     if (width_ok && slot.text.metrics_equal(text)) {
@@ -433,22 +584,22 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText
       slot.layout = pango_layout_new(context_);
     }
     configure_fast(slot.layout, text, norm_w);
-    PangoRectangle logical{};
-    pango_layout_get_pixel_extents(slot.layout, nullptr, &logical);
     slot.key = key;
     slot.text = text;
-    slot.size = Size{static_cast<Points>(std::max(0, logical.width)),
-                     static_cast<Points>(std::max(0, logical.height))};
+    slot.size = measure_pango_layout(slot.layout, text);
     slot.valid = true;
     ready_layout = slot.layout;
   }
 
-  prepared->runs = extract_glyph_runs(ready_layout, text);
+  prepared->runs =
+      extract_glyph_runs(ready_layout, text, prepared->line_count, prepared->is_truncated);
 
   if (shaped_cache_.size() >= kMaxShapedCacheEntries) {
     shaped_cache_.clear();
   }
-  shaped_cache_.emplace(key, ShapedEntry{text, Size{width, height}, prepared->runs});
+  shaped_cache_.emplace(
+      key, ShapedEntry{text, Size{width, height}, prepared->runs, prepared->line_count,
+                       prepared->is_truncated});
   return prepared;
 }
 

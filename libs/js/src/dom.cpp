@@ -53,6 +53,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
     }
   }
   event_masks.erase(id);
+  text_props.erase(id);
   scroll_configs.erase(id);
   input_props.erase(id);
   image_props.erase(id);
@@ -397,6 +398,36 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
   }
 
   Tag tag = get_node_tag(id);
+
+  if (tag == Tag::Text) {
+    auto& tp = text_props[id];
+    bool changed = false;
+    if (key == "numberOfLines") {
+      int32_t n = 0;
+      if (JS_IsNumber(val) && JS_ToInt32(ctx, &n, val) == 0) {
+        n = std::max<int32_t>(0, n);
+      }
+      if (tp.number_of_lines != n) {
+        tp.number_of_lines = n;
+        changed = true;
+      }
+    } else if (key == "ellipsizeMode") {
+      EllipsizeMode m = EllipsizeMode::Tail;
+      if (JS_IsString(val)) {
+        std::string s = js_to_std_string(ctx, val);
+        if (s == "tail") m = EllipsizeMode::Tail;
+        else if (s == "middle") m = EllipsizeMode::Middle;
+        else if (s == "start") m = EllipsizeMode::Start;
+        else if (s == "clip") m = EllipsizeMode::Clip;
+      }
+      if (tp.ellipsize_mode != m) {
+        tp.ellipsize_mode = m;
+        changed = true;
+      }
+    }
+    if (changed) ops.push_back(OpSetTextProps{id, tp});
+    return;
+  }
 
   if (tag == Tag::Scroll) {
     auto& cfg = scroll_configs[id];

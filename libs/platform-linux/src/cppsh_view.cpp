@@ -152,6 +152,16 @@ guint16 to_u16_color(float c) noexcept {
   return static_cast<guint16>(std::lround(std::clamp(c, 0.0f, 1.0f) * 65535.0f));
 }
 
+void init_rounded_rect(GskRoundedRect* rr,
+                       const graphene_rect_t* rect,
+                       const cppsh::BorderRadii& radii) noexcept {
+  graphene_size_t tl{radii.top_left, radii.top_left};
+  graphene_size_t tr{radii.top_right, radii.top_right};
+  graphene_size_t br{radii.bottom_right, radii.bottom_right};
+  graphene_size_t bl{radii.bottom_left, radii.bottom_left};
+  gsk_rounded_rect_init(rr, rect, &tl, &tr, &br, &bl);
+}
+
 void clear_cached_text(CppshViewData* d) {
   for (GskRenderNode* node : d->cached_text_nodes) {
     gsk_render_node_unref(node);
@@ -186,10 +196,26 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
   if (!pctx) return;
 
   if (d->prepared_text->has_shaped_runs) {
-    // ZERO Pango shaping on main thread! Construct GskTextNodes directly from engine GlyphRuns.
-    d->cached_text_nodes.reserve(d->prepared_text->runs.size());
-    for (const auto& run : d->prepared_text->runs) {
-      if (run.glyphs.empty()) continue;
+    // ZERO Pango shaping on main thread! Construct GskRenderNodes directly from engine GlyphRuns:
+    // 1. Inline background highlight rects (behind glyphs)
+    // 2. GskTextNodes for glyph runs
+    // 3. Underline / strikethrough decoration rects
+    const auto& runs = d->prepared_text->runs;
+    d->cached_text_nodes.reserve(runs.size() * 2);
+
+    for (const auto& run : runs) {
+      if (!run.background_color.is_transparent() && run.width > 0.0f && run.line_height > 0.0f) {
+        GdkRGBA bg{run.background_color.r, run.background_color.g, run.background_color.b,
+                   run.background_color.a};
+        graphene_rect_t bg_rect{{run.x, run.line_y}, {run.width, run.line_height}};
+        if (GskRenderNode* bg_node = gsk_color_node_new(&bg, &bg_rect)) {
+          d->cached_text_nodes.push_back(bg_node);
+        }
+      }
+    }
+
+    for (const auto& run : runs) {
+      if (!run.has_visible_glyphs || run.glyphs.empty()) continue;
       PangoFont* font = MainFontCache::instance().get(pctx, run.font_desc);
       if (!font) continue;
 
@@ -214,6 +240,27 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
         d->cached_text_nodes.push_back(node);
       }
     }
+
+    for (const auto& run : runs) {
+      if (run.decoration == cppsh::TextDecorationLine::None || run.width <= 0.0f) continue;
+      GdkRGBA fg{run.color.r, run.color.g, run.color.b, run.color.a};
+      if (run.decoration == cppsh::TextDecorationLine::Underline ||
+          run.decoration == cppsh::TextDecorationLine::UnderlineLineThrough) {
+        graphene_rect_t ul_rect{{run.x, run.underline_y}, {run.width, run.underline_thickness}};
+        if (GskRenderNode* ul_node = gsk_color_node_new(&fg, &ul_rect)) {
+          d->cached_text_nodes.push_back(ul_node);
+        }
+      }
+      if (run.decoration == cppsh::TextDecorationLine::LineThrough ||
+          run.decoration == cppsh::TextDecorationLine::UnderlineLineThrough) {
+        graphene_rect_t st_rect{{run.x, run.strikethrough_y},
+                                {run.width, run.strikethrough_thickness}};
+        if (GskRenderNode* st_node = gsk_color_node_new(&fg, &st_rect)) {
+          d->cached_text_nodes.push_back(st_node);
+        }
+      }
+    }
+
     d->text_nodes_built = true;
     return;
   }
@@ -349,7 +396,7 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
       w > 0.0f && h > 0.0f) {
     const auto& bs = *s.box_shadow;
     GskRoundedRect rr;
-    gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+    init_rounded_rect(&rr, &rect, s.border_radii);
     GdkRGBA sc{bs.color.r, bs.color.g, bs.color.b, bs.color.a};
     gtk_snapshot_append_outset_shadow(
         snapshot, &rr, &sc, bs.offset_x, bs.offset_y, bs.spread_radius, bs.blur_radius);
@@ -366,9 +413,9 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
   if (!s.background_color.is_transparent() && w > 0.0f && h > 0.0f) {
     GdkRGBA bg{s.background_color.r, s.background_color.g, s.background_color.b,
                s.background_color.a};
-    if (s.border_radius > 0.0f) {
+    if (s.border_radii.any()) {
       GskRoundedRect rr;
-      gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+      init_rounded_rect(&rr, &rect, s.border_radii);
       gtk_snapshot_push_rounded_clip(snapshot, &rr);
       gtk_snapshot_append_color(snapshot, &bg, &rect);
       gtk_snapshot_pop(snapshot);
@@ -382,7 +429,7 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
       w > 0.0f && h > 0.0f) {
     const auto& bs = *s.box_shadow;
     GskRoundedRect rr;
-    gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+    init_rounded_rect(&rr, &rect, s.border_radii);
     GdkRGBA sc{bs.color.r, bs.color.g, bs.color.b, bs.color.a};
     gtk_snapshot_append_inset_shadow(
         snapshot, &rr, &sc, bs.offset_x, bs.offset_y, bs.spread_radius, bs.blur_radius);
@@ -417,9 +464,9 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
       }
     }
 
-    if (s.border_radius > 0.0f) {
+    if (s.border_radii.any()) {
       GskRoundedRect rr;
-      gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+      init_rounded_rect(&rr, &rect, s.border_radii);
       gtk_snapshot_push_rounded_clip(snapshot, &rr);
       gtk_snapshot_append_texture(snapshot, d->texture, &dest);
       gtk_snapshot_pop(snapshot);
@@ -434,6 +481,12 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     if (!d->text_nodes_built) {
       cppsh_view_build_text_nodes(self);
     }
+    const bool clip_text =
+        (d->prepared_text->content.number_of_lines > 0 || d->prepared_text->is_truncated) &&
+        w > 0.0f && h > 0.0f;
+    if (clip_text) {
+      gtk_snapshot_push_clip(snapshot, &rect);
+    }
     if (!d->cached_text_nodes.empty()) {
       for (GskRenderNode* node : d->cached_text_nodes) {
         gtk_snapshot_append_node(snapshot, node);
@@ -442,15 +495,18 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
       GdkRGBA fg{0.0f, 0.0f, 0.0f, 1.0f};
       gtk_snapshot_append_layout(snapshot, d->cached_layout, &fg);
     }
+    if (clip_text) {
+      gtk_snapshot_pop(snapshot);
+    }
   }
 
-  // Overflow clipping for children (supports borderRadius rounded clipping!)
+  // Overflow clipping for children (supports per-corner border radii!)
   bool pushed_clip = false;
   if ((s.overflow == cppsh::Overflow::Hidden || d->kind == cppsh::ViewKind::Scroll) && w > 0.0f &&
       h > 0.0f) {
-    if (s.border_radius > 0.0f) {
+    if (s.border_radii.any()) {
       GskRoundedRect rr;
-      gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
+      init_rounded_rect(&rr, &rect, s.border_radii);
       gtk_snapshot_push_rounded_clip(snapshot, &rr);
     } else {
       gtk_snapshot_push_clip(snapshot, &rect);
@@ -467,12 +523,27 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     gtk_snapshot_pop(snapshot);
   }
 
-  if (s.border_width > 0.0f && !s.border_color.is_transparent() && w > 0.0f && h > 0.0f) {
+  const bool has_visible_border =
+      (s.border_widths.top > 0.0f && !s.border_colors.top.is_transparent()) ||
+      (s.border_widths.right > 0.0f && !s.border_colors.right.is_transparent()) ||
+      (s.border_widths.bottom > 0.0f && !s.border_colors.bottom.is_transparent()) ||
+      (s.border_widths.left > 0.0f && !s.border_colors.left.is_transparent());
+  if (has_visible_border && w > 0.0f && h > 0.0f) {
     GskRoundedRect rr;
-    gsk_rounded_rect_init_from_rect(&rr, &rect, s.border_radius);
-    float widths[4] = {s.border_width, s.border_width, s.border_width, s.border_width};
-    GdkRGBA bc{s.border_color.r, s.border_color.g, s.border_color.b, s.border_color.a};
-    GdkRGBA colors[4] = {bc, bc, bc, bc};
+    init_rounded_rect(&rr, &rect, s.border_radii);
+    float widths[4] = {
+        s.border_widths.top,
+        s.border_widths.right,
+        s.border_widths.bottom,
+        s.border_widths.left,
+    };
+    auto to_rgba = [](const cppsh::Color& c) -> GdkRGBA { return GdkRGBA{c.r, c.g, c.b, c.a}; };
+    GdkRGBA colors[4] = {
+        to_rgba(s.border_colors.top),
+        to_rgba(s.border_colors.right),
+        to_rgba(s.border_colors.bottom),
+        to_rgba(s.border_colors.left),
+    };
     gtk_snapshot_append_border(snapshot, &rr, widths, colors);
   }
 

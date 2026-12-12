@@ -6,6 +6,7 @@ add_executable(cppsh_tests
   test_engine.cpp
   test_pointer_cursor.cpp
   test_web_globals.cpp
+  test_rich_text_borders.cpp
 )
 
 target_link_libraries(cppsh_tests
