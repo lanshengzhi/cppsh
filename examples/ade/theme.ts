@@ -1,3 +1,15 @@
+export interface SyntaxPalette {
+  keyword: string;
+  string: string;
+  comment: string;
+  number: string;
+  type: string;
+  function: string;
+  operator: string;
+  punctuation: string;
+  plain: string;
+}
+
 export interface ThemePalette {
   mode: "dark" | "light";
   bg: string;
@@ -33,6 +45,7 @@ export interface ThemePalette {
   selection: string;
   caret: string;
   inlineCodeBg: string;
+  syntax: SyntaxPalette;
 }
 
 export const DARK_THEME: ThemePalette = {
@@ -70,6 +83,17 @@ export const DARK_THEME: ThemePalette = {
   selection: "rgba(88, 166, 255, 0.34)",
   caret: "#58a6ff",
   inlineCodeBg: "#212936",
+  syntax: {
+    keyword: "#ff7b72",
+    string: "#7ee787",
+    comment: "#8b949e",
+    number: "#79c0ff",
+    type: "#ffa657",
+    function: "#d2a8ff",
+    operator: "#ff7b72",
+    punctuation: "#c9d1d9",
+    plain: "#e6edf3",
+  },
 };
 
 export const LIGHT_THEME: ThemePalette = {
@@ -107,4 +131,15 @@ export const LIGHT_THEME: ThemePalette = {
   selection: "rgba(9, 105, 218, 0.24)",
   caret: "#0969da",
   inlineCodeBg: "#e8edf3",
+  syntax: {
+    keyword: "#cf222e",
+    string: "#116329",
+    comment: "#6e7781",
+    number: "#0550ae",
+    type: "#953800",
+    function: "#8250df",
+    operator: "#cf222e",
+    punctuation: "#57606a",
+    plain: "#1f2328",
+  },
 };

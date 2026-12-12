@@ -1,4 +1,5 @@
 import { notify } from "cppsh/desktop";
+import { interruptPikeRun, sendPikePrompt } from "./pike/controller";
 import {
   activeThread,
   appendMessage,
@@ -7,11 +8,13 @@ import {
   nowTimeLabel,
   pendingAttachments,
   persistThreads,
+  pikeAvailable,
   pushLog,
   seedStressMessages,
   serverBaseUrl,
   setThreadStatus,
   showToast,
+  simulatorStreaming,
   stickToBottom,
   transportMode,
   updateMessage,
@@ -23,6 +26,10 @@ let activeAbort: AbortController | null = null;
 let activeSocket: WebSocket | null = null;
 
 export function abortActiveStream(): void {
+  if (transportMode() === "pike") {
+    void interruptPikeRun(true);
+    return;
+  }
   if (activeAbort) {
     activeAbort.abort("user_cancelled");
     activeAbort = null;
@@ -94,15 +101,23 @@ export function connectLiveSocket(): void {
 }
 
 export function toggleTransportMode(): void {
-  if (transportMode() === "simulator") {
+  const current = transportMode();
+  if (current === "pike") {
     transportMode.set("live");
     connectLiveSocket();
     showToast("Switched to Live WS + SSE mode");
-  } else {
+  } else if (current === "live") {
     disconnectLiveSocket();
     transportMode.set("simulator");
     pushLog("sim", "Switched back to built-in Simulator mode");
     showToast("Switched to offline Simulator mode");
+  } else if (pikeAvailable()) {
+    transportMode.set("pike");
+    showToast("Switched to real Pike daemon transport");
+  } else {
+    transportMode.set("live");
+    connectLiveSocket();
+    showToast("Switched to Live WS + SSE mode");
   }
 }
 
@@ -276,6 +291,11 @@ export async function sendPrompt(rawText: string): Promise<void> {
   const prompt = rawText.trim();
   if (!prompt) return;
 
+  if (transportMode() === "pike") {
+    await sendPikePrompt(prompt);
+    return;
+  }
+
   if (prompt === "/seed200") {
     seedStressMessages(200);
     return;
@@ -302,7 +322,8 @@ export async function sendPrompt(rawText: string): Promise<void> {
   appendMessage(thread.id, userMsg);
   stickToBottom.set(true);
 
-  const model = MODEL_OPTIONS.find((m) => m.id === thread.modelId) ?? MODEL_OPTIONS[0];
+  const models = MODEL_OPTIONS();
+  const model = models.find((m) => m.id === thread.modelId) ?? models[0];
   const assistantId = crypto.randomUUID();
   const assistantMsg: ChatMessage = {
     id: assistantId,
@@ -316,7 +337,7 @@ export async function sendPrompt(rawText: string): Promise<void> {
 
   const controller = new AbortController();
   activeAbort = controller;
-  isStreaming.set(true);
+  simulatorStreaming.set(true);
   setThreadStatus(thread.id, "streaming");
 
   queueMicrotask(() => {
@@ -356,7 +377,7 @@ export async function sendPrompt(rawText: string): Promise<void> {
     pushLog("sse", aborted ? "Aborted stream" : `Error: ${String(err)}`);
   } finally {
     if (activeAbort === controller) activeAbort = null;
-    isStreaming.set(false);
+    simulatorStreaming.set(false);
     persistThreads();
   }
 }

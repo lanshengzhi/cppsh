@@ -12,28 +12,48 @@ import {
   type PointerEvent,
   type ScrollEvent,
 } from "cppsh";
-import { Window, windowAction } from "cppsh/desktop";
+import { Window, windowAction, type WindowBounds } from "cppsh/desktop";
 import { Composer } from "./components/Composer";
-import { Inspector } from "./components/Inspector";
+import { InteractionShelf } from "./components/InteractionShelf";
 import { MessageCard } from "./components/MessageCard";
 import { Overlays } from "./components/Overlays";
+import { RightPanel } from "./components/RightPanel";
 import { Sidebar } from "./components/Sidebar";
 import { Titlebar } from "./components/Titlebar";
+import { buildFileAttachment } from "./hostModules";
 import { ICONS } from "./icons";
 import {
+  disposePikeTransport,
+  ensurePikeSession,
+  initPikeTransport,
+  openNewPikeThread,
+  reconnectPikeTransport,
+} from "./pike/controller";
+import { isRecoveryActive, recoveryStatusLabel } from "./pike/sync";
+import {
   activeThread,
+  activeThreadId,
   createNewThread,
+  daemonConnectionState,
+  daemonDisconnectReason,
+  initialWindowGeometry,
   inspectorOpen,
   inspectorWidth,
   paletteOpen,
   pendingAttachments,
   persistPrefs,
+  persistWindowBounds,
+  pikeAvailable,
+  pikeDaemonStatus,
   pushLog,
   showToast,
   sidebarWidth,
   statusToast,
   stickToBottom,
   theme,
+  transportMode,
+  windowMaximized,
+  workspacePath,
 } from "./store";
 import { abortActiveStream, disconnectLiveSocket } from "./transport";
 
@@ -76,12 +96,17 @@ function PaneSplitter(props: { onDelta: (dx: number) => void; onFinish: () => vo
 }
 
 function App() {
-  const isMaximized = signal(false);
+  const isMaximized = windowMaximized;
   let focusComposerFn: () => void = () => {};
+  let lastAttachedThreadId = "";
+
+  // Detect host/pike at runtime; gracefully stays in Simulator mode under plain cppsh-host.
+  void initPikeTransport({ silent: true });
 
   cleanup(() => {
     abortActiveStream();
     disconnectLiveSocket();
+    void disposePikeTransport();
   });
 
   const handleGlobalKeyDown = (ev: KeyEvent) => {
@@ -92,7 +117,11 @@ function App() {
     }
     if ((ev.ctrl || ev.meta) && (ev.key === "n" || ev.key === "N")) {
       ev.preventDefault();
-      createNewThread();
+      if (transportMode() === "pike" && pikeAvailable()) {
+        void openNewPikeThread(workspacePath() || undefined);
+      } else {
+        createNewThread({ projectPath: workspacePath() || undefined });
+      }
       focusComposerFn();
       return;
     }
@@ -109,15 +138,13 @@ function App() {
 
   const handleFileDrop = (ev: FileDropEvent) => {
     if (!ev.paths || ev.paths.length === 0) return;
-    const added = ev.paths.map((p) => ({
-      id: crypto.randomUUID(),
-      kind: "file" as const,
-      name: p.slice(p.lastIndexOf("/") + 1),
-      detail: p,
-    }));
-    pendingAttachments.update((prev) => [...prev, ...added]);
-    pushLog("desktop", `Dropped ${added.length} OS file(s) onto window`);
-    showToast(`Attached ${added.length} dropped file(s)`);
+    void Promise.all(ev.paths.map((p) => buildFileAttachment(p)))
+      .then((added) => {
+        pendingAttachments.update((prev) => [...prev, ...added]);
+        pushLog("desktop", `Dropped ${added.length} OS file(s) onto window`);
+        showToast(`Attached ${added.length} dropped file(s)`);
+      })
+      .catch((err: unknown) => showToast(`Drop attach failed: ${String(err)}`));
   };
 
   const handleTimelineScroll = (ev: ScrollEvent) => {
@@ -145,16 +172,59 @@ function App() {
     void windowAction(next ? "maximize" : "unmaximize");
   };
 
+  const handleWindowBoundsChange = (bounds: WindowBounds) => {
+    persistWindowBounds(bounds);
+  };
+
+  const showDaemonBanner = () =>
+    transportMode() === "pike" &&
+    (daemonConnectionState() !== "connected" ||
+      (pikeDaemonStatus() !== null && !pikeDaemonStatus()!.running));
+
+  const daemonBannerMessage = () => {
+    if (daemonConnectionState() === "reconnecting") {
+      return "Reconnecting to Pike daemon and restoring sessions…";
+    }
+    const reason = daemonDisconnectReason();
+    return reason
+      ? `Pike daemon disconnected: ${reason}`
+      : "Pike daemon is not running. Running turns are paused until you reconnect.";
+  };
+
+  // Attach on thread switch in Pike mode without detaching background running sessions.
+  const tid = activeThreadId();
+  if (transportMode() === "pike" && pikeAvailable() && tid && tid !== lastAttachedThreadId) {
+    lastAttachedThreadId = tid;
+    const t = activeThread();
+    if (t) void ensurePikeSession(t);
+  }
+
+  const telemetryLabel = () => {
+    const tel = activeThread()?.telemetry;
+    if (!tel) return "";
+    const used =
+      tel.usedTokens >= 1000 ? `${(tel.usedTokens / 1000).toFixed(1)}k` : String(tel.usedTokens);
+    const max = tel.maxTokens
+      ? tel.maxTokens >= 1000
+        ? `${Math.round(tel.maxTokens / 1000)}k`
+        : String(tel.maxTokens)
+      : "?";
+    const cost = tel.hasKnownCost ? ` · $${tel.totalCostUsd.toFixed(4)}` : "";
+    return `ctx ${used}/${max}${cost}`;
+  };
+
   return (
     <Window
       id="ade-main"
       title="cppsh ADE Workbench"
-      width={1260}
-      height={800}
+      width={initialWindowGeometry.width}
+      height={initialWindowGeometry.height}
+      maximized={initialWindowGeometry.maximized}
       titlebarStyle="custom"
       titlebarHeight={40}
       onKeyDown={handleGlobalKeyDown}
       onFileDrop={handleFileDrop}
+      onBoundsChange={handleWindowBoundsChange}
     >
       <View
         style={{
@@ -165,6 +235,52 @@ function App() {
         }}
       >
         <Titlebar isMaximized={isMaximized} onToggleMaximize={toggleMaximize} />
+
+        {/* Non-blocking daemon disconnect & one-click reconnect banner */}
+        <If when={showDaemonBanner()}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              paddingHorizontal: 14,
+              paddingVertical: 7,
+              backgroundColor: theme().warningSoft,
+              borderBottomWidth: 1,
+              borderBottomColor: theme().warning,
+            }}
+          >
+            <Icon svg={ICONS.alert} size={13} color={theme().warning} />
+            <Text
+              numberOfLines={2}
+              ellipsizeMode="tail"
+              style={{ flex: 1, fontSize: 11, color: theme().text }}
+            >
+              {daemonBannerMessage()}
+            </Text>
+            <View
+              onPress={() => {
+                if (daemonConnectionState() !== "reconnecting") void reconnectPikeTransport();
+              }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 10,
+                paddingVertical: 4,
+                borderRadius: 5,
+                backgroundColor: theme().warning,
+                opacity: daemonConnectionState() === "reconnecting" ? 0.7 : 1,
+                cursor: "pointer",
+              }}
+            >
+              <Icon svg={ICONS.refresh} size={11} color="#ffffff" />
+              <Text style={{ fontSize: 11, fontWeight: 600, color: "#ffffff" }}>
+                {daemonConnectionState() === "reconnecting" ? "Reconnecting…" : "Reconnect"}
+              </Text>
+            </View>
+          </View>
+        </If>
 
         {/* 3-Pane Body */}
         <View style={{ flex: 1, flexDirection: "row", overflow: "hidden" }}>
@@ -207,6 +323,56 @@ function App() {
               >
                 {activeThread()?.title ?? "No Active Thread"}
               </Text>
+              <If when={Boolean(activeThread()?.branch)}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 5,
+                    backgroundColor: theme().bgCardAlt,
+                    borderWidth: 1,
+                    borderColor: theme().borderSubtle,
+                  }}
+                >
+                  <Icon
+                    svg={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
+                    size={10}
+                    color={theme().accentText}
+                  />
+                  <Text style={{ fontSize: 10, color: theme().accentText }}>
+                    {activeThread()?.branch}
+                    {activeThread()?.checkoutKind === "worktree" ? " · worktree" : ""}
+                  </Text>
+                </View>
+              </If>
+              <If when={isRecoveryActive(activeThread()?.recovery)}>
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4,
+                    paddingHorizontal: 7,
+                    paddingVertical: 2,
+                    borderRadius: 5,
+                    backgroundColor: theme().warningSoft,
+                    borderWidth: 1,
+                    borderColor: theme().warning,
+                  }}
+                >
+                  <Icon svg={ICONS.refresh} size={10} color={theme().warning} />
+                  <Text style={{ fontSize: 10, fontWeight: 600, color: theme().warning }}>
+                    {recoveryStatusLabel(activeThread()?.recovery)}
+                  </Text>
+                </View>
+              </If>
+              <If when={telemetryLabel().length > 0}>
+                <Text style={{ fontSize: 11, fontWeight: 600, color: theme().accentText }}>
+                  {telemetryLabel()}
+                </Text>
+              </If>
               <Text style={{ fontSize: 11, color: theme().textMuted }}>
                 {activeThread()?.messages.length ?? 0} messages
               </Text>
@@ -256,6 +422,9 @@ function App() {
               </View>
             </If>
 
+            {/* Non-blocking inline approvals / questions / MCP elicitations */}
+            <InteractionShelf />
+
             <Composer
               onRegisterFocus={(fn) => {
                 focusComposerFn = fn;
@@ -273,7 +442,7 @@ function App() {
           </If>
 
           <If when={inspectorOpen()}>
-            <Inspector />
+            <RightPanel />
           </If>
         </View>
 

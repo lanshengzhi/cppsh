@@ -1,44 +1,61 @@
-import { Clipboard, Icon, Selection, signal, Span, Text, View } from "cppsh";
+import { Clipboard, Icon, Selection, signal, Text, View } from "cppsh";
+import { CodeBlock, MarkdownView } from "./MarkdownView";
 import { ICONS } from "../icons";
-import { contextMenu, showToast, theme } from "../store";
+import { switchPikeBranch } from "../pike/controller";
+import {
+  activeThread,
+  contextMenu,
+  openFilePreview,
+  showToast,
+  theme,
+  threadWorkspaceCwd,
+  transportMode,
+} from "../store";
 import type { ChatMessage, ToolCallItem } from "../types";
 
-interface RichToken {
-  kind: "plain" | "bold" | "italic" | "code" | "strike";
-  text: string;
+function looksLikeWorkspacePath(raw: string): string | null {
+  const trimmed = raw.trim().replace(/^@/, "").replace(/[),.;]+$/, "");
+  if (!trimmed || trimmed.length > 240 || trimmed.includes(" ")) return null;
+  if (/^(https?:|mailto:|data:|#|\/dev\/)/.test(trimmed)) return null;
+  const m = /^(.*?):(\d+)(?::\d+)?$/.exec(trimmed);
+  const pathPart = m ? m[1] : trimmed;
+  if (/\.[a-zA-Z0-9]{1,8}$/.test(pathPart) && !pathPart.startsWith("/") && !pathPart.startsWith("~")) {
+    return m ? `${pathPart}:${m[2]}` : pathPart;
+  }
+  return null;
 }
 
-function parseInlineMarkdown(src: string): RichToken[] {
-  const out: RichToken[] = [];
-  const regex = /(\*\*[^*]+\*\*|`[^`]+`|~~[^~]+~~|\*[^*]+\*)/g;
-  let lastIdx = 0;
-  let match: RegExpExecArray | null = regex.exec(src);
-  while (match !== null) {
-    if (match.index > lastIdx) {
-      out.push({ kind: "plain", text: src.slice(lastIdx, match.index) });
-    }
-    const raw = match[0];
-    if (raw.startsWith("**") && raw.endsWith("**")) {
-      out.push({ kind: "bold", text: raw.slice(2, -2) });
-    } else if (raw.startsWith("`") && raw.endsWith("`")) {
-      out.push({ kind: "code", text: raw.slice(1, -1) });
-    } else if (raw.startsWith("~~") && raw.endsWith("~~")) {
-      out.push({ kind: "strike", text: raw.slice(2, -2) });
-    } else if (raw.startsWith("*") && raw.endsWith("*")) {
-      out.push({ kind: "italic", text: raw.slice(1, -1) });
-    }
-    lastIdx = match.index + raw.length;
-    match = regex.exec(src);
+function extractReferencedFiles(msg: ChatMessage): Array<{ path: string; line?: number }> {
+  const out: Array<{ path: string; line?: number }> = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const hit = looksLikeWorkspacePath(raw);
+    if (!hit) return;
+    const m = /^(.*?):(\d+)$/.exec(hit);
+    const path = m ? m[1] : hit;
+    const line = m ? Number(m[2]) : undefined;
+    if (seen.has(path)) return;
+    seen.add(path);
+    out.push({ path, ...(line ? { line } : {}) });
+  };
+  for (const tc of msg.toolCalls ?? []) {
+    if (["read", "write", "edit", "edit_many", "glob", "grep"].includes(tc.name)) add(tc.args);
   }
-  if (lastIdx < src.length) {
-    out.push({ kind: "plain", text: src.slice(lastIdx) });
-  }
-  return out.length > 0 ? out : [{ kind: "plain", text: src }];
+  // Inline code paths and Markdown file links inside `content` already render as clickable
+  // chips inside <MarkdownView>; here we only surface @file mentions and tool-call paths.
+  const content = msg.content ?? "";
+  for (const m of content.matchAll(/(?:^|\s)@([\w./-]+\.[a-zA-Z0-9]{1,8})/g)) add(m[1]);
+  return out.slice(0, 6);
 }
 
-function ToolCallRow(props: { tool: ToolCallItem }) {
-  const expanded = signal(false);
+function canBranchFrom(msg: ChatMessage): boolean {
+  if (transportMode() !== "pike" || msg.streaming) return false;
+  if (msg.role !== "user" && msg.role !== "assistant") return false;
+  return !/^(live-|plan-|recovery-|compacting-|stress-)/.test(msg.id);
+}
 
+function ThinkingBlock(props: { reasoning: string; streaming?: boolean }) {
+  const expanded = signal(Boolean(props.streaming));
   return (
     <View
       style={{
@@ -46,6 +63,56 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
         borderRadius: 7,
         borderWidth: 1,
         borderColor: theme().borderSubtle,
+        borderLeftWidth: 3,
+        borderLeftColor: theme().accent,
+        paddingHorizontal: 10,
+        paddingVertical: 6,
+        gap: 5,
+      }}
+    >
+      <View
+        onPress={() => expanded.update((v) => !v)}
+        style={{ flexDirection: "row", alignItems: "center", gap: 6, cursor: "pointer" }}
+      >
+        <Icon svg={ICONS.spark} size={12} color={theme().accent} />
+        <Text style={{ fontSize: 11, fontWeight: 600, color: theme().accentText }}>
+          {props.streaming ? "Thinking..." : "Thinking / Reasoning"}
+        </Text>
+        <Text style={{ fontSize: 10, color: theme().textMuted, flex: 1 }}>
+          {expanded() ? "▾" : "▸"} {props.reasoning.length} chars
+        </Text>
+      </View>
+      <If when={expanded() || Boolean(props.streaming)}>
+        <Text
+          selectable={true}
+          selectionColor={theme().selection}
+          style={{
+            fontSize: 12,
+            fontStyle: "italic",
+            lineHeight: 18,
+            color: theme().textSecondary,
+          }}
+        >
+          {props.reasoning}
+        </Text>
+      </If>
+    </View>
+  );
+}
+
+function ToolCallRow(props: { tool: ToolCallItem }) {
+  const expanded = signal(props.tool.status === "running" || props.tool.status === "awaiting_approval");
+  const hasOutput = () =>
+    Boolean(props.tool.output || props.tool.stderr || props.tool.progress);
+
+  return (
+    <View
+      style={{
+        backgroundColor: theme().bgCardAlt,
+        borderRadius: 7,
+        borderWidth: 1,
+        borderColor:
+          props.tool.status === "awaiting_approval" ? theme().warning : theme().borderSubtle,
         paddingHorizontal: 10,
         paddingVertical: 7,
         gap: 6,
@@ -66,7 +133,7 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
             svg={
               props.tool.status === "done"
                 ? ICONS.check
-                : props.tool.status === "error"
+                : props.tool.status === "error" || props.tool.status === "awaiting_approval"
                   ? ICONS.alert
                   : ICONS.terminal
             }
@@ -76,7 +143,9 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
                 ? theme().success
                 : props.tool.status === "error"
                   ? theme().danger
-                  : theme().accent
+                  : props.tool.status === "awaiting_approval"
+                    ? theme().warning
+                    : theme().accent
             }
           />
           <Text style={{ fontSize: 12, fontWeight: 600, color: theme().text }}>
@@ -90,25 +159,217 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
             {props.tool.args}
           </Text>
         </View>
-        <Text style={{ fontSize: 10, color: theme().textMuted }}>
-          {props.tool.status === "running" ? "running..." : `${props.tool.durationMs}ms`}
+        <Text
+          style={{
+            fontSize: 10,
+            color: props.tool.status === "awaiting_approval" ? theme().warning : theme().textMuted,
+          }}
+        >
+          {props.tool.status === "awaiting_approval"
+            ? "awaiting approval"
+            : props.tool.status === "running"
+              ? "running..."
+              : `${props.tool.durationMs}ms`}
         </Text>
       </View>
 
-      <If when={expanded()}>
+      <If when={!expanded() && Boolean(props.tool.output)}>
         <Text
-          selectable={true}
-          selectionColor={theme().selection}
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ fontSize: 10, fontFamily: "monospace", color: theme().textMuted }}
+        >
+          {props.tool.output.trim().split("\n").pop() ?? ""}
+        </Text>
+      </If>
+
+      <If when={expanded() && hasOutput()}>
+        <View style={{ gap: 4 }}>
+          <If when={Boolean(props.tool.progress)}>
+            <Text style={{ fontSize: 10, color: theme().accentText }}>{props.tool.progress}</Text>
+          </If>
+          <If when={Boolean(props.tool.output)}>
+            <Text
+              selectable={true}
+              selectionColor={theme().selection}
+              style={{
+                fontSize: 11,
+                fontFamily: "monospace",
+                lineHeight: 16,
+                color: theme().textSecondary,
+                backgroundColor: theme().bgCode,
+                padding: 8,
+                borderRadius: 5,
+              }}
+            >
+              {props.tool.output}
+            </Text>
+          </If>
+          <If when={Boolean(props.tool.stderr)}>
+            <Text
+              selectable={true}
+              selectionColor={theme().selection}
+              style={{
+                fontSize: 11,
+                fontFamily: "monospace",
+                lineHeight: 16,
+                color: theme().danger,
+                backgroundColor: theme().dangerSoft,
+                padding: 8,
+                borderRadius: 5,
+              }}
+            >
+              {props.tool.stderr}
+            </Text>
+          </If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function UserBashCard(props: { message: ChatMessage }) {
+  const bash = () => props.message.userBash;
+  return (
+    <View
+      style={{
+        marginHorizontal: 16,
+        marginVertical: 5,
+        padding: 11,
+        borderRadius: 8,
+        backgroundColor: theme().bgCode,
+        borderWidth: 1,
+        borderColor: theme().border,
+        gap: 6,
+      }}
+    >
+      <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 12, color: theme().accentText }}>
+        $ {bash()?.command ?? ""}
+      </Text>
+      <If when={Boolean(bash()?.stdout)}>
+        <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 11, color: theme().textSecondary }}>
+          {bash()?.stdout}
+        </Text>
+      </If>
+      <If when={Boolean(bash()?.stderr)}>
+        <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 11, color: theme().danger }}>
+          {bash()?.stderr}
+        </Text>
+      </If>
+      <Text style={{ fontSize: 10, color: theme().textMuted }}>
+        {bash()?.running
+          ? "running..."
+          : bash()?.exitCode !== undefined
+            ? `exit ${bash()?.exitCode}`
+            : (bash()?.error ?? "finished")}
+      </Text>
+    </View>
+  );
+}
+
+function PlanCard(props: { message: ChatMessage }) {
+  const m = () => props.message;
+  return (
+    <View
+      style={{
+        marginHorizontal: 16,
+        marginVertical: 5,
+        padding: 12,
+        borderRadius: 9,
+        backgroundColor: theme().bgCard,
+        borderWidth: 1,
+        borderColor: theme().accent,
+        gap: 8,
+      }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <Icon svg={ICONS.check} size={13} color={theme().accent} />
+        <Text style={{ fontSize: 12, fontWeight: "bold", color: theme().accentText }}>
+          {m().proposedPlan?.title || "Plan & Task Checklist"}
+        </Text>
+        <If when={Boolean(m().proposedPlan?.streaming)}>
+          <Text style={{ fontSize: 10, fontStyle: "italic", color: theme().accent }}>streaming...</Text>
+        </If>
+      </View>
+      <If when={(m().todoList?.length ?? 0) > 0}>
+        <View style={{ gap: 4 }}>
+          <If when={Boolean(m().todoExplanation)}>
+            <Text style={{ fontSize: 11, color: theme().textSecondary }}>{m().todoExplanation}</Text>
+          </If>
+          <Each of={m().todoList ?? []} key={(item, idx) => item.id ?? `todo-${idx}`}>
+            {(item) => (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color:
+                      item().status === "completed"
+                        ? theme().success
+                        : item().status === "in_progress"
+                          ? theme().accent
+                          : theme().textMuted,
+                  }}
+                >
+                  {item().status === "completed" ? "☑" : item().status === "in_progress" ? "◐" : "☐"}
+                </Text>
+                <Text
+                  style={{
+                    fontSize: 12,
+                    color: item().status === "completed" ? theme().textMuted : theme().text,
+                    textDecorationLine: item().status === "completed" ? "line-through" : "none",
+                    flex: 1,
+                  }}
+                >
+                  {item().text}
+                </Text>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+      <If when={Boolean(m().proposedPlan?.markdown)}>
+        <View
           style={{
-            fontSize: 11,
-            fontFamily: "monospace",
-            color: theme().textSecondary,
             backgroundColor: theme().bgCode,
-            padding: 8,
-            borderRadius: 5,
+            padding: 10,
+            borderRadius: 6,
           }}
         >
-          {props.tool.output}
+          <MarkdownView source={() => m().proposedPlan?.markdown ?? ""} fontSize={12} />
+        </View>
+      </If>
+    </View>
+  );
+}
+
+function StatusCard(props: { message: ChatMessage }) {
+  const m = () => props.message;
+  const color = () =>
+    m().statusKind === "recovery"
+      ? theme().warning
+      : m().statusKind === "error"
+        ? theme().danger
+        : theme().accent;
+  return (
+    <View
+      style={{
+        marginHorizontal: 16,
+        marginVertical: 4,
+        paddingHorizontal: 11,
+        paddingVertical: 7,
+        borderRadius: 7,
+        backgroundColor: theme().bgCardAlt,
+        borderLeftWidth: 3,
+        borderLeftColor: color(),
+        gap: 3,
+      }}
+    >
+      <Text style={{ fontSize: 11, fontWeight: 600, color: color() }}>
+        {m().author} · {m().content}
+      </Text>
+      <If when={Boolean(m().statusDetail)}>
+        <Text selectable={true} selectionColor={theme().selection} style={{ fontSize: 11, color: theme().textSecondary }}>
+          {m().statusDetail}
         </Text>
       </If>
     </View>
@@ -120,11 +381,36 @@ export function MessageCard(props: { message: () => ChatMessage }) {
   const isUser = () => m().role === "user";
   const isSystem = () => m().role === "system";
 
+  if (m().kind === "user_bash") return <UserBashCard message={m()} />;
+  if (m().kind === "plan") return <PlanCard message={m()} />;
+  if (m().kind === "status") return <StatusCard message={m()} />;
+
   const copyWholeMessage = () => {
     void Clipboard.writeText(m().content).then(() => showToast("Copied message to clipboard"));
   };
 
+  const branchFromHere = () => {
+    if (!canBranchFrom(m())) return;
+    void switchPikeBranch({ recordId: m().id });
+  };
+
+  const rollbackBeforeTurn = () => {
+    const t = activeThread();
+    if (!t) return;
+    const idx = t.messages.findIndex((x) => x.id === m().id);
+    let prevRecordId: string | null = null;
+    for (let i = idx - 1; i >= 0; i--) {
+      const cand = t.messages[i];
+      if ((cand.role === "user" || cand.role === "assistant") && !/^(live-|plan-|recovery-|compacting-|stress-)/.test(cand.id)) {
+        prevRecordId = cand.id;
+        break;
+      }
+    }
+    void switchPikeBranch({ recordId: prevRecordId });
+  };
+
   const openMessageMenu = (x: number, y: number) => {
+    const branchable = canBranchFrom(m());
     contextMenu.set({
       x,
       y,
@@ -147,8 +433,36 @@ export function MessageCard(props: { message: () => ChatMessage }) {
             }
           },
         },
+        ...(branchable
+          ? [
+              {
+                id: "branch-here",
+                label: "Branch from here (switch_branch)",
+                onSelect: branchFromHere,
+              },
+              ...(m().role === "user"
+                ? [
+                    {
+                      id: "branch-before",
+                      label: "Rollback to before this message",
+                      onSelect: rollbackBeforeTurn,
+                    },
+                  ]
+                : []),
+            ]
+          : []),
       ],
     });
+  };
+
+  const referencedFiles = () => extractReferencedFiles(m());
+  const previewFile = (path: string, line?: number) => {
+    const dir = threadWorkspaceCwd(activeThread());
+    if (!dir) {
+      showToast("No workspace directory for this thread");
+      return;
+    }
+    void openFilePreview(dir, path, line);
   };
 
   return (
@@ -208,20 +522,40 @@ export function MessageCard(props: { message: () => ChatMessage }) {
           </If>
         </View>
 
-        <View
-          onPress={copyWholeMessage}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 6,
-            paddingVertical: 2,
-            borderRadius: 4,
-            cursor: "pointer",
-          }}
-        >
-          <Icon svg={ICONS.copy} size={11} color={theme().textMuted} />
-          <Text style={{ fontSize: 10, color: theme().textMuted }}>Copy</Text>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <If when={canBranchFrom(m())}>
+            <View
+              onPress={branchFromHere}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 6,
+                paddingVertical: 2,
+                borderRadius: 4,
+                backgroundColor: theme().bgCardAlt,
+                cursor: "pointer",
+              }}
+            >
+              <Icon svg={ICONS.gitBranch} size={11} color={theme().accentText} />
+              <Text style={{ fontSize: 10, color: theme().accentText }}>Branch from here</Text>
+            </View>
+          </If>
+          <View
+            onPress={copyWholeMessage}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: 4,
+              cursor: "pointer",
+            }}
+          >
+            <Icon svg={ICONS.copy} size={11} color={theme().textMuted} />
+            <Text style={{ fontSize: 10, color: theme().textMuted }}>Copy</Text>
+          </View>
         </View>
       </View>
 
@@ -256,55 +590,44 @@ export function MessageCard(props: { message: () => ChatMessage }) {
         </View>
       </If>
 
-      {/* Rich Inline Body (<Text selectable> + <Span>) */}
+      {/* Collapsible Thinking / Reasoning Block */}
+      <If when={Boolean(m().reasoning)}>
+        <ThinkingBlock reasoning={m().reasoning ?? ""} streaming={m().reasoningStreaming} />
+      </If>
+
+      {/* Incremental Block-Level Streaming Markdown (inside timeline <Selectable>) */}
       <If when={m().content.length > 0}>
-        <Text
-          selectable={true}
-          selectionColor={theme().selection}
-          style={{
-            fontSize: 13,
-            lineHeight: 20,
-            color: theme().text,
-          }}
-        >
-          <Each of={parseInlineMarkdown(m().content)}>
-            {(tok) => {
-              const k = tok().kind;
-              if (k === "bold") {
-                return <Span style={{ fontWeight: "bold", color: theme().text }}>{tok().text}</Span>;
-              }
-              if (k === "italic") {
-                return (
-                  <Span style={{ fontStyle: "italic", color: theme().textSecondary }}>
-                    {tok().text}
-                  </Span>
-                );
-              }
-              if (k === "strike") {
-                return (
-                  <Span style={{ textDecorationLine: "line-through", color: theme().textMuted }}>
-                    {tok().text}
-                  </Span>
-                );
-              }
-              if (k === "code") {
-                return (
-                  <Span
-                    style={{
-                      fontFamily: "monospace",
-                      fontSize: 12,
-                      color: theme().accentText,
-                      backgroundColor: theme().inlineCodeBg,
-                    }}
-                  >
-                    {` ${tok().text} `}
-                  </Span>
-                );
-              }
-              return <Span>{tok().text}</Span>;
-            }}
+        <MarkdownView source={() => m().content} onOpenFile={previewFile} />
+      </If>
+
+      {/* Clickable Workspace File References */}
+      <If when={referencedFiles().length > 0}>
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+          <Each of={referencedFiles()} key={(f) => f.path}>
+            {(f) => (
+              <View
+                onPress={() => previewFile(f().path, f().line)}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 7,
+                  paddingVertical: 3,
+                  borderRadius: 5,
+                  backgroundColor: theme().bgCode,
+                  borderWidth: 1,
+                  borderColor: theme().borderSubtle,
+                  cursor: "pointer",
+                }}
+              >
+                <Icon svg={ICONS.file} size={10} color={theme().accentText} />
+                <Text style={{ fontSize: 10, fontFamily: "monospace", color: theme().accentText }}>
+                  {f().path}{f().line ? `:${f().line}` : ""}
+                </Text>
+              </View>
+            )}
           </Each>
-        </Text>
+        </View>
       </If>
 
       {/* Tool Calls */}
@@ -318,53 +641,10 @@ export function MessageCard(props: { message: () => ChatMessage }) {
 
       {/* Code Block */}
       <If when={Boolean(m().codeBlock)}>
-        <View
-          style={{
-            backgroundColor: theme().bgCode,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme().border,
-            overflow: "hidden",
-          }}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderBottomWidth: 1,
-              borderBottomColor: theme().borderSubtle,
-            }}
-          >
-            <Text style={{ fontSize: 10, fontFamily: "monospace", color: theme().textMuted }}>
-              {m().codeBlock?.language ?? "code"}
-            </Text>
-            <View
-              onPress={() => {
-                const code = m().codeBlock?.code ?? "";
-                void Clipboard.writeText(code).then(() => showToast("Code copied"));
-              }}
-              style={{ cursor: "pointer" }}
-            >
-              <Text style={{ fontSize: 10, color: theme().accentText }}>Copy code</Text>
-            </View>
-          </View>
-          <Text
-            selectable={true}
-            selectionColor={theme().selection}
-            style={{
-              fontFamily: "monospace",
-              fontSize: 12,
-              lineHeight: 18,
-              color: theme().textSecondary,
-              padding: 10,
-            }}
-          >
-            {m().codeBlock?.code ?? ""}
-          </Text>
-        </View>
+        <CodeBlock
+          language={() => m().codeBlock?.language ?? "code"}
+          code={() => m().codeBlock?.code ?? ""}
+        />
       </If>
 
       {/* Diff Block with per-side left accent borders */}

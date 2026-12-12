@@ -1,10 +1,17 @@
 import { Icon, Text, View } from "cppsh";
 import { openFolderDialog, windowAction } from "cppsh/desktop";
+import { basename } from "../hostModules";
 import { ICONS } from "../icons";
+import { setPikeWorkspace } from "../pike/controller";
 import {
+  activeThread,
+  addProject,
   inspectorOpen,
   paletteOpen,
   persistPrefs,
+  pikeAvailable,
+  pikeDaemonStatus,
+  pikeError,
   pushLog,
   showToast,
   theme,
@@ -15,22 +22,20 @@ import {
 } from "../store";
 import { toggleTransportMode } from "../transport";
 
-function basename(p: string): string {
-  const trimmed = p.replace(/\/+$/, "");
-  const idx = trimmed.lastIndexOf("/");
-  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed || p;
-}
-
 export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: () => void }) {
   const pickWorkspace = () => {
     void openFolderDialog({
-      title: "Select Workspace Folder",
-      defaultPath: workspacePath(),
+      title: "Select Project Workspace",
+      defaultPath: workspacePath() || undefined,
     })
       .then((paths) => {
         if (paths && paths.length > 0) {
-          workspacePath.set(paths[0]);
-          persistPrefs();
+          addProject(paths[0]);
+          if (pikeAvailable()) {
+            void setPikeWorkspace(paths[0]);
+          } else {
+            persistPrefs();
+          }
           pushLog("desktop", `Workspace switched to ${paths[0]}`);
           showToast(`Workspace: ${basename(paths[0])}`);
         }
@@ -96,9 +101,35 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
             ellipsizeMode="middle"
             style={{ fontSize: 12, color: theme().textSecondary, maxWidth: 150 }}
           >
-            {basename(workspacePath())}
+            {workspacePath() ? basename(workspacePath()) : "Scratch"}
           </Text>
         </View>
+
+        <If when={Boolean(activeThread()?.branch)}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 8,
+              paddingVertical: 3,
+              borderRadius: 6,
+              backgroundColor: activeThread()?.checkoutKind === "worktree" ? theme().accentSoft : theme().bgCardAlt,
+              borderWidth: 1,
+              borderColor: activeThread()?.checkoutKind === "worktree" ? theme().accent : theme().borderSubtle,
+            }}
+          >
+            <Icon
+              svg={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
+              size={11}
+              color={theme().accentText}
+            />
+            <Text style={{ fontSize: 11, color: theme().accentText }}>
+              {activeThread()?.branch}
+              {activeThread()?.checkoutKind === "worktree" ? " (worktree)" : ""}
+            </Text>
+          </View>
+        </If>
       </View>
 
       {/* Center: Command Palette + Transport Toggle */}
@@ -144,18 +175,26 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
             paddingVertical: 4,
             borderRadius: 999,
             backgroundColor:
-              transportMode() === "live"
-                ? wsConnected()
+              transportMode() === "pike"
+                ? pikeDaemonStatus()?.running
                   ? theme().successSoft
-                  : theme().warningSoft
-                : theme().accentSoft,
+                  : theme().dangerSoft
+                : transportMode() === "live"
+                  ? wsConnected()
+                    ? theme().successSoft
+                    : theme().warningSoft
+                  : theme().accentSoft,
             borderWidth: 1,
             borderColor:
-              transportMode() === "live"
-                ? wsConnected()
+              transportMode() === "pike"
+                ? pikeDaemonStatus()?.running
                   ? theme().success
-                  : theme().warning
-                : theme().accent,
+                  : theme().danger
+                : transportMode() === "live"
+                  ? wsConnected()
+                    ? theme().success
+                    : theme().warning
+                  : theme().accent,
             cursor: "pointer",
           }}
         >
@@ -163,11 +202,15 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
             svg={ICONS.wifi}
             size={12}
             color={
-              transportMode() === "live"
-                ? wsConnected()
+              transportMode() === "pike"
+                ? pikeDaemonStatus()?.running
                   ? theme().success
-                  : theme().warning
-                : theme().accentText
+                  : theme().danger
+                : transportMode() === "live"
+                  ? wsConnected()
+                    ? theme().success
+                    : theme().warning
+                  : theme().accentText
             }
           />
           <Text
@@ -175,18 +218,28 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
               fontSize: 11,
               fontWeight: 600,
               color:
-                transportMode() === "live"
-                  ? wsConnected()
+                transportMode() === "pike"
+                  ? pikeDaemonStatus()?.running
                     ? theme().success
-                    : theme().warning
-                  : theme().accentText,
+                    : theme().danger
+                  : transportMode() === "live"
+                    ? wsConnected()
+                      ? theme().success
+                      : theme().warning
+                    : theme().accentText,
             }}
           >
-            {transportMode() === "live"
-              ? wsConnected()
-                ? "Live WS+SSE"
-                : "Live (Offline)"
-              : "Simulator"}
+            {transportMode() === "pike"
+              ? pikeDaemonStatus()?.running
+                ? `Pike ${pikeDaemonStatus()?.managed ? "Daemon" : "External"}`
+                : `Pike Error`
+              : transportMode() === "live"
+                ? wsConnected()
+                  ? "Live WS+SSE"
+                  : "Live (Offline)"
+                : pikeError()
+                  ? "Simulator (Pike offline)"
+                  : "Simulator"}
           </Text>
         </View>
       </View>

@@ -1,23 +1,36 @@
 import { colorScheme, computed, signal, Storage } from "cppsh";
+import { loadFsHost } from "./hostModules";
+import type { PikeDaemonStatus, PikeProbeResult, PikeWorkspaceSessionSummary } from "./pike/client";
 import { DARK_THEME, LIGHT_THEME } from "./theme";
 import type {
   ChatMessage,
+  CompletionItem,
   ContextMenuState,
+  FilePreviewState,
+  GitDiffMode,
   MessageAttachment,
   ModelOption,
+  ProjectEntry,
+  RightPanelTab,
   Thread,
+  ThreadLifecycleSection,
   TransportLogEntry,
   TransportMode,
+  WorktreeCleanupRequest,
 } from "./types";
 
 const STORAGE_KEY_THREADS = "cppsh.ade.threads.v1";
 const STORAGE_KEY_PREFS = "cppsh.ade.prefs.v1";
+const STORAGE_KEY_PROJECTS = "cppsh.ade.projects.v1";
+const STORAGE_KEY_WINDOW = "cppsh.ade.window.v1";
 
-export const MODEL_OPTIONS: ModelOption[] = [
+const DEFAULT_MODEL_OPTIONS: ModelOption[] = [
   { id: "claude-sonnet-4", label: "Claude Sonnet", provider: "claude", reasoning: "balanced" },
   { id: "codex-5.3", label: "Codex 5.3", provider: "codex", reasoning: "deep" },
   { id: "gemini-4-neon", label: "Gemini Neon", provider: "gemini", reasoning: "fast" },
 ];
+
+export const MODEL_OPTIONS = signal<ModelOption[]>(DEFAULT_MODEL_OPTIONS);
 
 export const WORKSPACE_FILES = [
   "libs/core/src/core.cpp",
@@ -30,12 +43,53 @@ export const WORKSPACE_FILES = [
   "examples/ade/server.ts",
 ];
 
-export const SLASH_COMMANDS = [
-  { id: "review", label: "/review", description: "Run Standards + Spec two-axis review" },
-  { id: "bench", label: "/bench", description: "Compare cppsh-bench against docs/benchmarks.md" },
-  { id: "diff", label: "/diff", description: "Summarize staged & unstaged workspace diffs" },
-  { id: "seed200", label: "/seed200", description: "Append 200 variable-height messages to test <List>" },
-];
+export const SKILLS = signal<CompletionItem[]>([
+  {
+    id: "skill-code-review",
+    trigger: "$",
+    label: "$code-review",
+    description: "Standards + Spec two-axis code review",
+    insertText: "$code-review ",
+  },
+  {
+    id: "skill-tdd",
+    trigger: "$",
+    label: "$tdd",
+    description: "Test-driven development workflow",
+    insertText: "$tdd ",
+  },
+]);
+
+export const SLASH_COMMANDS = signal<CompletionItem[]>([
+  {
+    id: "review",
+    trigger: "/",
+    label: "/review",
+    description: "Run Standards + Spec two-axis review",
+    insertText: "/review ",
+  },
+  {
+    id: "bench",
+    trigger: "/",
+    label: "/bench",
+    description: "Compare cppsh-bench against docs/benchmarks.md",
+    insertText: "/bench ",
+  },
+  {
+    id: "diff",
+    trigger: "/",
+    label: "/diff",
+    description: "Summarize staged & unstaged workspace diffs",
+    insertText: "/diff ",
+  },
+  {
+    id: "seed200",
+    trigger: "/",
+    label: "/seed200",
+    description: "Append 200 variable-height messages to test <List>",
+    insertText: "/seed200 ",
+  },
+]);
 
 export function nowTimeLabel(): string {
   const d = new Date();
@@ -199,12 +253,108 @@ function makeInitialThreads(): Thread[] {
   ];
 }
 
+export interface WindowGeometry {
+  width: number;
+  height: number;
+  maximized: boolean;
+  fullscreen: boolean;
+}
+
+function clampDim(value: unknown, min: number, fallback: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(16384, Math.round(value)));
+}
+
+function loadWindowGeometry(): WindowGeometry {
+  const fallback: WindowGeometry = { width: 1260, height: 800, maximized: false, fullscreen: false };
+  try {
+    const raw = Storage.get(STORAGE_KEY_WINDOW);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<WindowGeometry>;
+    return {
+      width: clampDim(parsed.width, 640, fallback.width),
+      height: clampDim(parsed.height, 480, fallback.height),
+      maximized: parsed.maximized === true,
+      fullscreen: parsed.fullscreen === true,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+/** Read once at startup so `<Window>` initial geometry props stay stable during live resizes. */
+export const initialWindowGeometry: WindowGeometry = loadWindowGeometry();
+
+let windowSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingWindowGeometry: WindowGeometry | null = null;
+
+function flushWindowGeometry(): void {
+  if (windowSaveTimer !== null) {
+    clearTimeout(windowSaveTimer);
+    windowSaveTimer = null;
+  }
+  if (!pendingWindowGeometry) return;
+  try {
+    Storage.set(STORAGE_KEY_WINDOW, JSON.stringify(pendingWindowGeometry));
+  } catch {
+    // Ignore storage write errors
+  }
+  pendingWindowGeometry = null;
+}
+
+/**
+ * Debounced window geometry persistence (150 ms native debounce + 250 ms storage coalescing).
+ * GTK reports unmaximized default dimensions even while maximized, so restore size is preserved.
+ */
+export function persistWindowBounds(bounds: {
+  width: number;
+  height: number;
+  maximized: boolean;
+  fullscreen: boolean;
+}): void {
+  if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) return;
+  if (bounds.width < 320 || bounds.height < 240) return;
+  windowMaximized.set(bounds.maximized);
+  pendingWindowGeometry = {
+    width: clampDim(bounds.width, 640, initialWindowGeometry.width),
+    height: clampDim(bounds.height, 480, initialWindowGeometry.height),
+    maximized: bounds.maximized,
+    fullscreen: bounds.fullscreen,
+  };
+  if (windowSaveTimer !== null) clearTimeout(windowSaveTimer);
+  windowSaveTimer = setTimeout(flushWindowGeometry, 250);
+}
+
 interface StoredPrefs {
   themeOverride: "auto" | "dark" | "light";
   sidebarWidth: number;
   inspectorWidth: number;
   inspectorOpen: boolean;
   workspacePath: string;
+  rightPanelTab?: RightPanelTab;
+  gitDiffMode?: GitDiffMode;
+  gitBaseBranch?: string;
+}
+
+function loadProjects(): ProjectEntry[] {
+  try {
+    const raw = Storage.get(STORAGE_KEY_PROJECTS);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ProjectEntry[];
+      if (Array.isArray(parsed)) {
+        return parsed.filter((p) => p && typeof p.path === "string" && p.path.length > 0);
+      }
+    }
+  } catch {
+    // Ignore corrupt project storage
+  }
+  return [];
+}
+
+export function basenameOf(path: string): string {
+  const trimmed = path.replace(/\/+$/, "");
+  const idx = trimmed.lastIndexOf("/");
+  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed || path;
 }
 
 function loadPrefs(): StoredPrefs {
@@ -229,7 +379,13 @@ function loadPrefs(): StoredPrefs {
         workspacePath:
           typeof parsed.workspacePath === "string" && parsed.workspacePath.length > 0
             ? parsed.workspacePath
-            : "/workspace/cppsh",
+            : "",
+        rightPanelTab:
+          parsed.rightPanelTab === "preview" || parsed.rightPanelTab === "details"
+            ? parsed.rightPanelTab
+            : "diff",
+        gitDiffMode: parsed.gitDiffMode === "branch" ? "branch" : "uncommitted",
+        gitBaseBranch: typeof parsed.gitBaseBranch === "string" ? parsed.gitBaseBranch : "",
       };
     }
   } catch {
@@ -240,7 +396,10 @@ function loadPrefs(): StoredPrefs {
     sidebarWidth: 256,
     inspectorWidth: 300,
     inspectorOpen: true,
-    workspacePath: "/workspace/cppsh",
+    workspacePath: "",
+    rightPanelTab: "diff",
+    gitDiffMode: "uncommitted",
+    gitBaseBranch: "",
   };
 }
 
@@ -269,10 +428,31 @@ export const sidebarWidth = signal<number>(initialPrefs.sidebarWidth);
 export const inspectorWidth = signal<number>(initialPrefs.inspectorWidth);
 export const inspectorOpen = signal<boolean>(initialPrefs.inspectorOpen);
 export const workspacePath = signal<string>(initialPrefs.workspacePath);
+export const projects = signal<ProjectEntry[]>(loadProjects());
+
+// Right panel (Git Diff / File Preview / Details) state.
+export const rightPanelTab = signal<RightPanelTab>(initialPrefs.rightPanelTab ?? "diff");
+export const gitDiffMode = signal<GitDiffMode>(initialPrefs.gitDiffMode ?? "uncommitted");
+export const gitBaseBranch = signal<string>(initialPrefs.gitBaseBranch ?? "");
+export const gitDiffRefreshNonce = signal<number>(0);
+export const filePreview = signal<FilePreviewState | null>(null);
+export const pendingWorktreeCleanup = signal<WorktreeCleanupRequest | null>(null);
+
+// Per-workspace cached file lists for @file completion (invalidated on turn finish).
+export const workspaceFilesCache = signal<Record<string, string[]>>({});
+export const workspaceFilesLoading = signal<Record<string, boolean>>({});
 
 export const transportMode = signal<TransportMode>("simulator");
 export const serverBaseUrl = signal<string>("http://127.0.0.1:4319");
 export const wsConnected = signal<boolean>(false);
+
+// Pike host availability & live daemon/probe/workspace session state.
+export const pikeAvailable = signal<boolean>(false);
+export const pikeInitializing = signal<boolean>(false);
+export const pikeDaemonStatus = signal<PikeDaemonStatus | null>(null);
+export const pikeProbe = signal<PikeProbeResult | null>(null);
+export const pikeWorkspaceSessions = signal<PikeWorkspaceSessionSummary[]>([]);
+export const pikeError = signal<string>("");
 export const transportLogs = signal<TransportLogEntry[]>([
   {
     id: crypto.randomUUID(),
@@ -287,8 +467,21 @@ export const pendingAttachments = signal<MessageAttachment[]>([]);
 export const stickToBottom = signal<boolean>(true);
 export const paletteOpen = signal<boolean>(false);
 export const contextMenu = signal<ContextMenuState | null>(null);
+export const windowMaximized = signal<boolean>(initialWindowGeometry.maximized);
+
+// Pike daemon disconnect / reconnect UX state.
+export type DaemonConnectionState = "connected" | "disconnected" | "reconnecting";
+export const daemonConnectionState = signal<DaemonConnectionState>("connected");
+export const daemonDisconnectReason = signal<string>("");
 export const statusToast = signal<string>("");
-export const isStreaming = signal<boolean>(false);
+export const simulatorStreaming = signal<boolean>(false);
+export const isStreaming = computed<boolean>(() => {
+  if (transportMode() === "pike") {
+    const st = activeThread()?.status;
+    return st === "streaming" || st === "waiting_approval";
+  }
+  return simulatorStreaming();
+});
 
 let toastTimer: number | null = null;
 
@@ -323,10 +516,59 @@ export const activeThread = computed<Thread | undefined>(() => {
   return threads().find((t) => t.id === id) ?? threads()[0];
 });
 
+export function getThreadSection(t: Thread): ThreadLifecycleSection {
+  if (t.pinned) return "Pinned";
+  if (t.settled) return "Settled";
+  if (t.status === "streaming") return "Working";
+  return "Active";
+}
+
+export function sortThreadsByRecency(list: readonly Thread[]): Thread[] {
+  return [...list].sort((a, b) => (b.updatedAtMs ?? 0) - (a.updatedAtMs ?? 0));
+}
+
+export function groupThreadsByLifecycle(list: readonly Thread[]): Array<{
+  section: ThreadLifecycleSection;
+  items: Thread[];
+}> {
+  const buckets: Record<ThreadLifecycleSection, Thread[]> = {
+    Pinned: [],
+    Active: [],
+    Working: [],
+    Settled: [],
+  };
+  for (const t of list) buckets[getThreadSection(t)].push(t);
+  return (["Pinned", "Active", "Working", "Settled"] as const)
+    .map((section) => ({ section, items: sortThreadsByRecency(buckets[section]) }))
+    .filter((g) => g.items.length > 0);
+}
+
+export function threadsForProject(projectPath: string | undefined): Thread[] {
+  const norm = projectPath ? normalizePath(projectPath) : "";
+  return threads().filter((t) => {
+    const tp = t.projectPath || t.cwd ? normalizePath(t.projectPath || t.cwd || "") : "";
+    if (tp) return tp === norm;
+    if (!norm) return true;
+    // Legacy threads without projectPath/cwd belong to the active workspace.
+    return normalizePath(initialPrefs.workspacePath) === norm && !t.checkoutKind;
+  });
+}
+
+export function normalizePath(p: string): string {
+  return p.replace(/\/+$/, "") || "/";
+}
+
+export function threadWorkspaceCwd(t: Thread | undefined): string {
+  if (t?.worktreePath) return t.worktreePath;
+  if (t?.cwd) return t.cwd;
+  if (t?.projectPath) return t.projectPath;
+  const wp = workspacePath();
+  if (wp) return wp;
+  return pikeDaemonStatus()?.hostCwd ?? "";
+}
+
 export const sortedThreads = computed<Thread[]>(() => {
-  const list = [...threads()];
-  list.sort((a, b) => Number(b.pinned) - Number(a.pinned));
-  return list;
+  return sortThreadsByRecency(threads());
 });
 
 export function persistPrefs(): void {
@@ -337,11 +579,159 @@ export function persistPrefs(): void {
       inspectorWidth: Math.round(inspectorWidth()),
       inspectorOpen: inspectorOpen(),
       workspacePath: workspacePath(),
+      rightPanelTab: rightPanelTab(),
+      gitDiffMode: gitDiffMode(),
+      gitBaseBranch: gitBaseBranch(),
     };
     Storage.set(STORAGE_KEY_PREFS, JSON.stringify(prefs));
   } catch {
     // Ignore storage write errors
   }
+}
+
+export function persistProjects(): void {
+  try {
+    Storage.set(STORAGE_KEY_PROJECTS, JSON.stringify(projects()));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function addProject(rawPath: string): ProjectEntry {
+  const path = normalizePath(rawPath);
+  const existing = projects().find((p) => normalizePath(p.path) === path);
+  if (existing) {
+    workspacePath.set(existing.path);
+    persistPrefs();
+    return existing;
+  }
+  const entry: ProjectEntry = {
+    path,
+    name: basenameOf(path),
+    addedAt: Date.now(),
+    collapsed: false,
+  };
+  projects.update((prev) => [...prev, entry]);
+  workspacePath.set(path);
+  persistProjects();
+  persistPrefs();
+  return entry;
+}
+
+export function removeProject(path: string): void {
+  const norm = normalizePath(path);
+  projects.update((prev) => prev.filter((p) => normalizePath(p.path) !== norm));
+  persistProjects();
+  if (normalizePath(workspacePath()) === norm) {
+    const next = projects()[0]?.path ?? "";
+    workspacePath.set(next);
+    persistPrefs();
+  }
+  showToast(`Removed project ${basenameOf(norm)}`);
+}
+
+export function toggleProjectCollapsed(path: string): void {
+  const norm = normalizePath(path);
+  projects.update((prev) =>
+    prev.map((p) => (normalizePath(p.path) === norm ? { ...p, collapsed: !p.collapsed } : p))
+  );
+  persistProjects();
+}
+
+export function selectProject(path: string): void {
+  workspacePath.set(path);
+  persistPrefs();
+}
+
+export function requestGitDiffRefresh(): void {
+  gitDiffRefreshNonce.update((n) => n + 1);
+}
+
+export function invalidateWorkspaceFiles(cwd?: string): void {
+  if (!cwd) {
+    workspaceFilesCache.set({});
+    return;
+  }
+  const norm = normalizePath(cwd);
+  workspaceFilesCache.update((prev) => {
+    if (!(norm in prev)) return prev;
+    const next = { ...prev };
+    delete next[norm];
+    return next;
+  });
+}
+
+export function openRightPanel(tab: RightPanelTab): void {
+  rightPanelTab.set(tab);
+  if (!inspectorOpen()) inspectorOpen.set(true);
+  persistPrefs();
+}
+
+export async function openFilePreview(
+  root: string,
+  path: string,
+  line?: number
+): Promise<void> {
+  openRightPanel("preview");
+  const absPath = path.startsWith("/") ? path : `${normalizePath(root)}/${path}`;
+  filePreview.set({
+    root,
+    path,
+    absPath,
+    line,
+    content: "",
+    sizeBytes: 0,
+    truncated: false,
+    loading: true,
+  });
+  const fsHost = await loadFsHost();
+  if (!fsHost) {
+    filePreview.set({
+      root,
+      path,
+      absPath,
+      line,
+      content: "",
+      sizeBytes: 0,
+      truncated: false,
+      loading: false,
+      error: "host/fs is unavailable in this runtime (launch via cppsh-ade).",
+    });
+    return;
+  }
+  try {
+    const res = await fsHost.readFileText({ root, path, maxBytes: 1024 * 1024 });
+    const current = filePreview();
+    if (current?.absPath !== absPath) return;
+    filePreview.set({
+      root,
+      path,
+      absPath,
+      line,
+      content: res.content,
+      sizeBytes: res.sizeBytes,
+      truncated: res.truncated,
+      loading: false,
+    });
+  } catch (err) {
+    const current = filePreview();
+    if (current?.absPath !== absPath) return;
+    filePreview.set({
+      root,
+      path,
+      absPath,
+      line,
+      content: "",
+      sizeBytes: 0,
+      truncated: false,
+      loading: false,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+export function requestWorktreeCleanup(req: WorktreeCleanupRequest): void {
+  pendingWorktreeCleanup.set(req);
 }
 
 export function persistThreads(): void {
@@ -360,26 +750,66 @@ export function persistThreads(): void {
   }
 }
 
-export function createNewThread(title = "New agent session"): Thread {
+export interface CreateThreadOptions {
+  title?: string;
+  projectPath?: string;
+  checkoutKind?: "shared" | "worktree" | "scratch";
+  branch?: string;
+  worktreePath?: string;
+  baseBranch?: string;
+}
+
+export function createNewThread(
+  titleOrOpts: string | CreateThreadOptions = "New agent session"
+): Thread {
+  const opts: CreateThreadOptions =
+    typeof titleOrOpts === "string" ? { title: titleOrOpts } : titleOrOpts;
+  const title = opts.title ?? "New agent session";
   const id = `thr-${crypto.randomUUID().slice(0, 8)}`;
+  const models = MODEL_OPTIONS();
+  const activeModel = activeThread()?.modelId;
+  const checkoutKind = opts.checkoutKind ?? (opts.worktreePath ? "worktree" : "shared");
+  const projectPath =
+    checkoutKind === "scratch" ? undefined : (opts.projectPath ?? workspacePath() ?? undefined);
+  const branch =
+    opts.branch ??
+    (checkoutKind === "scratch"
+      ? "scratch"
+      : transportMode() === "pike"
+        ? "shared checkout"
+        : `feat/${id.slice(4)}`);
   const thread: Thread = {
     id,
     title,
-    branch: `feat/${id.slice(4)}`,
-    modelId: activeThread()?.modelId ?? MODEL_OPTIONS[0].id,
+    branch,
+    modelId: activeModel ?? models[0]?.id ?? "mock/mock",
     pinned: false,
     status: "idle",
     updatedAt: nowTimeLabel().slice(0, 5),
+    updatedAtMs: Date.now(),
     changedFiles: [],
-    messages: [
-      {
-        id: crypto.randomUUID(),
-        role: "system",
-        author: "System",
-        timestamp: nowTimeLabel(),
-        content: `Session ${id} initialized in ${workspacePath()}. Type a prompt, @file, or /command below.`,
-      },
-    ],
+    projectPath,
+    cwd: opts.worktreePath ?? projectPath,
+    checkoutKind,
+    worktreePath: opts.worktreePath,
+    baseBranch: opts.baseBranch,
+    settled: false,
+    thinkingLevel: activeThread()?.thinkingLevel ?? "high",
+    planMode: activeThread()?.planMode ?? false,
+    executionPolicy: activeThread()?.executionPolicy ?? "approval_required",
+    deliveryMode: activeThread()?.deliveryMode ?? "follow_up",
+    messages:
+      transportMode() === "pike"
+        ? []
+        : [
+            {
+              id: crypto.randomUUID(),
+              role: "system",
+              author: "System",
+              timestamp: nowTimeLabel(),
+              content: `Session ${id} initialized (${checkoutKind}${projectPath ? `: ${basenameOf(projectPath)}` : ""}). Type a prompt, @file, /command, or $skill below.`,
+            },
+          ],
   };
   threads.update((prev) => [thread, ...prev]);
   activeThreadId.set(id);
@@ -387,25 +817,81 @@ export function createNewThread(title = "New agent session"): Thread {
   return thread;
 }
 
+const SEED_THREAD_IDS = new Set(["thr-spec1-ade", "thr-ws-sse", "thr-keyboard-ux"]);
+
+/** Removes built-in Simulator demo threads once real Pike transport is live. */
+export function clearSeedThreadsIfPike(): void {
+  const remaining = threads().filter((t) => !SEED_THREAD_IDS.has(t.id));
+  if (remaining.length === threads().length) return;
+  threads.set(remaining);
+  if (!remaining.some((t) => t.id === activeThreadId())) {
+    if (remaining.length > 0) {
+      activeThreadId.set(sortThreadsByRecency(remaining)[0].id);
+    } else {
+      createNewThread();
+    }
+  }
+  persistThreads();
+}
+
+export function updateThread(threadId: string, updater: (t: Thread) => Thread): void {
+  threads.update((prev) => prev.map((t) => (t.id === threadId ? updater(t) : t)));
+}
+
 export function togglePinThread(threadId: string): void {
   threads.update((prev) =>
-    prev.map((t) => (t.id === threadId ? { ...t, pinned: !t.pinned } : t))
+    prev.map((t) =>
+      t.id === threadId ? { ...t, pinned: !t.pinned, settled: false } : t
+    )
   );
   persistThreads();
 }
 
+function maybeRequestWorktreeCleanup(t: Thread): void {
+  if (t.checkoutKind !== "worktree" || !t.worktreePath) return;
+  const repoCwd = t.projectPath || workspacePath();
+  if (!repoCwd) return;
+  requestWorktreeCleanup({
+    threadTitle: t.title,
+    repoCwd,
+    worktreePath: t.worktreePath,
+    branch: t.branch,
+  });
+}
+
+export function toggleSettleThread(threadId: string): void {
+  const target = threads().find((t) => t.id === threadId);
+  if (!target) return;
+  const settling = !target.settled;
+  threads.update((prev) =>
+    prev.map((t) =>
+      t.id === threadId
+        ? { ...t, settled: settling, pinned: settling ? false : t.pinned, updatedAtMs: Date.now() }
+        : t
+    )
+  );
+  persistThreads();
+  if (settling) {
+    maybeRequestWorktreeCleanup(target);
+    showToast(`Settled "${target.title.slice(0, 40)}"`);
+  }
+}
+
 export function deleteThread(threadId: string): void {
   const current = threads();
-  if (current.length <= 1) {
-    showToast("Cannot delete the last remaining thread");
-    return;
-  }
+  const target = current.find((t) => t.id === threadId);
+  if (!target) return;
   const next = current.filter((t) => t.id !== threadId);
   threads.set(next);
   if (activeThreadId() === threadId) {
-    activeThreadId.set(next[0].id);
+    activeThreadId.set(next.length > 0 ? sortThreadsByRecency(next)[0].id : "");
   }
-  persistThreads();
+  if (next.length === 0) {
+    createNewThread();
+  } else {
+    persistThreads();
+  }
+  maybeRequestWorktreeCleanup(target);
 }
 
 export function setThreadModel(threadId: string, modelId: string): void {
@@ -426,6 +912,8 @@ export function appendMessage(threadId: string, msg: ChatMessage): void {
         ...t,
         title: shouldRetitle ? msg.content.slice(0, 54) : t.title,
         updatedAt: nowTimeLabel().slice(0, 5),
+        updatedAtMs: Date.now(),
+        settled: false,
         messages: [...t.messages, msg],
       };
     })
@@ -449,9 +937,25 @@ export function updateMessage(
 }
 
 export function setThreadStatus(threadId: string, status: Thread["status"]): void {
+  const prevStatus = threads().find((t) => t.id === threadId)?.status;
   threads.update((prev) =>
-    prev.map((t) => (t.id === threadId ? { ...t, status } : t))
+    prev.map((t) =>
+      t.id === threadId
+        ? {
+            ...t,
+            status,
+            ...(prevStatus === "streaming" && status !== "streaming"
+              ? { updatedAtMs: Date.now(), updatedAt: nowTimeLabel().slice(0, 5) }
+              : {}),
+          }
+        : t
+    )
   );
+  if (prevStatus === "streaming" && status !== "streaming") {
+    const t = threads().find((x) => x.id === threadId);
+    invalidateWorkspaceFiles(t ? threadWorkspaceCwd(t) : undefined);
+    requestGitDiffRefresh();
+  }
 }
 
 export function seedStressMessages(count = 200): void {

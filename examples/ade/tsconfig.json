@@ -8,6 +8,14 @@
     "strict": true,
     "noEmit": true
   },
-  "include": ["*.ts", "*.tsx", "components/*.tsx", "../../types/cppsh.d.ts"],
-  "exclude": ["server.ts", "dist"]
+  "include": [
+    "*.ts",
+    "*.tsx",
+    "components/*.tsx",
+    "markdown/**/*.ts",
+    "pike/**/*.ts",
+    "../../types/cppsh.d.ts",
+    "../../apps/ade/ui/host.d.ts"
+  ],
+  "exclude": ["server.ts", "dist", "**/*.test.ts"]
 }

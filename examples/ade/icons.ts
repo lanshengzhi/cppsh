@@ -52,4 +52,18 @@ export const ICONS = {
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v10M4.2 9.2L8 13l3.8-3.8"/></svg>',
   terminal:
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.6" width="12.4" height="10.8" rx="1.6"/><path d="M4.6 6.2l2.2 2-2.2 2M8.2 10.2h3"/></svg>',
+  chevronRight:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5l4.5 4.5L6 12.5"/></svg>',
+  chevronDown:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6l4.5 4.5L12.5 6"/></svg>',
+  refresh:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 6.5A5.5 5.5 0 0 0 3.2 4.6L1.8 6M1.8 2.8V6h3.2M2.5 9.5a5.5 5.5 0 0 0 10.3 1.9l1.4-1.4M14.2 13.2V10H11"/></svg>',
+  file:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 1.8h5.6l3.4 3.4v9H3.5zM9 1.8v3.5h3.5M5.5 8h5M5.5 10.8h5"/></svg>',
+  gitDiff:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2v12M5 5h6M11 3v4M9 11h4M11 9v4"/></svg>',
+  archive:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.4" width="12.4" height="3.2" rx="0.8"/><path d="M3 5.6v7.2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.6M6.2 8.4h3.6"/></svg>',
+  worktree:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="3.2" r="1.5"/><circle cx="4" cy="12.8" r="1.5"/><circle cx="12" cy="3.2" r="1.5"/><path d="M4 4.7v6.6M12 4.7v1.8a3 3 0 0 1-3 3H5.5"/></svg>',
 } as const;
