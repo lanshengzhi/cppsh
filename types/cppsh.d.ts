@@ -42,12 +42,20 @@ declare module "cppsh" {
   };
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
+  export interface CaretRect {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+
   export interface ElementHandle {
     focus(): void;
     blur(): void;
     setPointerCapture(pointerId?: number): void;
     releasePointerCapture(pointerId?: number): void;
     hasPointerCapture(pointerId?: number): boolean;
+    getCaretRect(): CaretRect | null;
   }
 
   export type ElementRef =
@@ -295,6 +303,10 @@ declare module "cppsh" {
     placeholderTextColor?: string;
     editable?: boolean;
     secureTextEntry?: boolean;
+    multiline?: boolean;
+    maxHeight?: number;
+    selectionColor?: string;
+    caretColor?: string;
     onChangeText?: (text: string) => void;
     onSubmit?: (text: string) => void;
   }

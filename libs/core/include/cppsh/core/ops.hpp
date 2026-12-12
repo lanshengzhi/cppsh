@@ -33,10 +33,19 @@ struct InputProps {
   std::string placeholder;
   bool editable = true;
   bool secure_text_entry = false;
+  bool multiline = false;
+  std::optional<Points> max_height;
   Color color = Color::black();
   Color placeholder_color = Color::rgba(0.43f, 0.47f, 0.51f, 1.0f);
+  Color selection_color = Color::rgba(0.23f, 0.51f, 0.96f, 0.30f);
+  std::optional<Color> caret_color;
   Points font_size = 16.0f;
   FontWeight font_weight = FontWeight::Normal;
+  FontStyle font_style = FontStyle::Normal;
+  Points letter_spacing = 0.0f;
+  std::optional<Points> line_height;
+  TextAlign text_align = TextAlign::Left;
+  std::string font_family;
   Edges padding;
 
   bool operator==(const InputProps&) const = default;

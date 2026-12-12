@@ -13,6 +13,7 @@ add_executable(cppsh_tests
   test_svg_icons.cpp
   test_desktop_services.cpp
   test_streaming_fetch.cpp
+  test_multiline_input.cpp
 )
 
 target_link_libraries(cppsh_tests

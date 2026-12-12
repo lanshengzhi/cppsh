@@ -80,6 +80,41 @@ struct MountSetInputProps {
   InputProps props;
 };
 
+struct InputRenderState {
+  std::shared_ptr<const PreparedText> text_layout;
+  bool showing_placeholder = false;
+  bool focused = false;
+  bool multiline = false;
+  bool editable = true;
+  Bounds caret_rect;
+  std::vector<Bounds> selection_rects;
+  Point scroll_offset;
+  Size content_size;
+  Edges padding;
+  Color caret_color = Color::black();
+  Color selection_color = Color::rgba(0.23f, 0.51f, 0.96f, 0.30f);
+  std::string preedit;
+
+  bool operator==(const InputRenderState& o) const {
+    if (showing_placeholder != o.showing_placeholder || focused != o.focused ||
+        multiline != o.multiline || editable != o.editable ||
+        !caret_rect.approx_equal(o.caret_rect) || selection_rects != o.selection_rects ||
+        scroll_offset != o.scroll_offset || content_size != o.content_size ||
+        padding != o.padding || caret_color != o.caret_color ||
+        selection_color != o.selection_color || preedit != o.preedit) {
+      return false;
+    }
+    if (text_layout == o.text_layout) return true;
+    if (!text_layout || !o.text_layout) return false;
+    return *text_layout == *o.text_layout;
+  }
+};
+
+struct MountSetInputState {
+  NodeId id = kInvalidNodeId;
+  InputRenderState state;
+};
+
 struct MountSetImageProps {
   NodeId id = kInvalidNodeId;
   ImageProps props;
@@ -139,6 +174,7 @@ using MountItem = std::variant<MountCreateView,
                                MountSetScrollConfig,
                                MountSetScrollContentSize,
                                MountSetInputProps,
+                               MountSetInputState,
                                MountSetImageProps,
                                MountSetIconProps,
                                MountSetOverlayProps,

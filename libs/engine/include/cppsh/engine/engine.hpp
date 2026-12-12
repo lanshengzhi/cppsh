@@ -80,10 +80,13 @@ class HeadlessEngine {
   TurnResult dispatch_hover_out(NodeId node_id);
   TurnResult dispatch_focus(NodeId node_id);
   TurnResult dispatch_blur(NodeId node_id);
-  TurnResult dispatch_pointer_down(NodeId node_id, const PointerEvent& event);
+  TurnResult dispatch_pointer_down(NodeId node_id, const PointerEvent& event, int click_count = 1);
   TurnResult dispatch_pointer_move(NodeId node_id, const PointerEvent& event);
   TurnResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);
   TurnResult dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event);
+  TurnResult dispatch_input_scroll(NodeId node_id, Points dx, Points dy);
+  TurnResult dispatch_ime_preedit(NodeId node_id, std::string_view preedit, uint32_t cursor_bytes);
+  TurnResult dispatch_ime_commit(NodeId node_id, std::string_view text);
   TurnResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
 
   MountBatch resize(Size size);
@@ -99,6 +102,7 @@ class HeadlessEngine {
   [[nodiscard]] const Core& core() const noexcept { return core_; }
   [[nodiscard]] JsRuntime& js() noexcept { return *js_; }
   [[nodiscard]] const std::string& clipboard_text() const noexcept { return clipboard_text_; }
+  void set_clipboard_text(std::string text) { clipboard_text_ = std::move(text); }
   [[nodiscard]] const std::optional<ClipboardImage>& clipboard_image() const noexcept {
     return clipboard_image_;
   }
@@ -181,10 +185,13 @@ class Engine {
   void dispatch_hover_out(NodeId node_id);
   void dispatch_focus(NodeId node_id);
   void dispatch_blur(NodeId node_id);
-  void dispatch_pointer_down(NodeId node_id, PointerEvent event);
+  void dispatch_pointer_down(NodeId node_id, PointerEvent event, int click_count = 1);
   void dispatch_pointer_move(NodeId node_id, PointerEvent event);
   void dispatch_pointer_up(NodeId node_id, PointerEvent event);
   void dispatch_context_menu(NodeId node_id, ContextMenuEvent event);
+  void dispatch_input_scroll(NodeId node_id, Points dx, Points dy);
+  void dispatch_ime_preedit(NodeId node_id, std::string preedit, uint32_t cursor_bytes);
+  void dispatch_ime_commit(NodeId node_id, std::string text);
   void dispatch_file_drop(NodeId node_id, FileDropEvent event);
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
@@ -256,6 +263,7 @@ class Engine {
   struct CmdPointerDown {
     NodeId node_id = kInvalidNodeId;
     PointerEvent event;
+    int click_count = 1;
   };
   struct CmdPointerMove {
     NodeId node_id = kInvalidNodeId;
@@ -268,6 +276,25 @@ class Engine {
   struct CmdContextMenu {
     NodeId node_id = kInvalidNodeId;
     ContextMenuEvent event;
+  };
+  struct CmdInputScroll {
+    NodeId node_id = kInvalidNodeId;
+    Points dx = 0.0f;
+    Points dy = 0.0f;
+  };
+  struct CmdImePreedit {
+    NodeId node_id = kInvalidNodeId;
+    std::string preedit;
+    uint32_t cursor_bytes = 0;
+  };
+  struct CmdImeCommit {
+    NodeId node_id = kInvalidNodeId;
+    std::string text;
+  };
+  struct CmdInputPaste {
+    uint64_t generation = 0;
+    NodeId node_id = kInvalidNodeId;
+    std::string text;
   };
   struct CmdFileDrop {
     NodeId node_id = kInvalidNodeId;
@@ -337,6 +364,10 @@ class Engine {
                                CmdPointerMove,
                                CmdPointerUp,
                                CmdContextMenu,
+                               CmdInputScroll,
+                               CmdImePreedit,
+                               CmdImeCommit,
+                               CmdInputPaste,
                                CmdFileDrop,
                                CmdResize,
                                CmdColorScheme,
