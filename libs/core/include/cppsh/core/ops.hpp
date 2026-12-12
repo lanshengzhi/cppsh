@@ -220,6 +220,11 @@ struct OpSetPointerCapture {
   bool captured = true;
 };
 
+struct OpSetScrollOffset {
+  NodeId id = kInvalidNodeId;
+  Point offset;
+};
+
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -238,6 +243,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetWindowTitle,
                         OpSetSlotOffset,
                         OpAnimation,
-                        OpSetPointerCapture>;
+                        OpSetPointerCapture,
+                        OpSetScrollOffset>;
 
 }  // namespace cppsh

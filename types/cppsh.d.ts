@@ -278,9 +278,12 @@ declare module "cppsh" {
 
   export interface ListProps<T> {
     data: readonly T[];
-    itemHeight: number;
+    itemHeight?: number;
+    estimatedItemHeight?: number;
     overscan?: number;
     estimatedViewportHeight?: number;
+    stickToBottom?: boolean;
+    key?: (item: T, index: number) => string | number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
     renderItem?: (item: () => T, index: () => number) => JSX.Element;

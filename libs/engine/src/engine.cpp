@@ -178,6 +178,36 @@ class HttpWorkerPool {
   std::atomic<bool> cancel_flag_{false};
 };
 
+// Settles any dynamic-height <List> layout feedback into the same atomic MountBatch.
+// Zero-cost O(1) branch when no dynamic lists exist.
+void settle_dynamic_lists(Core& core, JsRuntime& js, MountBatch& batch) {
+  if (!js.has_dynamic_lists()) return;
+  constexpr int kMaxSettlePasses = 4;
+  auto get_frame = [&core](NodeId id) { return core.node_frame(id); };
+  for (int pass = 0; pass < kMaxSettlePasses; ++pass) {
+    if (!js.sync_list_layouts(get_frame)) break;
+    auto follow_ops = js.take_ops();
+    if (follow_ops.empty()) break;
+    core.apply(follow_ops);
+    MountBatch next_batch = core.commit();
+    if (!next_batch.empty()) {
+      batch.commit_id = next_batch.commit_id;
+      batch.items.reserve(batch.items.size() + next_batch.items.size());
+      for (auto& item : next_batch.items) {
+        batch.items.push_back(std::move(item));
+      }
+    }
+  }
+}
+
+MountBatch commit_and_settle(Core& core, JsRuntime& js) {
+  auto ops = js.take_ops();
+  core.apply(ops);
+  MountBatch batch = core.commit();
+  settle_dynamic_lists(core, js, batch);
+  return batch;
+}
+
 }  // namespace
 
 // ==================== HeadlessEngine ====================\n
@@ -248,9 +278,7 @@ TurnResult HeadlessEngine::load_module(std::string_view source, std::string_view
   TurnResult res;
   res.js = js_->eval_module(source, filename);
   if (!res.js.ok) return res;
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -270,123 +298,98 @@ TurnResult HeadlessEngine::reload_module(std::string_view source, std::string_vi
   core_.reset();
   core_.apply(ops);
   res.batch = core_.commit();
+  settle_dynamic_lists(core_, *js_, res.batch);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_press(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_press(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_change_text(NodeId node_id, std::string_view text) {
   TurnResult res;
   res.js = js_->dispatch_change_text(node_id, text);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_submit(NodeId node_id, std::string_view text) {
   TurnResult res;
   res.js = js_->dispatch_submit(node_id, text);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   TurnResult res;
   res.js = js_->dispatch_scroll(node_id, metrics);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_dismiss(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_dismiss(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_close(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_close(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_native_event(NodeId node_id, const NativeValue& payload) {
   TurnResult res;
   res.js = js_->dispatch_native_event(node_id, payload);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key_event) {
   TurnResult res;
   res.js = js_->dispatch_key_down(node_id, key_event);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_hover_in(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_hover_in(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_hover_out(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_hover_out(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_focus(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_focus(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_blur(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_blur(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_pointer_down(NodeId node_id, const PointerEvent& event) {
   TurnResult res;
   res.js = js_->dispatch_pointer_down(node_id, event);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -394,9 +397,7 @@ TurnResult HeadlessEngine::dispatch_pointer_move(NodeId node_id, const PointerEv
   TurnResult res;
   PointerEvent adjusted = translate_captured_pointer_event(core_, *js_, node_id, event);
   res.js = js_->dispatch_pointer_move(node_id, adjusted);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -404,18 +405,14 @@ TurnResult HeadlessEngine::dispatch_pointer_up(NodeId node_id, const PointerEven
   TurnResult res;
   PointerEvent adjusted = translate_captured_pointer_event(core_, *js_, node_id, event);
   res.js = js_->dispatch_pointer_up(node_id, adjusted);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event) {
   TurnResult res;
   res.js = js_->dispatch_context_menu(node_id, event);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -425,13 +422,17 @@ MountBatch HeadlessEngine::resize(Size size) {
   auto ops = js_->take_ops();
   core_.apply(ops);
   core_.set_viewport(size);
-  return core_.commit();
+  MountBatch batch = core_.commit();
+  settle_dynamic_lists(core_, *js_, batch);
+  return batch;
 }
 
 MountBatch HeadlessEngine::resize_window(NodeId window_id, Size size) {
   if (window_id == kRootNodeId) return resize(size);
   core_.set_window_size(window_id, size);
-  return core_.commit();
+  MountBatch batch = core_.commit();
+  settle_dynamic_lists(core_, *js_, batch);
+  return batch;
 }
 
 TurnResult HeadlessEngine::set_color_scheme(ColorScheme scheme) {
@@ -439,9 +440,7 @@ TurnResult HeadlessEngine::set_color_scheme(ColorScheme scheme) {
   env_.color_scheme = scheme;
   js_->set_env(env_);
   res.js = js_->drain_jobs();
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -451,9 +450,7 @@ TurnResult HeadlessEngine::set_scale_factor(float scale) {
   core_.set_scale_factor(scale);
   js_->set_env(env_);
   res.js = js_->drain_jobs();
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -487,9 +484,7 @@ TurnResult HeadlessEngine::advance_time(uint64_t ms) {
   }
 
   now_ms_ = target;
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -729,9 +724,7 @@ void Engine::thread_main() {
   };
 
   auto flush_commit = [&]() {
-    auto ops = js->take_ops();
-    core.apply(ops);
-    auto batch = core.commit();
+    auto batch = commit_and_settle(core, *js);
     if (!batch.empty() && config_.on_mount) {
       config_.on_mount(std::move(batch));
     }

@@ -48,6 +48,7 @@ class Core {
   [[nodiscard]] std::optional<Bounds> node_frame(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Point> node_viewport_origin(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Size> node_scroll_content_size(NodeId id) const noexcept;
+  [[nodiscard]] std::optional<Point> node_scroll_offset(NodeId id) const noexcept;
   [[nodiscard]] std::optional<std::string> node_plain_text(NodeId id) const;
   [[nodiscard]] bool node_exists(NodeId id) const noexcept;
   [[nodiscard]] size_t node_count() const noexcept;
@@ -68,6 +69,8 @@ class Core {
     ScrollConfig last_config;
     Size last_content_size;
     bool has_last_content_size = false;
+    Point last_scroll_offset;
+    bool has_last_scroll_offset = false;
   };
 
   struct InputExtra {
@@ -236,6 +239,7 @@ class Core {
   std::optional<std::string> pending_window_title_;
   std::vector<AnimOp> pending_anim_ops_;
   std::vector<OpSetPointerCapture> pending_pointer_captures_;
+  std::vector<OpSetScrollOffset> pending_scroll_offsets_;
   uint64_t commit_counter_ = 0;
 };
 

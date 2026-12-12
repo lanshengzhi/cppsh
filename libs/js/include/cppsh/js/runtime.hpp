@@ -117,6 +117,10 @@ class JsRuntime {
   JsEvalResult drain_jobs();
   std::vector<Op> take_ops();
 
+  // Dynamic-height <List> layout-height feedback (zero-cost O(1) guard when none exist).
+  [[nodiscard]] bool has_dynamic_lists() const noexcept;
+  bool sync_list_layouts(const std::function<std::optional<Bounds>(NodeId)>& get_frame);
+
   using LogSink = std::function<void(std::string_view level, std::string_view message)>;
   void set_log_sink(LogSink sink);
 
