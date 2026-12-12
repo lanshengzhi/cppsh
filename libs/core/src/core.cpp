@@ -108,6 +108,8 @@ ViewKind to_view_kind(Tag tag) noexcept {
       return ViewKind::Window;
     case Tag::Native:
       return ViewKind::Native;
+    case Tag::Icon:
+      return ViewKind::Icon;
   }
   return ViewKind::View;
 }
@@ -557,13 +559,25 @@ void Core::sync_yoga_style(Node& node) {
     YGNodeStyleSetAlignSelf(yg, to_yg(s.align_self));
 
     if (node.id != kRootNodeId) {
+      Dimension eff_w = s.width;
+      Dimension eff_h = s.height;
+      if (node.tag == Tag::Icon) {
+        Points icon_sz = 16.0f;
+        if (const auto* ic = get_extra<IconExtra>(node)) {
+          icon_sz = ic->props.size;
+        }
+        if (icon_sz > 0.0f) {
+          if (eff_w.unit == Dimension::Unit::Undefined) eff_w = Dimension::points(icon_sz);
+          if (eff_h.unit == Dimension::Unit::Undefined) eff_h = Dimension::points(icon_sz);
+        }
+      }
       apply_dimension(
-          yg, s.width, YGNodeStyleSetWidth, YGNodeStyleSetWidthPercent, YGNodeStyleSetWidthAuto);
+          yg, eff_w, YGNodeStyleSetWidth, YGNodeStyleSetWidthPercent, YGNodeStyleSetWidthAuto);
       if (node.has_slot_offset && node.slot_height > 0.0f) {
         YGNodeStyleSetHeight(yg, node.slot_height);
       } else {
         apply_dimension(yg,
-                        s.height,
+                        eff_h,
                         YGNodeStyleSetHeight,
                         YGNodeStyleSetHeightPercent,
                         YGNodeStyleSetHeightAuto);
@@ -723,6 +737,8 @@ void Core::apply_op(const Op& op) {
       node.extra_dirty = true;
     } else if (create->tag == Tag::Image) {
       ensure_extra<ImageExtra>(node);
+    } else if (create->tag == Tag::Icon) {
+      ensure_extra<IconExtra>(node);
     } else if (create->tag == Tag::Overlay) {
       ensure_extra<OverlayExtra>(node);
       node.extra_dirty = true;
@@ -862,8 +878,9 @@ void Core::apply_op(const Op& op) {
     bool text_metric_changed = !prev.text_metrics_equal(next);
     bool is_inline_text =
         (node->kind == NodeKind::Element && node->tag == Tag::Text && !node->is_native_view);
+    bool color_changed = (prev.color != next.color);
     bool text_visual_changed =
-        (prev.color != next.color) ||
+        color_changed ||
         (prev.text_decoration_line != next.text_decoration_line) ||
         (is_inline_text && prev.inline_background_color != next.inline_background_color);
 
@@ -892,6 +909,26 @@ void Core::apply_op(const Op& op) {
       if (layout_changed || text_metric_changed) {
         if (node->yg_node) YGNodeMarkDirty(node->yg_node);
         layout_dirty_ = true;
+      }
+    }
+
+    if (node->tag == Tag::Image && color_changed) {
+      auto& gx = ensure_extra<ImageExtra>(*node);
+      std::optional<Color> eff_tint =
+          gx.prop_tint_color.has_value() ? gx.prop_tint_color : node->style.color;
+      if (gx.props.tint_color != eff_tint) {
+        gx.props.tint_color = eff_tint;
+        node->extra_dirty = true;
+        mark_dirty_node(node->id);
+      }
+    } else if (node->tag == Tag::Icon && color_changed) {
+      auto& ic = ensure_extra<IconExtra>(*node);
+      std::optional<Color> eff_tint =
+          ic.prop_tint_color.has_value() ? ic.prop_tint_color : node->style.color;
+      if (ic.props.tint_color != eff_tint) {
+        ic.props.tint_color = eff_tint;
+        node->extra_dirty = true;
+        mark_dirty_node(node->id);
       }
     }
 
@@ -978,10 +1015,37 @@ void Core::apply_op(const Op& op) {
     Node* node = get_node(img->id);
     if (!node || node->tag != Tag::Image) return;
     auto& gx = ensure_extra<ImageExtra>(*node);
-    if (gx.props == img->props) return;
-    gx.props = img->props;
+    gx.prop_tint_color = img->props.tint_color;
+    ImageProps merged = img->props;
+    if (!merged.tint_color.has_value() && node->style.color.has_value()) {
+      merged.tint_color = node->style.color;
+    }
+    if (gx.props == merged) return;
+    gx.props = std::move(merged);
     node->extra_dirty = true;
     mark_dirty_node(node->id);
+    return;
+  }
+
+  if (const auto* ic = std::get_if<OpSetIconProps>(&op)) {
+    Node* node = get_node(ic->id);
+    if (!node || node->tag != Tag::Icon) return;
+    auto& ix = ensure_extra<IconExtra>(*node);
+    ix.prop_tint_color = ic->props.tint_color;
+    IconProps merged = ic->props;
+    if (!merged.tint_color.has_value() && node->style.color.has_value()) {
+      merged.tint_color = node->style.color;
+    }
+    if (ix.props == merged) return;
+    bool size_changed = (ix.props.size != merged.size);
+    ix.props = std::move(merged);
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
+    if (size_changed && node->yg_node) {
+      sync_yoga_style(*node);
+      layout_dirty_ = true;
+      mark_subtree_dirty(node->id);
+    }
     return;
   }
 
@@ -1264,6 +1328,10 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
       if (const auto* gx = get_extra<ImageExtra>(node); gx && !gx->props.source.empty()) {
         node.extra_dirty = true;
       }
+    } else if (node.tag == Tag::Icon) {
+      if (const auto* ix = get_extra<IconExtra>(node); ix && !ix->props.source.empty()) {
+        node.extra_dirty = true;
+      }
     } else if (node.tag == Tag::Native) {
       if (const auto* nx = get_extra<NativeExtra>(node); nx && !nx->props.component.empty()) {
         node.extra_dirty = true;
@@ -1358,6 +1426,16 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
         gx.last_props = gx.props;
         gx.has_last_props = true;
         batch.items.push_back(MountSetImageProps{node.id, gx.props});
+      }
+    }
+  } else if (node.tag == Tag::Icon) {
+    if (node.extra_dirty) {
+      node.extra_dirty = false;
+      auto& ix = ensure_extra<IconExtra>(node);
+      if (!ix.has_last_props || ix.props != ix.last_props) {
+        ix.last_props = ix.props;
+        ix.has_last_props = true;
+        batch.items.push_back(MountSetIconProps{node.id, ix.props});
       }
     }
   } else if (node.tag == Tag::Native) {
@@ -1506,8 +1584,8 @@ void Core::sync_mount_recursive(NodeId id, bool parent_layout_changed, MountBatc
   node->subtree_dirty = false;
   node->in_dirty_nodes = false;
 
-  if (node->tag == Tag::Input || node->tag == Tag::Image || node->tag == Tag::Native ||
-      node->tag == Tag::Text) {
+  if (node->tag == Tag::Input || node->tag == Tag::Image || node->tag == Tag::Icon ||
+      node->tag == Tag::Native || node->tag == Tag::Text) {
     return;
   }
 

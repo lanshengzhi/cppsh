@@ -10,6 +10,7 @@ add_executable(cppsh_tests
   test_keyboard_focus.cpp
   test_websocket.cpp
   test_variable_list.cpp
+  test_svg_icons.cpp
 )
 
 target_link_libraries(cppsh_tests
