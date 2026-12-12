@@ -10,6 +10,7 @@ const HOST_PRIMITIVES: Record<string, string> = {
   Scroll: "scroll",
   Input: "input",
   Image: "image",
+  Icon: "icon",
   Overlay: "overlay",
   Native: "native",
 };

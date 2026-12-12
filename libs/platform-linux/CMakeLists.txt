@@ -1,5 +1,6 @@
 add_library(cppsh_platform_linux STATIC
   src/pango_text.cpp
+  src/svg_raster.cpp
   src/cppsh_view.cpp
   src/linux_app.cpp
 )
@@ -15,5 +16,6 @@ target_link_libraries(cppsh_platform_linux
     cppsh::engine
     PkgConfig::GTK4
     PkgConfig::PANGOCAIRO
+    PkgConfig::RSVG
     cppsh_project_options
 )

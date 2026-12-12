@@ -88,6 +88,10 @@ inline bool parse_tag(std::string_view tag_name, Tag& out) noexcept {
     out = Tag::Native;
     return true;
   }
+  if (tag_name == "icon") {
+    out = Tag::Icon;
+    return true;
+  }
   return false;
 }
 
@@ -229,6 +233,7 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, ScrollConfig> scroll_configs;
   std::unordered_map<NodeId, InputProps> input_props;
   std::unordered_map<NodeId, ImageProps> image_props;
+  std::unordered_map<NodeId, IconProps> icon_props;
   std::unordered_map<NodeId, OverlayProps> overlay_props;
   std::unordered_map<NodeId, WindowProps> window_props;
   std::unordered_map<NodeId, NativeProps> native_props;

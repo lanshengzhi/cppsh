@@ -22,6 +22,7 @@ enum class Tag : uint8_t {
   Overlay = 5,
   Window = 6,
   Native = 7,
+  Icon = 8,
 };
 
 enum class ColorScheme : uint8_t {
