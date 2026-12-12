@@ -6,6 +6,7 @@
 
 - `types/cppsh.d.ts` — public JS/TSX API contract; update whenever adding or changing `cppsh`, `cppsh/desktop`, or JSX props.
 - `tools/compiler/compile.ts` — TSX lowering, static `template`/`clone` hoisting, and `--bytecode` (`QJSB`) emission; read when changing `cppsh:rt` ops or JSX semantics.
+- `examples/ade/` — flagship multi-agent ADE workbench example (plus optional `examples/ade/server.ts` WS+SSE mock server); consult and keep compiling/passing smoke checks when changing Spec #1 UI, desktop, or transport APIs.
 - `docs/benchmarks.md` — same-machine `cppsh` vs `nsh` baselines and reproduction commands; read before and after touching hot paths (`Core::commit`, `ReactiveGraph`, `Animator`, `PangoTextEngine`, `CppshView`, `AtomTable`, `<List>`).
 - `../nsh/` *(optional local checkout)* — reference runtime and benchmark target; consult if present when checking feature parity or reproducing comparative numbers.
 

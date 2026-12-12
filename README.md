@@ -92,3 +92,11 @@ Install TSX compiler dependency once:
    bun run tools/compiler/compile.ts examples/bench/App.tsx -o examples/bench/dist/app.js
    ./build/release/apps/host/cppsh-host examples/bench/dist/app.js
    ```
+5. **ADE Workbench** (`examples/ade/App.tsx` — flagship multi-agent desktop workbench exercising all Spec #1 primitives: custom titlebar, resizable split panes with pointer capture, `<Icon>`, `<Span>` rich text & diffs, `<Selectable>` text selection/copy, variable-height `<List stickToBottom />`, multiline `<Input>` composer with `getCaretRect()` `@`/`/` completions, `Ctrl+K` modal focus-trapped `<Overlay>`, `cppsh/desktop` dialogs/drag-drop/notifications/clipboard images, `WebSocket` + streaming `fetch`/SSE + `AbortController`):
+   ```bash
+   bun run tools/compiler/compile.ts examples/ade/App.tsx -o examples/ade/dist/app.js
+   ./build/release/apps/host/cppsh-host examples/ade/dist/app.js --watch
+
+   # Optional: run the zero-dependency local mock server and click "Simulator" → "Live WS+SSE" in the titlebar
+   bun examples/ade/server.ts
+   ```
