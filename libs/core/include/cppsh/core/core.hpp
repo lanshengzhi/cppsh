@@ -83,6 +83,14 @@ class Core {
   struct ImageExtra {
     ImageProps props;
     ImageProps last_props;
+    std::optional<Color> prop_tint_color;
+    bool has_last_props = false;
+  };
+
+  struct IconExtra {
+    IconProps props;
+    IconProps last_props;
+    std::optional<Color> prop_tint_color;
     bool has_last_props = false;
   };
 
@@ -110,6 +118,7 @@ class Core {
                                  ScrollExtra,
                                  InputExtra,
                                  ImageExtra,
+                                 IconExtra,
                                  OverlayExtra,
                                  WindowExtra,
                                  NativeExtra>;

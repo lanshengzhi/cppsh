@@ -147,8 +147,13 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   bool has_key_ctrl_owner_ref = false;
   GWeakRef root_view_ref{};
   bool has_root_view_ref = false;
+  GWeakRef surface_ref{};
+  bool has_surface_ref = false;
   gulong theme_notify_id = 0;
   gulong scale_notify_id = 0;
+  gulong map_notify_id = 0;
+  gulong surface_scale_notify_id = 0;
+  float current_scale_factor = 1.0f;
 
   GFileMonitor* file_monitor = nullptr;
   guint reload_debounce_id = 0;
@@ -504,11 +509,30 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     }
   }
 
+  void propagate_scale_factor(float scale) {
+    if (!std::isfinite(scale) || scale <= 0.0f) return;
+    if (std::fabs(current_scale_factor - scale) <= 0.001f) return;
+    current_scale_factor = scale;
+    for (const auto& [id, w] : views) {
+      if (!CPPSH_IS_VIEW(w)) continue;
+      ViewKind k = cppsh_view_get_kind(CPPSH_VIEW(w));
+      if (k == ViewKind::Image || k == ViewKind::Icon) {
+        cppsh_view_set_scale_factor(CPPSH_VIEW(w), scale);
+      }
+    }
+    if (engine) {
+      engine->set_scale_factor(scale);
+    }
+  }
+
   void apply_batch(const MountBatch& batch) {
     std::weak_ptr<State> weak_self = weak_from_this();
     for (const auto& item : batch.items) {
       if (const auto* create = std::get_if<MountCreateView>(&item)) {
         CppshView* v = cppsh_view_new(create->id, create->kind);
+        if (create->kind == ViewKind::Image || create->kind == ViewKind::Icon) {
+          cppsh_view_set_scale_factor(v, current_scale_factor);
+        }
         cppsh_view_set_focus_callbacks(
             v,
             [weak_self](NodeId nid) {
@@ -629,6 +653,10 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       } else if (const auto* img = std::get_if<MountSetImageProps>(&item)) {
         if (auto it = views.find(img->id); it != views.end()) {
           cppsh_view_set_image_props(CPPSH_VIEW(it->second), img->props);
+        }
+      } else if (const auto* ic = std::get_if<MountSetIconProps>(&item)) {
+        if (auto it = views.find(ic->id); it != views.end()) {
+          cppsh_view_set_icon_props(CPPSH_VIEW(it->second), ic->props);
         }
       } else if (const auto* ov = std::get_if<MountSetOverlayProps>(&item)) {
         if (auto it = views.find(ov->id); it != views.end()) {
@@ -813,6 +841,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         if (scale_notify_id != 0 && g_signal_handler_is_connected(rv, scale_notify_id)) {
           g_signal_handler_disconnect(rv, scale_notify_id);
         }
+        if (map_notify_id != 0 && g_signal_handler_is_connected(rv, map_notify_id)) {
+          g_signal_handler_disconnect(rv, map_notify_id);
+        }
         if (anim_tick_id != 0) {
           gtk_widget_remove_tick_callback(rv, anim_tick_id);
         }
@@ -823,7 +854,20 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       capture_pointer_ctrl = nullptr;
       bubble_pointer_ctrl = nullptr;
       scale_notify_id = 0;
+      map_notify_id = 0;
       anim_tick_id = 0;
+    }
+    if (has_surface_ref) {
+      if (auto* surf = g_weak_ref_get(&surface_ref)) {
+        if (surface_scale_notify_id != 0 &&
+            g_signal_handler_is_connected(surf, surface_scale_notify_id)) {
+          g_signal_handler_disconnect(surf, surface_scale_notify_id);
+        }
+        g_object_unref(surf);
+      }
+      g_weak_ref_clear(&surface_ref);
+      has_surface_ref = false;
+      surface_scale_notify_id = 0;
     }
     captured_pointer_node = kInvalidNodeId;
     pending_pointer_press = false;
@@ -1101,7 +1145,7 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
       "notify::scale-factor",
       G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer data) {
         auto* b = static_cast<State::WeakBox*>(data);
-        if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
+        if (auto s = b->state.lock(); s && s->alive.load()) {
           auto* w = GTK_WIDGET(obj);
           double scale = static_cast<double>(gtk_widget_get_scale_factor(w));
           if (GtkNative* native = gtk_widget_get_native(w)) {
@@ -1110,7 +1154,46 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
               if (frac > 0.0) scale = frac;
             }
           }
-          s->engine->set_scale_factor(static_cast<float>(scale));
+          s->propagate_scale_factor(static_cast<float>(scale));
+        }
+      }),
+      new State::WeakBox{weak_state, kInvalidNodeId},
+      &State::delete_weak_box,
+      static_cast<GConnectFlags>(0));
+
+  state_->map_notify_id = g_signal_connect_data(
+      root,
+      "map",
+      G_CALLBACK(+[](GtkWidget* w, gpointer data) {
+        auto* b = static_cast<State::WeakBox*>(data);
+        if (auto s = b->state.lock(); s && s->alive.load()) {
+          double scale = static_cast<double>(gtk_widget_get_scale_factor(w));
+          if (GtkNative* native = gtk_widget_get_native(w)) {
+            if (GdkSurface* surf = gtk_native_get_surface(native)) {
+              double frac = gdk_surface_get_scale(surf);
+              if (frac > 0.0) scale = frac;
+              if (!s->has_surface_ref) {
+                g_weak_ref_init(&s->surface_ref, surf);
+                s->has_surface_ref = true;
+                s->surface_scale_notify_id = g_signal_connect_data(
+                    surf,
+                    "notify::scale",
+                    G_CALLBACK(+[](GObject* sobj, GParamSpec*, gpointer sdata) {
+                      auto* sb = static_cast<State::WeakBox*>(sdata);
+                      if (auto st = sb->state.lock(); st && st->alive.load()) {
+                        double frac_scale = gdk_surface_get_scale(GDK_SURFACE(sobj));
+                        if (frac_scale > 0.0) {
+                          st->propagate_scale_factor(static_cast<float>(frac_scale));
+                        }
+                      }
+                    }),
+                    new State::WeakBox{s->weak_from_this(), kInvalidNodeId},
+                    &State::delete_weak_box,
+                    static_cast<GConnectFlags>(0));
+              }
+            }
+          }
+          s->propagate_scale_factor(static_cast<float>(scale));
         }
       }),
       new State::WeakBox{weak_state, kInvalidNodeId},
@@ -1121,6 +1204,7 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   cfg.initial_viewport = state_->options.initial_viewport;
   cfg.initial_color_scheme = detect_color_scheme();
   cfg.initial_scale_factor = static_cast<float>(std::max(1, gtk_widget_get_scale_factor(GTK_WIDGET(root))));
+  state_->current_scale_factor = cfg.initial_scale_factor;
   cfg.registry = state_->options.registry;
   cfg.text_engine_factory = []() { return std::make_shared<PangoTextEngine>(); };
 

@@ -477,6 +477,7 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
   export_host("Scroll", Tag::Scroll);
   export_host("Input", Tag::Input);
   export_host("Image", Tag::Image);
+  export_host("Icon", Tag::Icon);
   export_host("Overlay", Tag::Overlay);
   export_host("Native", Tag::Native);
 
@@ -581,6 +582,7 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
                             "Scroll",
                             "Input",
                             "Image",
+                            "Icon",
                             "Overlay",
                             "Native",
                             "List",
