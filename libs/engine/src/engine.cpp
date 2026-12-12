@@ -26,20 +26,14 @@ PointerEvent translate_captured_pointer_event(const Core& core,
   return ev;
 }
 
-// Simple persistent binary KV store (length-prefixed UTF-8 key/value pairs, atomic rename).
+// Simple KV store: strictly in-memory when `path` is empty (isolated per Engine),
+// or persistent length-prefixed UTF-8 binary file with atomic rename when `path` is explicit.
 class FileStorage {
  public:
   explicit FileStorage(std::string path) : path_(std::move(path)) {
-    if (path_.empty()) {
-      const char* xdg = std::getenv("XDG_DATA_HOME");
-      const char* home = std::getenv("HOME");
-      if (xdg && xdg[0] != '\0') {
-        path_ = (std::filesystem::path(xdg) / "cppsh" / "storage.kv").string();
-      } else if (home && home[0] != '\0') {
-        path_ = (std::filesystem::path(home) / ".local" / "share" / "cppsh" / "storage.kv").string();
-      }
+    if (!path_.empty()) {
+      load();
     }
-    load();
   }
 
   std::optional<std::string> get(std::string_view key) const {

@@ -14,81 +14,10 @@
 
 namespace {
 
-// Main-thread PangoFont cache for zero-layout GskTextNode creation.
-class MainFontCache {
- public:
-  static MainFontCache& instance() {
-    static MainFontCache cache;
-    return cache;
-  }
-
-  PangoFont* get(PangoContext* ctx, const std::string& desc_str) {
-    if (!ctx || desc_str.empty()) return nullptr;
-    auto it = cache_.find(desc_str);
-    if (it != cache_.end()) return it->second;
-
-    PangoFontDescription* desc = pango_font_description_from_string(desc_str.c_str());
-    if (!desc) return nullptr;
-    PangoFont* font = pango_context_load_font(ctx, desc);
-    pango_font_description_free(desc);
-    if (!font) return nullptr;
-
-    if (cache_.size() >= 256) {
-      for (auto& [_, f] : cache_) g_object_unref(f);
-      cache_.clear();
-    }
-    cache_[desc_str] = font;
-    return font;
-  }
-
- private:
-  ~MainFontCache() {
-    for (auto& [_, f] : cache_) g_object_unref(f);
-    cache_.clear();
-  }
-  std::unordered_map<std::string, PangoFont*> cache_;
-};
-
-// Main-thread decoded GdkTexture cache for async Image loading (eliminates redundant disk I/O).
-class MainTextureCache {
- public:
-  static MainTextureCache& instance() {
-    static MainTextureCache cache;
-    return cache;
-  }
-
-  GdkTexture* get(const std::string& path) {
-    auto it = cache_.find(path);
-    if (it == cache_.end()) return nullptr;
-    return GDK_TEXTURE(g_object_ref(it->second));
-  }
-
-  void put(const std::string& path, GdkTexture* tex) {
-    if (!tex) return;
-    if (auto it = cache_.find(path); it != cache_.end()) {
-      g_object_unref(it->second);
-      it->second = GDK_TEXTURE(g_object_ref(tex));
-      return;
-    }
-    if (cache_.size() >= 128) {
-      auto first = cache_.begin();
-      g_object_unref(first->second);
-      cache_.erase(first);
-    }
-    cache_.emplace(path, GDK_TEXTURE(g_object_ref(tex)));
-  }
-
- private:
-  ~MainTextureCache() {
-    for (auto& [_, t] : cache_) g_object_unref(t);
-    cache_.clear();
-  }
-  std::unordered_map<std::string, GdkTexture*> cache_;
-};
-
 struct CppshViewData {
   cppsh::NodeId node_id = cppsh::kInvalidNodeId;
   cppsh::ViewKind kind = cppsh::ViewKind::View;
+  std::shared_ptr<cppsh::linux_platform::SurfaceRenderCache> render_cache;
   cppsh::Bounds frame;
   cppsh::ViewStyle style;
   cppsh::AnimTransform anim_transform;
@@ -235,7 +164,7 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
 
     for (const auto& run : runs) {
       if (!run.has_visible_glyphs || run.glyphs.empty()) continue;
-      PangoFont* font = MainFontCache::instance().get(pctx, run.font_desc);
+      PangoFont* font = d->render_cache ? d->render_cache->get_font(pctx, run.font_desc) : nullptr;
       if (!font) continue;
 
       PangoGlyphString* gs = pango_glyph_string_new();
@@ -1366,6 +1295,7 @@ static gboolean on_input_pointer_drag_event(GtkEventControllerLegacy*,
 // Async GTask image/SVG loader payload
 struct AsyncImageJob {
   GWeakRef view_ref;
+  std::weak_ptr<cppsh::linux_platform::SurfaceRenderCache> render_cache;
   std::string source;
   std::string cache_key;
   bool is_svg = false;
@@ -1376,6 +1306,7 @@ struct AsyncImageJob {
   uint64_t gen = 0;
 
   AsyncImageJob(CppshView* v,
+                std::weak_ptr<cppsh::linux_platform::SurfaceRenderCache> cache,
                 std::string src,
                 std::string ckey,
                 bool svg,
@@ -1384,7 +1315,8 @@ struct AsyncImageJob {
                 float sc,
                 cppsh::ResizeMode rm,
                 uint64_t g)
-      : source(std::move(src)),
+      : render_cache(std::move(cache)),
+        source(std::move(src)),
         cache_key(std::move(ckey)),
         is_svg(svg),
         logical_w(lw),
@@ -1445,7 +1377,9 @@ static void async_image_finished(GObject* /*source*/, GAsyncResult* res, gpointe
                  err->message);
     g_error_free(err);
   } else if (tex) {
-    MainTextureCache::instance().put(job->cache_key, tex);
+    if (auto cache = job->render_cache.lock()) {
+      cache->put_texture(job->cache_key, tex);
+    }
     if (auto* obj = g_weak_ref_get(&job->view_ref)) {
       auto* self = CPPSH_VIEW(obj);
       if (self->data && self->data->image_load_gen == job->gen &&
@@ -1532,8 +1466,8 @@ static void cppsh_view_refresh_media(CppshView* self, bool source_changed) {
   d->loaded_image_source = source;
   d->loaded_texture_key = cache_key;
 
-  // 1. Check main-thread texture cache first (O(1))
-  if (GdkTexture* cached = MainTextureCache::instance().get(cache_key)) {
+  // 1. Check per-Surface texture cache first (O(1))
+  if (GdkTexture* cached = d->render_cache ? d->render_cache->get_texture(cache_key) : nullptr) {
     if (d->texture) g_object_unref(d->texture);
     d->texture = cached;
     d->texture_scale = svg ? scale : 1.0f;
@@ -1543,7 +1477,7 @@ static void cppsh_view_refresh_media(CppshView* self, bool source_changed) {
 
   // 2. Decode/rasterize off the main thread via GTK's GTask thread pool!
   auto* job = new AsyncImageJob(
-      self, source, cache_key, svg, lw, lh, scale, rmode, d->image_load_gen);
+      self, d->render_cache, source, cache_key, svg, lw, lh, scale, rmode, d->image_load_gen);
   GTask* task = g_task_new(nullptr, nullptr, async_image_finished, job);
   g_task_set_task_data(task, job, nullptr);
   g_task_run_in_thread(task, async_image_worker);
@@ -1561,10 +1495,65 @@ static void on_media_scale_notify(GObject* obj, GParamSpec*, gpointer) {
 
 namespace cppsh::linux_platform {
 
-CppshView* cppsh_view_new(NodeId id, ViewKind kind) {
+SurfaceRenderCache::~SurfaceRenderCache() {
+  clear();
+}
+
+PangoFont* SurfaceRenderCache::get_font(PangoContext* ctx, const std::string& desc_str) {
+  if (!ctx || desc_str.empty()) return nullptr;
+  auto it = fonts_.find(desc_str);
+  if (it != fonts_.end()) return it->second;
+
+  PangoFontDescription* desc = pango_font_description_from_string(desc_str.c_str());
+  if (!desc) return nullptr;
+  PangoFont* font = pango_context_load_font(ctx, desc);
+  pango_font_description_free(desc);
+  if (!font) return nullptr;
+
+  if (fonts_.size() >= 256) {
+    for (auto& [_, f] : fonts_) g_object_unref(f);
+    fonts_.clear();
+  }
+  fonts_[desc_str] = font;
+  return font;
+}
+
+GdkTexture* SurfaceRenderCache::get_texture(const std::string& key) {
+  auto it = textures_.find(key);
+  if (it == textures_.end()) return nullptr;
+  return GDK_TEXTURE(g_object_ref(it->second));
+}
+
+void SurfaceRenderCache::put_texture(const std::string& key, GdkTexture* tex) {
+  if (!tex) return;
+  if (auto it = textures_.find(key); it != textures_.end()) {
+    g_object_unref(it->second);
+    it->second = GDK_TEXTURE(g_object_ref(tex));
+    return;
+  }
+  if (textures_.size() >= 128) {
+    auto first = textures_.begin();
+    g_object_unref(first->second);
+    textures_.erase(first);
+  }
+  textures_.emplace(key, GDK_TEXTURE(g_object_ref(tex)));
+}
+
+void SurfaceRenderCache::clear() {
+  for (auto& [_, f] : fonts_) g_object_unref(f);
+  fonts_.clear();
+  for (auto& [_, t] : textures_) g_object_unref(t);
+  textures_.clear();
+}
+
+CppshView* cppsh_view_new(NodeId id,
+                          ViewKind kind,
+                          std::shared_ptr<SurfaceRenderCache> render_cache) {
   auto* self = CPPSH_VIEW(g_object_new(CPPSH_TYPE_VIEW, nullptr));
   self->data->node_id = id;
   self->data->kind = kind;
+  self->data->render_cache =
+      render_cache ? std::move(render_cache) : std::make_shared<SurfaceRenderCache>();
 
   if (kind == ViewKind::Scroll) {
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);

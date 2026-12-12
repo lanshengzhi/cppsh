@@ -11,6 +11,9 @@
 
 namespace cppsh::detail {
 
+// Process-wide thread-safe one-time libcurl initialization shared by HTTP and WebSocket runners.
+void ensure_curl_global_init();
+
 HttpResponse perform_curl_request(const HttpRequest& req,
                                   const std::atomic<bool>* cancel_flag = nullptr);
 

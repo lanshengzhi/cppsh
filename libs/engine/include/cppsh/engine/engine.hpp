@@ -153,7 +153,7 @@ class Engine {
     HttpTransport http_transport;
     ClipboardBackend clipboard;
     DesktopServices desktop_services;
-    std::string storage_path;  // Optional persistent KV storage file path
+    std::string storage_path;  // Optional persistent KV storage file path (empty = isolated in-memory)
     MountSink on_mount;
     ErrorSink on_error;
     ErrorClearSink on_error_clear;
