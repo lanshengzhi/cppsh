@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cppsh/core/animation.hpp"
+#include "cppsh/core/desktop.hpp"
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/style.hpp"
 #include "cppsh/core/types.hpp"
@@ -69,6 +70,12 @@ struct WindowProps {
   Points width = 420.0f;
   Points height = 520.0f;
   bool is_primary = false;
+  bool decorated = true;
+  bool resizable = true;
+  bool maximized = false;
+  bool fullscreen = false;
+  TitlebarStyle titlebar_style = TitlebarStyle::Default;
+  Points titlebar_height = 0.0f;
 
   bool operator==(const WindowProps&) const = default;
 };

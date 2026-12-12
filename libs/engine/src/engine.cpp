@@ -183,12 +183,13 @@ class HttpWorkerPool {
 // ==================== HeadlessEngine ====================\n
 
 HeadlessEngine::HeadlessEngine(std::shared_ptr<TextEngine> text_engine, Size initial_viewport)
-    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr}) {}
+    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr, {}}) {}
 
 HeadlessEngine::HeadlessEngine(Options options)
     : core_(std::move(options.text_engine)),
       registry_(std::move(options.registry)),
-      http_transport_(std::move(options.http_transport)) {
+      http_transport_(std::move(options.http_transport)),
+      desktop_services_(std::move(options.desktop_services)) {
   env_.window_size = options.initial_viewport;
   core_.set_viewport(options.initial_viewport);
   js_ = std::make_unique<JsRuntime>(registry_, make_services());
@@ -210,14 +211,106 @@ JsHostServices HeadlessEngine::make_services() {
     }
   };
   svc.clipboard_write = [this](uint64_t pid, std::string text) {
-    clipboard_text_ = std::move(text);
-    if (js_) {
-      js_->settle_promise(pid, NativeAsyncResult::resolve(NativeValue(nullptr)));
+    if (desktop_services_.clipboard_write_text) {
+      desktop_services_.clipboard_write_text(std::move(text), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else {
+      clipboard_text_ = std::move(text);
+      if (js_) {
+        js_->settle_promise(pid, NativeAsyncResult::resolve(NativeValue(nullptr)));
+      }
     }
   };
   svc.clipboard_read = [this](uint64_t pid) {
-    if (js_) {
+    if (desktop_services_.clipboard_read_text) {
+      desktop_services_.clipboard_read_text([this, pid](DesktopStringResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
       js_->settle_promise(pid, NativeAsyncResult::resolve(NativeValue(clipboard_text_)));
+    }
+  };
+  svc.clipboard_write_image = [this](uint64_t pid, ClipboardImage img) {
+    if (desktop_services_.clipboard_write_image) {
+      desktop_services_.clipboard_write_image(std::move(img), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else {
+      clipboard_image_ = std::move(img);
+      if (js_) js_->settle_desktop_promise(pid, DesktopVoidResult::success());
+    }
+  };
+  svc.clipboard_read_image = [this](uint64_t pid) {
+    if (desktop_services_.clipboard_read_image) {
+      desktop_services_.clipboard_read_image([this, pid](DesktopImageResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      if (clipboard_image_.has_value()) {
+        js_->settle_desktop_promise(pid, DesktopImageResult::ok_image(*clipboard_image_));
+      } else {
+        js_->settle_desktop_promise(pid, DesktopImageResult::empty());
+      }
+    }
+  };
+  svc.open_file_dialog = [this](uint64_t pid, OpenFileDialogOptions opts) {
+    if (desktop_services_.open_file_dialog) {
+      desktop_services_.open_file_dialog(std::move(opts), [this, pid](DesktopPathsResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopPathsResult::fail("openFileDialog desktop service unavailable"));
+    }
+  };
+  svc.open_folder_dialog = [this](uint64_t pid, OpenFolderDialogOptions opts) {
+    if (desktop_services_.open_folder_dialog) {
+      desktop_services_.open_folder_dialog(std::move(opts), [this, pid](DesktopPathsResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopPathsResult::fail("openFolderDialog desktop service unavailable"));
+    }
+  };
+  svc.save_file_dialog = [this](uint64_t pid, SaveFileDialogOptions opts) {
+    if (desktop_services_.save_file_dialog) {
+      desktop_services_.save_file_dialog(std::move(opts), [this, pid](DesktopPathResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopPathResult::fail("saveFileDialog desktop service unavailable"));
+    }
+  };
+  svc.open_external = [this](uint64_t pid, std::string uri) {
+    if (desktop_services_.open_external) {
+      desktop_services_.open_external(std::move(uri), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopVoidResult::fail("openExternal desktop service unavailable"));
+    }
+  };
+  svc.notify = [this](uint64_t pid, NotificationOptions opts) {
+    if (desktop_services_.notify) {
+      desktop_services_.notify(std::move(opts), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(pid, DesktopVoidResult::fail("notify desktop service unavailable"));
+    }
+  };
+  svc.window_action = [this](uint64_t pid, WindowActionRequest req) {
+    if (desktop_services_.window_action) {
+      desktop_services_.window_action(std::move(req), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopVoidResult::fail("windowAction desktop service unavailable"));
     }
   };
   svc.post_async_result = [this](uint64_t pid, NativeAsyncResult res) {
@@ -419,6 +512,15 @@ TurnResult HeadlessEngine::dispatch_context_menu(NodeId node_id, const ContextMe
   return res;
 }
 
+TurnResult HeadlessEngine::dispatch_file_drop(NodeId node_id, const FileDropEvent& event) {
+  TurnResult res;
+  res.js = js_->dispatch_file_drop(node_id, event);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
 MountBatch HeadlessEngine::resize(Size size) {
   env_.window_size = size;
   js_->set_env(env_);
@@ -600,6 +702,10 @@ void Engine::dispatch_context_menu(NodeId node_id, ContextMenuEvent event) {
   inbox_->push(CmdContextMenu{node_id, event});
 }
 
+void Engine::dispatch_file_drop(NodeId node_id, FileDropEvent event) {
+  inbox_->push(CmdFileDrop{node_id, std::move(event)});
+}
+
 void Engine::resize(Size size) {
   resize_window(kRootNodeId, size);
 }
@@ -658,10 +764,12 @@ void Engine::thread_main() {
   uint64_t runtime_gen = 1;
   std::vector<LiveTimer> live_timers;
   std::string fallback_clipboard;
+  std::optional<ClipboardImage> fallback_clipboard_image;
 
   auto inbox = inbox_;
   auto transport = config_.http_transport;
   auto clipboard = config_.clipboard;
+  auto desktop = config_.desktop_services;
 
   auto make_services = [&](uint64_t gen) -> JsHostServices {
     JsHostServices svc;
@@ -685,9 +793,13 @@ void Engine::thread_main() {
         }
       });
     };
-    svc.clipboard_write = [inbox, clipboard, &fallback_clipboard, gen](uint64_t pid,
-                                                                       std::string text) {
-      if (clipboard.write_text) {
+    svc.clipboard_write = [inbox, clipboard, desktop, &fallback_clipboard, gen](uint64_t pid,
+                                                                                std::string text) {
+      if (desktop.clipboard_write_text) {
+        desktop.clipboard_write_text(std::move(text), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else if (clipboard.write_text) {
         clipboard.write_text(std::move(text), [inbox, gen, pid](NativeAsyncResult res) {
           inbox->push(CmdSettlePromise{gen, pid, std::move(res)});
         });
@@ -696,14 +808,101 @@ void Engine::thread_main() {
         inbox->push(CmdSettlePromise{gen, pid, NativeAsyncResult::resolve(NativeValue(nullptr))});
       }
     };
-    svc.clipboard_read = [inbox, clipboard, &fallback_clipboard, gen](uint64_t pid) {
-      if (clipboard.read_text) {
+    svc.clipboard_read = [inbox, clipboard, desktop, &fallback_clipboard, gen](uint64_t pid) {
+      if (desktop.clipboard_read_text) {
+        desktop.clipboard_read_text([inbox, gen, pid](DesktopStringResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else if (clipboard.read_text) {
         clipboard.read_text([inbox, gen, pid](NativeAsyncResult res) {
           inbox->push(CmdSettlePromise{gen, pid, std::move(res)});
         });
       } else {
         inbox->push(
             CmdSettlePromise{gen, pid, NativeAsyncResult::resolve(NativeValue(fallback_clipboard))});
+      }
+    };
+    svc.clipboard_write_image = [inbox, desktop, &fallback_clipboard_image, gen](
+                                    uint64_t pid, ClipboardImage img) {
+      if (desktop.clipboard_write_image) {
+        desktop.clipboard_write_image(std::move(img), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        fallback_clipboard_image = std::move(img);
+        inbox->push(CmdSettleDesktopPromise{gen, pid, DesktopVoidResult::success()});
+      }
+    };
+    svc.clipboard_read_image = [inbox, desktop, &fallback_clipboard_image, gen](uint64_t pid) {
+      if (desktop.clipboard_read_image) {
+        desktop.clipboard_read_image([inbox, gen, pid](DesktopImageResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else if (fallback_clipboard_image.has_value()) {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopImageResult::ok_image(*fallback_clipboard_image)});
+      } else {
+        inbox->push(CmdSettleDesktopPromise{gen, pid, DesktopImageResult::empty()});
+      }
+    };
+    svc.open_file_dialog = [inbox, desktop, gen](uint64_t pid, OpenFileDialogOptions opts) {
+      if (desktop.open_file_dialog) {
+        desktop.open_file_dialog(std::move(opts), [inbox, gen, pid](DesktopPathsResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopPathsResult::fail("openFileDialog desktop service unavailable")});
+      }
+    };
+    svc.open_folder_dialog = [inbox, desktop, gen](uint64_t pid, OpenFolderDialogOptions opts) {
+      if (desktop.open_folder_dialog) {
+        desktop.open_folder_dialog(std::move(opts), [inbox, gen, pid](DesktopPathsResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopPathsResult::fail("openFolderDialog desktop service unavailable")});
+      }
+    };
+    svc.save_file_dialog = [inbox, desktop, gen](uint64_t pid, SaveFileDialogOptions opts) {
+      if (desktop.save_file_dialog) {
+        desktop.save_file_dialog(std::move(opts), [inbox, gen, pid](DesktopPathResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopPathResult::fail("saveFileDialog desktop service unavailable")});
+      }
+    };
+    svc.open_external = [inbox, desktop, gen](uint64_t pid, std::string uri) {
+      if (desktop.open_external) {
+        desktop.open_external(std::move(uri), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopVoidResult::fail("openExternal desktop service unavailable")});
+      }
+    };
+    svc.notify = [inbox, desktop, gen](uint64_t pid, NotificationOptions opts) {
+      if (desktop.notify) {
+        desktop.notify(std::move(opts), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopVoidResult::fail("notify desktop service unavailable")});
+      }
+    };
+    svc.window_action = [inbox, desktop, gen](uint64_t pid, WindowActionRequest req) {
+      if (desktop.window_action) {
+        desktop.window_action(std::move(req), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopVoidResult::fail("windowAction desktop service unavailable")});
       }
     };
     svc.post_async_result = [inbox, gen](uint64_t pid, NativeAsyncResult res) {
@@ -841,6 +1040,9 @@ void Engine::thread_main() {
       } else if (auto* cm = std::get_if<CmdContextMenu>(&cmd)) {
         report_eval(js->dispatch_context_menu(cm->node_id, cm->event), false);
         needs_commit = true;
+      } else if (auto* fd = std::get_if<CmdFileDrop>(&cmd)) {
+        report_eval(js->dispatch_file_drop(fd->node_id, fd->event), false);
+        needs_commit = true;
       } else if (auto* rsz = std::get_if<CmdResize>(&cmd)) {
         if (rsz->window_id == kRootNodeId) {
           env.window_size = rsz->size;
@@ -862,6 +1064,11 @@ void Engine::thread_main() {
       } else if (auto* sp = std::get_if<CmdSettlePromise>(&cmd)) {
         if (sp->generation == runtime_gen) {
           report_eval(js->settle_promise(sp->promise_id, sp->result), false);
+          needs_commit = true;
+        }
+      } else if (auto* sdp = std::get_if<CmdSettleDesktopPromise>(&cmd)) {
+        if (sdp->generation == runtime_gen) {
+          report_eval(js->settle_desktop_promise(sdp->promise_id, sdp->result), false);
           needs_commit = true;
         }
       } else if (auto* sf = std::get_if<CmdSettleFetch>(&cmd)) {

@@ -1,4 +1,5 @@
 #include "cppsh/platform/linux/cppsh_view.hpp"
+#include "cppsh/platform/linux/linux_desktop_services.hpp"
 #include "cppsh/platform/linux/pango_text.hpp"
 
 #include <algorithm>
@@ -128,6 +129,7 @@ struct CppshViewData {
   GtkEventController* pointer_ctrl = nullptr;
   GtkEventController* motion_ctrl = nullptr;
   GtkEventController* focus_ctrl = nullptr;
+  GtkDropTarget* drop_target = nullptr;
   std::optional<std::string> cursor_override;
   std::function<void(cppsh::Size)> on_resize;
   int last_alloc_w = -1;
@@ -838,6 +840,54 @@ static void on_focus_leave(GtkEventControllerFocus*, gpointer user_data) {
   }
 }
 
+static gboolean on_file_drop_received(GtkDropTarget*,
+                                      const GValue* value,
+                                      double x,
+                                      double y,
+                                      gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self || !self->data || !value) return FALSE;
+  if (!self->data->event_mask.has(cppsh::EventMask::kFileDrop) ||
+      !self->data->callbacks.on_file_drop) {
+    return FALSE;
+  }
+
+  cppsh::FileDropEvent ev;
+  ev.x = static_cast<cppsh::Points>(x);
+  ev.y = static_cast<cppsh::Points>(y);
+
+  if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
+    auto* file_list = static_cast<GdkFileList*>(g_value_get_boxed(value));
+    if (file_list) {
+      GSList* files = gdk_file_list_get_files(file_list);
+      for (GSList* l = files; l != nullptr; l = l->next) {
+        auto* f = G_FILE(l->data);
+        if (!f) continue;
+        if (char* p = g_file_get_path(f)) {
+          ev.paths.emplace_back(p);
+          g_free(p);
+        }
+        if (char* u = g_file_get_uri(f)) {
+          ev.uris.emplace_back(u);
+          g_free(u);
+        }
+      }
+      g_slist_free(files);
+    }
+  } else if (G_VALUE_HOLDS_STRING(value)) {
+    const char* s = g_value_get_string(value);
+    if (s) {
+      ev = cppsh::linux_platform::parse_uri_list_drop(s, ev.x, ev.y);
+    }
+  } else {
+    return FALSE;
+  }
+
+  if (ev.paths.empty() && ev.uris.empty()) return FALSE;
+  self->data->callbacks.on_file_drop(self->data->node_id, std::move(ev));
+  return TRUE;
+}
+
 static void on_overlay_backdrop_click(GtkGestureClick* /*gesture*/,
                                       int /*n_press*/,
                                       double x,
@@ -1244,6 +1294,21 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
   } else if (!wants_focus && d->focus_ctrl) {
     gtk_widget_remove_controller(GTK_WIDGET(self), d->focus_ctrl);
     d->focus_ctrl = nullptr;
+  }
+
+  // OS File / URI drop target
+  if (mask.has(EventMask::kFileDrop)) {
+    if (!d->drop_target) {
+      GtkDropTarget* dt = gtk_drop_target_new(G_TYPE_INVALID, GDK_ACTION_COPY);
+      GType gtypes[2] = {GDK_TYPE_FILE_LIST, G_TYPE_STRING};
+      gtk_drop_target_set_gtypes(dt, gtypes, 2);
+      g_signal_connect(dt, "drop", G_CALLBACK(on_file_drop_received), self);
+      gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(dt));
+      d->drop_target = dt;
+    }
+  } else if (d->drop_target) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->drop_target));
+    d->drop_target = nullptr;
   }
 }
 

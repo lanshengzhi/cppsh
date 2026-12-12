@@ -44,6 +44,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   release_handler(pointer_move_handlers, id);
   release_handler(pointer_up_handlers, id);
   release_handler(context_menu_handlers, id);
+  release_handler(file_drop_handlers, id);
   for (auto it = pointer_captures.begin(); it != pointer_captures.end();) {
     if (it->second == id) {
       ops.push_back(OpSetPointerCapture{id, it->first, false});
@@ -387,6 +388,10 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     set_event_handler(context_menu_handlers, id, EventMask::kContextMenu, val);
     return;
   }
+  if (key == "onFileDrop") {
+    set_event_handler(file_drop_handlers, id, EventMask::kFileDrop, val);
+    return;
+  }
 
   if (key == "children") {
     if (JS_IsFunction(ctx, val)) {
@@ -532,6 +537,32 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
       double h = 0;
       JS_ToFloat64(ctx, &h, val);
       wp.height = static_cast<float>(h);
+      changed = true;
+    } else if (key == "decorated") {
+      wp.decorated = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "resizable") {
+      wp.resizable = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "maximized") {
+      wp.maximized = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "fullscreen") {
+      wp.fullscreen = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "customTitlebar") {
+      wp.titlebar_style = (JS_ToBool(ctx, val) > 0) ? TitlebarStyle::Custom : TitlebarStyle::Default;
+      changed = true;
+    } else if (key == "titlebarStyle" && JS_IsString(val)) {
+      std::string s = js_to_std_string(ctx, val);
+      if (s == "custom") wp.titlebar_style = TitlebarStyle::Custom;
+      else if (s == "hidden") wp.titlebar_style = TitlebarStyle::Hidden;
+      else wp.titlebar_style = TitlebarStyle::Default;
+      changed = true;
+    } else if (key == "titlebarHeight" && JS_IsNumber(val)) {
+      double h = 0;
+      JS_ToFloat64(ctx, &h, val);
+      wp.titlebar_height = std::max(0.0f, static_cast<float>(h));
       changed = true;
     }
     if (changed) ops.push_back(OpSetWindowProps{id, wp});

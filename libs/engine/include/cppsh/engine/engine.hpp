@@ -4,6 +4,7 @@
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/mount.hpp"
 #include "cppsh/core/text.hpp"
+#include "cppsh/engine/desktop_services.hpp"
 #include "cppsh/js/runtime.hpp"
 
 #include <atomic>
@@ -42,6 +43,7 @@ class HeadlessEngine {
     std::shared_ptr<const NativeRegistry> registry;
     Size initial_viewport{480.0f, 640.0f};
     HttpTransport http_transport;
+    DesktopServices desktop_services;
   };
 
   explicit HeadlessEngine(std::shared_ptr<TextEngine> text_engine = nullptr,
@@ -67,6 +69,7 @@ class HeadlessEngine {
   TurnResult dispatch_pointer_move(NodeId node_id, const PointerEvent& event);
   TurnResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);
   TurnResult dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event);
+  TurnResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
 
   MountBatch resize(Size size);
   MountBatch resize_window(NodeId window_id, Size size);
@@ -80,6 +83,9 @@ class HeadlessEngine {
   [[nodiscard]] const Core& core() const noexcept { return core_; }
   [[nodiscard]] JsRuntime& js() noexcept { return *js_; }
   [[nodiscard]] const std::string& clipboard_text() const noexcept { return clipboard_text_; }
+  [[nodiscard]] const std::optional<ClipboardImage>& clipboard_image() const noexcept {
+    return clipboard_image_;
+  }
 
  private:
   struct ScheduledTimer {
@@ -94,8 +100,10 @@ class HeadlessEngine {
   Core core_;
   std::shared_ptr<const NativeRegistry> registry_;
   HttpTransport http_transport_;
+  DesktopServices desktop_services_;
   EnvState env_{};
   std::string clipboard_text_;
+  std::optional<ClipboardImage> clipboard_image_;
   std::unordered_map<std::string, std::string> storage_;
   uint64_t now_ms_ = 0;
   std::vector<ScheduledTimer> timers_;
@@ -119,6 +127,7 @@ class Engine {
     std::shared_ptr<const NativeRegistry> registry;
     HttpTransport http_transport;
     ClipboardBackend clipboard;
+    DesktopServices desktop_services;
     std::string storage_path;  // Optional persistent KV storage file path
     MountSink on_mount;
     ErrorSink on_error;
@@ -149,6 +158,7 @@ class Engine {
   void dispatch_pointer_move(NodeId node_id, PointerEvent event);
   void dispatch_pointer_up(NodeId node_id, PointerEvent event);
   void dispatch_context_menu(NodeId node_id, ContextMenuEvent event);
+  void dispatch_file_drop(NodeId node_id, FileDropEvent event);
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
   void set_color_scheme(ColorScheme scheme);
@@ -228,6 +238,10 @@ class Engine {
     NodeId node_id = kInvalidNodeId;
     ContextMenuEvent event;
   };
+  struct CmdFileDrop {
+    NodeId node_id = kInvalidNodeId;
+    FileDropEvent event;
+  };
   struct CmdResize {
     NodeId window_id = kRootNodeId;
     Size size;
@@ -242,6 +256,11 @@ class Engine {
     uint64_t generation = 0;
     uint64_t promise_id = 0;
     NativeAsyncResult result;
+  };
+  struct CmdSettleDesktopPromise {
+    uint64_t generation = 0;
+    uint64_t promise_id = 0;
+    DesktopAsyncResult result;
   };
   struct CmdSettleFetch {
     uint64_t generation = 0;
@@ -267,10 +286,12 @@ class Engine {
                                CmdPointerMove,
                                CmdPointerUp,
                                CmdContextMenu,
+                               CmdFileDrop,
                                CmdResize,
                                CmdColorScheme,
                                CmdScaleFactor,
                                CmdSettlePromise,
+                               CmdSettleDesktopPromise,
                                CmdSettleFetch,
                                CmdStop>;
 
