@@ -1,5 +1,6 @@
 #include "cppsh/engine/engine.hpp"
 #include "http_curl.hpp"
+#include "ws_curl.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -183,12 +184,13 @@ class HttpWorkerPool {
 // ==================== HeadlessEngine ====================\n
 
 HeadlessEngine::HeadlessEngine(std::shared_ptr<TextEngine> text_engine, Size initial_viewport)
-    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr}) {}
+    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr, {}}) {}
 
 HeadlessEngine::HeadlessEngine(Options options)
     : core_(std::move(options.text_engine)),
       registry_(std::move(options.registry)),
-      http_transport_(std::move(options.http_transport)) {
+      http_transport_(std::move(options.http_transport)),
+      ws_transport_(std::move(options.ws_transport)) {
   env_.window_size = options.initial_viewport;
   core_.set_viewport(options.initial_viewport);
   js_ = std::make_unique<JsRuntime>(registry_, make_services());
@@ -224,6 +226,15 @@ JsHostServices HeadlessEngine::make_services() {
     if (js_) {
       js_->settle_promise(pid, res);
     }
+  };
+  svc.ws_connect = [this](uint64_t ws_id, WsConnectRequest req) {
+    if (ws_transport_.connect) ws_transport_.connect(ws_id, std::move(req));
+  };
+  svc.ws_send = [this](uint64_t ws_id, WsFrame frame) {
+    if (ws_transport_.send) ws_transport_.send(ws_id, std::move(frame));
+  };
+  svc.ws_close = [this](uint64_t ws_id, uint16_t code, std::string reason) {
+    if (ws_transport_.close) ws_transport_.close(ws_id, code, std::move(reason));
   };
   svc.storage.get = [this](std::string_view k) -> std::optional<std::string> {
     auto it = storage_.find(std::string(k));
@@ -504,6 +515,15 @@ TurnResult HeadlessEngine::advance_time(uint64_t ms) {
   return res;
 }
 
+TurnResult HeadlessEngine::dispatch_ws_event(const WsEvent& event) {
+  TurnResult res;
+  res.js = js_->dispatch_ws_event(event);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
 // ==================== Engine (dual-thread) ====================
 
 Engine::Engine(Config config)
@@ -670,6 +690,9 @@ void Engine::thread_main() {
   FileStorage storage(config_.storage_path);
   HttpWorkerPool http_pool(4);
   detail::CurlHttpRunner curl_runner;
+  detail::WsCurlManager ws_manager([inbox = inbox_](uint64_t gen, WsEvent ev) {
+    inbox->push(CmdWsEvent{gen, std::move(ev)});
+  });
 
   uint64_t runtime_gen = 1;
   std::vector<LiveTimer> live_timers;
@@ -781,6 +804,15 @@ void Engine::thread_main() {
     svc.post_async_result = [inbox, gen](uint64_t pid, NativeAsyncResult res) {
       inbox->push(CmdSettlePromise{gen, pid, std::move(res)});
     };
+    svc.ws_connect = [&ws_manager, gen](uint64_t ws_id, WsConnectRequest req) {
+      ws_manager.connect(gen, ws_id, std::move(req));
+    };
+    svc.ws_send = [&ws_manager, gen](uint64_t ws_id, WsFrame frame) {
+      ws_manager.send(gen, ws_id, std::move(frame));
+    };
+    svc.ws_close = [&ws_manager, gen](uint64_t ws_id, uint16_t code, std::string reason) {
+      ws_manager.close(gen, ws_id, code, std::move(reason));
+    };
     svc.storage.get = [&storage](std::string_view k) { return storage.get(k); };
     svc.storage.set = [&storage](std::string_view k, std::string_view v) { storage.set(k, v); };
     svc.storage.remove = [&storage](std::string_view k) { storage.remove(k); };
@@ -855,11 +887,13 @@ void Engine::thread_main() {
           if (!r.ok) {
             curl_runner.cancel_generation(next_gen);
             cancel_mock_generation(next_gen);
+            ws_manager.cancel_generation(next_gen);
             live_timers = std::move(saved_timers);
             if (config_.on_error) config_.on_error(r.error);
           } else {
             uint64_t prev_gen = runtime_gen;
             runtime_gen = next_gen;
+            ws_manager.cancel_generation(prev_gen);
             curl_runner.cancel_generation(prev_gen);
             cancel_mock_generation(prev_gen);
             js = std::move(next_js);
@@ -966,6 +1000,11 @@ void Engine::thread_main() {
           report_eval(js->fetch_end(fe->fetch_id, fe->error), false);
           needs_commit = true;
         }
+      } else if (auto* we = std::get_if<CmdWsEvent>(&cmd)) {
+        if (we->generation == runtime_gen) {
+          report_eval(js->dispatch_ws_event(we->event), false);
+          needs_commit = true;
+        }
       }
     }
 
@@ -1002,7 +1041,8 @@ void Engine::thread_main() {
     }
   }
 
-  // Cancel & join all HTTP worker threads cleanly before returning!
+  // Cancel & join all background network threads cleanly before returning!
+  ws_manager.stop();
   curl_runner.stop();
   http_pool.stop();
 }

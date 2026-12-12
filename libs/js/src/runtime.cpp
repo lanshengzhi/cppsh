@@ -748,6 +748,7 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
 
   init_web_globals(global);
   init_fetch_api(global);
+  init_websocket_global(global);
 
   JS_FreeValue(ctx, global);
 }
@@ -769,6 +770,7 @@ JsRuntime::Impl::~Impl() {
   context_defaults.clear();
   timers.clear();
   pending_promises.clear();
+  cleanup_websockets();
 
   for (auto& v : signal_values) {
     JS_FreeValue(ctx, v);
@@ -1533,6 +1535,12 @@ JsEvalResult JsRuntime::fetch_chunk(uint64_t fetch_id, std::span<const uint8_t> 
 
 JsEvalResult JsRuntime::fetch_end(uint64_t fetch_id, std::string_view error) {
   impl_->graph.batch([&]() { impl_->fetch_end_internal(fetch_id, error); });
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_ws_event(const WsEvent& event) {
+  auto res = impl_->dispatch_ws_event_internal(event);
+  if (!res.ok) return res;
   return drain_jobs();
 }
 

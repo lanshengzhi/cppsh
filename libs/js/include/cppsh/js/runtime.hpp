@@ -54,6 +54,31 @@ struct HttpResponse {
   std::string error;  // Non-empty on network/transport failure
 };
 
+struct WsConnectRequest {
+  std::string url;
+  std::string unix_socket_path;
+  std::vector<std::string> protocols;
+  std::unordered_map<std::string, std::string> headers;
+};
+
+struct WsFrame {
+  bool is_binary = false;
+  std::vector<uint8_t> data;
+};
+
+struct WsEvent {
+  enum class Kind : uint8_t { Open, Message, Error, Close };
+  Kind kind = Kind::Open;
+  uint64_t ws_id = 0;
+  bool is_binary = false;
+  std::vector<uint8_t> payload;
+  uint16_t close_code = 1005;
+  std::string close_reason;
+  bool was_clean = false;
+  std::string protocol;
+  std::string error;
+};
+
 struct StorageBackend {
   std::function<std::optional<std::string>(std::string_view key)> get;
   std::function<void(std::string_view key, std::string_view value)> set;
@@ -71,6 +96,9 @@ struct JsHostServices {
   std::function<void(uint64_t promise_id, std::string text)> clipboard_write;
   std::function<void(uint64_t promise_id)> clipboard_read;
   std::function<void(uint64_t promise_id, NativeAsyncResult result)> post_async_result;
+  std::function<void(uint64_t ws_id, WsConnectRequest req)> ws_connect;
+  std::function<void(uint64_t ws_id, WsFrame frame)> ws_send;
+  std::function<void(uint64_t ws_id, uint16_t code, std::string reason)> ws_close;
   StorageBackend storage;
 };
 
@@ -128,6 +156,7 @@ class JsRuntime {
   JsEvalResult fetch_headers(uint64_t fetch_id, const HttpResponseHead& head);
   JsEvalResult fetch_chunk(uint64_t fetch_id, std::span<const uint8_t> chunk);
   JsEvalResult fetch_end(uint64_t fetch_id, std::string_view error = {});
+  JsEvalResult dispatch_ws_event(const WsEvent& event);
 
   JsEvalResult drain_jobs();
   std::vector<Op> take_ops();
