@@ -79,6 +79,7 @@ struct KeyEvent {
   bool shift = false;
   bool alt = false;
   bool meta = false;
+  bool repeat = false;
 };
 
 // Pre-decoded static subtree blueprint for zero-decode O(1)-JS cloning.
@@ -185,6 +186,10 @@ struct OpAnimation {
   AnimOp anim;
 };
 
+struct OpSetFocus {
+  NodeId id = kInvalidNodeId;  // kInvalidNodeId => blur / clear focus
+};
+
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -202,6 +207,7 @@ using Op = std::variant<OpCreateElement,
                         OpDestroyNode,
                         OpSetWindowTitle,
                         OpSetSlotOffset,
-                        OpAnimation>;
+                        OpAnimation,
+                        OpSetFocus>;
 
 }  // namespace cppsh

@@ -32,12 +32,20 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
       self->apply_prop(scroll_id, "onScroll", on_scr);
     }
     JS_FreeValue(ctx, on_scr);
+
+    for (const char* prop_name : {"onKeyDown", "onKeyUp", "onFocus", "onBlur", "ref"}) {
+      JSValue pv = JS_GetPropertyStr(ctx, props, prop_name);
+      if (!JS_IsUndefined(pv) && !JS_IsNull(pv)) {
+        self->apply_prop(scroll_id, prop_name, pv);
+      }
+      JS_FreeValue(ctx, pv);
+    }
   }
 
   NodeId spacer_id = self->alloc_node_id();
   self->set_node_tag(spacer_id, Tag::View);
   self->ops.push_back(OpCreateElement{spacer_id, Tag::View});
-  self->ops.push_back(OpInsertChild{scroll_id, spacer_id, kInvalidNodeId});
+  self->emit_insert_child(scroll_id, spacer_id, kInvalidNodeId);
 
   uint32_t sid = self->next_state_id++;
   auto state = std::make_unique<ListState>();
@@ -196,7 +204,7 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
       auto slot = std::move(st->pool.back());
       st->pool.pop_back();
       if (slot.root_node_id != kInvalidNodeId) {
-        self->ops.push_back(OpRemoveChild{st->spacer_id, slot.root_node_id});
+        self->emit_remove_child(st->spacer_id, slot.root_node_id);
       }
       self->dispose_each_row(slot.row);
     }
@@ -274,7 +282,7 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
                 slot.root_node_id = nid;
                 self->ops.push_back(OpSetSlotOffset{
                     nid, static_cast<float>(real_idx) * st->item_height, st->item_height});
-                self->ops.push_back(OpInsertChild{st->spacer_id, nid, kInvalidNodeId});
+                self->emit_insert_child(st->spacer_id, nid, kInvalidNodeId);
               }
             } else {
               self->report_error(format_js_exception(self->ctx));

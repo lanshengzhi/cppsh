@@ -316,6 +316,7 @@ void Core::reset() {
   slots_.resize(static_cast<size_t>(kRootNodeId) + 1);
   dirty_nodes_.clear();
   dirty_texts_.clear();
+  pending_focus_.reset();
   has_unmounted_nodes_ = false;
   has_detached_roots_ = false;
   layout_dirty_ = true;
@@ -1129,6 +1130,11 @@ void Core::apply_op(const Op& op) {
     pending_anim_ops_.push_back(anim->anim);
     return;
   }
+
+  if (const auto* foc = std::get_if<OpSetFocus>(&op)) {
+    pending_focus_ = foc->id;
+    return;
+  }
 }
 
 void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
@@ -1531,6 +1537,11 @@ MountBatch Core::commit() {
     batch.items.push_back(MountAnimOp{std::move(aop)});
   }
   pending_anim_ops_.clear();
+
+  if (pending_focus_.has_value()) {
+    batch.items.push_back(MountSetFocus{*pending_focus_});
+    pending_focus_.reset();
+  }
 
   return batch;
 }

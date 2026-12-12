@@ -132,6 +132,7 @@ struct EventMask {
   static constexpr uint32_t kHoverOut = 1u << 9;
   static constexpr uint32_t kFocus = 1u << 10;
   static constexpr uint32_t kBlur = 1u << 11;
+  static constexpr uint32_t kKeyUp = 1u << 12;
 
   constexpr bool operator==(const EventMask&) const = default;
 

@@ -42,7 +42,30 @@ declare module "cppsh" {
   };
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
-  export type ElementRef = ((el: unknown) => void) | Signal<unknown>;
+
+  export interface ElementHandle {
+    focus(): void;
+    blur(): void;
+  }
+
+  export type ElementRef =
+    | ((el: ElementHandle) => void)
+    | Signal<ElementHandle | null>
+    | { current: ElementHandle | null };
+
+  export interface KeyEvent {
+    key: string;
+    ctrl: boolean;
+    shift: boolean;
+    alt: boolean;
+    meta: boolean;
+    repeat: boolean;
+    target: ElementHandle;
+    currentTarget: ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
+  }
 
   export interface AnimExpr {
     readonly __cppsh_anim_id: number;
@@ -155,6 +178,8 @@ declare module "cppsh" {
     onHoverOut?: () => void;
     onFocus?: () => void;
     onBlur?: () => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
     ref?: ElementRef;
   }
 
@@ -228,6 +253,11 @@ declare module "cppsh" {
     estimatedViewportHeight?: number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
+    ref?: ElementRef;
     renderItem?: (item: () => T, index: () => number) => JSX.Element;
     children?: (item: () => T, index: () => number) => JSX.Element;
   }
@@ -249,6 +279,12 @@ declare module "cppsh/desktop" {
     shift: boolean;
     alt: boolean;
     meta: boolean;
+    repeat: boolean;
+    target: import("cppsh").ElementHandle;
+    currentTarget: import("cppsh").ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
   }
 
   export interface WindowProps {
@@ -258,6 +294,8 @@ declare module "cppsh/desktop" {
     height?: number;
     onClose?: () => void;
     onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
+    ref?: import("cppsh").ElementRef;
     children?: (() => JSX.Element) | JSX.Children;
   }
 

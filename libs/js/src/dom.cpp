@@ -26,6 +26,14 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   // Strictly idempotent: prevents double-destroy & double NodeId recycling when both
   // parent_children teardown and nested owner cleanup visit the same subtree.
   if (!is_node_alive(id)) return;
+  bool was_overlay = has_node_tag(id) && get_node_tag(id) == Tag::Overlay;
+  if (!modal_overlays.empty()) {
+    on_subtree_detached(id);
+  }
+  overlay_pre_open_focus.erase(id);
+  if (was_overlay && live_overlay_count > 0) {
+    --live_overlay_count;
+  }
   clear_node_tag(id);
 
   release_handler(press_handlers, id);
@@ -36,6 +44,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   release_handler(close_handlers, id);
   release_handler(native_event_handlers, id);
   release_handler(key_down_handlers, id);
+  release_handler(key_up_handlers, id);
   release_handler(hover_in_handlers, id);
   release_handler(hover_out_handlers, id);
   release_handler(focus_handlers, id);
@@ -89,6 +98,22 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
         }
       }
     }
+  }
+  if (primary_window_id == id) {
+    primary_window_id = kInvalidNodeId;
+  }
+  if (focused_node == id) {
+    focused_node = kInvalidNodeId;
+    ops.push_back(OpSetFocus{kInvalidNodeId});
+  }
+  if (NodeId parent_id = get_node_parent(id); parent_id != kInvalidNodeId) {
+    if (parent_id < node_children.size()) {
+      std::erase(node_children[parent_id], id);
+    }
+    set_node_parent(id, kInvalidNodeId);
+  }
+  if (id < node_children.size()) {
+    node_children[id].clear();
   }
   ops.push_back(OpAnimation{AnimOpUnbindNode{id}});
   ops.push_back(OpDestroyNode{id});
@@ -174,7 +199,7 @@ void JsRuntime::Impl::append_static_child(NodeId parent_id, JSValueConst child_v
   auto& pc = parent_children[parent_id];
   for (NodeId nid : nodes) {
     pc.slots.push_back(ChildSlot{false, nid, {}, kInvalidNodeId});
-    ops.push_back(OpInsertChild{parent_id, nid, kInvalidNodeId});
+    emit_insert_child(parent_id, nid, kInvalidNodeId);
   }
 }
 
@@ -228,7 +253,7 @@ void JsRuntime::Impl::insert_dynamic_child(NodeId parent_id, JSValueConst access
 
       for (NodeId old_id : slot.dynamic_nodes) {
         if (old_id != slot.dynamic_text_node) {
-          ops.push_back(OpRemoveChild{parent_id, old_id});
+          emit_remove_child(parent_id, old_id);
         }
       }
 
@@ -237,12 +262,12 @@ void JsRuntime::Impl::insert_dynamic_child(NodeId parent_id, JSValueConst access
         set_text_fragment_alive(tid);
         slot.dynamic_text_node = tid;
         ops.push_back(OpCreateText{tid, std::move(text)});
-        ops.push_back(OpInsertChild{parent_id, tid, anchor});
+        emit_insert_child(parent_id, tid, anchor);
         slot.dynamic_nodes = {tid};
       } else {
         ops.push_back(OpSetText{slot.dynamic_text_node, std::move(text)});
         if (slot.dynamic_nodes.size() != 1 || slot.dynamic_nodes[0] != slot.dynamic_text_node) {
-          ops.push_back(OpInsertChild{parent_id, slot.dynamic_text_node, anchor});
+          emit_insert_child(parent_id, slot.dynamic_text_node, anchor);
           slot.dynamic_nodes = {slot.dynamic_text_node};
         }
       }
@@ -257,13 +282,13 @@ void JsRuntime::Impl::insert_dynamic_child(NodeId parent_id, JSValueConst access
 
     for (NodeId old_id : slot.dynamic_nodes) {
       if (std::find(new_nodes.begin(), new_nodes.end(), old_id) == new_nodes.end()) {
-        ops.push_back(OpRemoveChild{parent_id, old_id});
+        emit_remove_child(parent_id, old_id);
       }
     }
 
     if (slot.dynamic_nodes != new_nodes) {
       for (NodeId nid : new_nodes) {
-        ops.push_back(OpInsertChild{parent_id, nid, anchor});
+        emit_insert_child(parent_id, nid, anchor);
       }
       slot.dynamic_nodes = std::move(new_nodes);
     }
@@ -285,9 +310,14 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
   if (key == "style") {
     std::vector<detail::DecodedAnimBinding> anim_bindings;
     Style style = detail::decode_style_value(ctx, val, atoms, &anim_bindings);
+    bool focusable = style.view.focusable;
+    set_node_style_focusable(id, focusable);
     ops.push_back(OpSetStyle{id, std::move(style)});
     for (const auto& ab : anim_bindings) {
       ops.push_back(OpAnimation{AnimOpBind{ab.anim_id, id, ab.prop, ab.range}});
+    }
+    if (focusable && !modal_overlays.empty()) {
+      check_provisional_modal_focus(id);
     }
     return;
   }
@@ -299,12 +329,17 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
       JSValue set_fn = JS_GetPropertyStr(ctx, val, "set");
       if (JS_IsFunction(ctx, set_fn)) {
         JSValue r = JS_Call(ctx, set_fn, val, 1, &node_js);
+        if (JS_IsException(r)) report_error(format_js_exception(ctx));
         JS_FreeValue(ctx, r);
       } else {
         JSValue r = JS_Call(ctx, val, JS_UNDEFINED, 1, &node_js);
+        if (JS_IsException(r)) report_error(format_js_exception(ctx));
         JS_FreeValue(ctx, r);
       }
       JS_FreeValue(ctx, set_fn);
+    } else if (JS_IsObject(val) && !JS_IsNull(val)) {
+      // Support object ref ({ current: null })
+      JS_SetPropertyStr(ctx, val, "current", JS_DupValue(ctx, node_js));
     }
     JS_FreeValue(ctx, node_js);
     return;
@@ -342,6 +377,10 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     set_event_handler(key_down_handlers, id, EventMask::kKeyDown, val);
     return;
   }
+  if (key == "onKeyUp") {
+    set_event_handler(key_up_handlers, id, EventMask::kKeyUp, val);
+    return;
+  }
   if (key == "onHoverIn") {
     set_event_handler(hover_in_handlers, id, EventMask::kHoverIn, val);
     return;
@@ -352,10 +391,16 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
   }
   if (key == "onFocus") {
     set_event_handler(focus_handlers, id, EventMask::kFocus, val);
+    if (!modal_overlays.empty() && is_tab_focusable(id)) {
+      check_provisional_modal_focus(id);
+    }
     return;
   }
   if (key == "onBlur") {
     set_event_handler(blur_handlers, id, EventMask::kBlur, val);
+    if (!modal_overlays.empty() && is_tab_focusable(id)) {
+      check_provisional_modal_focus(id);
+    }
     return;
   }
 
@@ -435,6 +480,7 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
 
   if (tag == Tag::Overlay) {
     auto& ov = overlay_props[id];
+    bool prev_modal = ov.modal;
     bool changed = false;
     if (key == "modal") {
       ov.modal = JS_ToBool(ctx, val) > 0;
@@ -449,6 +495,13 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
       }
     }
     if (changed) ops.push_back(OpSetOverlayProps{id, ov});
+    if (prev_modal != ov.modal && is_attached_to_root(id)) {
+      if (ov.modal) {
+        activate_modal_overlay(id);
+      } else {
+        deactivate_modal_overlay(id);
+      }
+    }
     return;
   }
 
@@ -519,10 +572,15 @@ JSValue JsRuntime::Impl::js_rt_element(JSContext* ctx,
   NodeId id = self->alloc_node_id();
   self->set_node_tag(id, tag);
   self->ops.push_back(OpCreateElement{id, tag});
+  if (tag == Tag::Overlay) {
+    ++self->live_overlay_count;
+    self->overlay_pre_open_focus[id] = self->focused_node;
+  }
   if (tag == Tag::Window) {
     auto& wp = self->window_props[id];
     wp.is_primary = !self->has_primary_window;
     self->has_primary_window = true;
+    if (wp.is_primary) self->primary_window_id = id;
     self->ops.push_back(OpSetWindowProps{id, wp});
   }
   return self->wrap_node(id);
@@ -625,12 +683,29 @@ JSValue JsRuntime::Impl::js_rt_clone(JSContext* ctx, JSValueConst, int argc, JSV
     if (op.base_id + n > self->node_tags.size()) {
       self->node_tags.resize(op.base_id + n, kDeadTag);
     }
+    if (op.base_id + n > self->node_parents.size()) {
+      self->node_parents.resize(op.base_id + n, kInvalidNodeId);
+    }
     for (size_t i = 0; i < n; ++i) {
       const auto& def = tmpl->nodes[i];
+      NodeId nid = op.base_id + static_cast<NodeId>(i);
       if (!def.is_text_fragment) {
-        self->node_tags[op.base_id + i] = static_cast<uint8_t>(def.tag);
+        self->node_tags[nid] = static_cast<uint8_t>(def.tag);
+        if (def.has_style && def.style.view.focusable) {
+          self->set_node_style_focusable(nid, true);
+        }
       } else {
-        self->node_tags[op.base_id + i] = kTextFragmentTag;
+        self->node_tags[nid] = kTextFragmentTag;
+      }
+      if (def.parent_index >= 0) {
+        NodeId pid = op.base_id + static_cast<NodeId>(def.parent_index);
+        self->node_parents[nid] = pid;
+        if (def.has_style && def.style.view.focusable) {
+          if (pid >= self->node_children.size()) {
+            self->node_children.resize(static_cast<size_t>(pid) + 1);
+          }
+          self->node_children[pid].push_back(nid);
+        }
       }
     }
     if (n > 1) {
@@ -645,10 +720,24 @@ JSValue JsRuntime::Impl::js_rt_clone(JSContext* ctx, JSValueConst, int argc, JSV
     root_id = op.ids[0];
     for (size_t i = 0; i < n; ++i) {
       const auto& def = tmpl->nodes[i];
+      NodeId nid = op.ids[i];
       if (!def.is_text_fragment) {
-        self->set_node_tag(op.ids[i], def.tag);
+        self->set_node_tag(nid, def.tag);
+        if (def.has_style && def.style.view.focusable) {
+          self->set_node_style_focusable(nid, true);
+        }
       } else {
-        self->set_text_fragment_alive(op.ids[i]);
+        self->set_text_fragment_alive(nid);
+      }
+      if (def.parent_index >= 0) {
+        NodeId pid = op.ids[static_cast<size_t>(def.parent_index)];
+        self->set_node_parent(nid, pid);
+        if (def.has_style && def.style.view.focusable) {
+          if (pid >= self->node_children.size()) {
+            self->node_children.resize(static_cast<size_t>(pid) + 1);
+          }
+          self->node_children[pid].push_back(nid);
+        }
       }
     }
     if (n > 1) {
@@ -1126,12 +1215,21 @@ JSValue JsRuntime::Impl::js_host_component(JSContext* ctx,
   self->set_node_tag(id, tag);
   self->ops.push_back(OpCreateElement{id, tag});
 
+  if (tag == Tag::Overlay) {
+    ++self->live_overlay_count;
+    self->overlay_pre_open_focus[id] = self->focused_node;
+  }
+
   if (tag == Tag::Window) {
     auto& wp = self->window_props[id];
     wp.is_primary = !self->has_primary_window;
     self->has_primary_window = true;
+    if (wp.is_primary) self->primary_window_id = id;
     self->ops.push_back(OpSetWindowProps{id, wp});
   }
+
+  JSValue deferred_ref = JS_UNDEFINED;
+  bool has_deferred_ref = false;
 
   if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
     JSPropertyEnum* props = nullptr;
@@ -1157,7 +1255,11 @@ JSValue JsRuntime::Impl::js_host_component(JSContext* ctx,
               JS_FreeValue(ctx, bind_args[1]);
             }
           } else {
-            if (tag == Tag::Window && key == "children" && JS_IsFunction(ctx, desc.value)) {
+            if (key == "ref") {
+              JS_FreeValue(ctx, deferred_ref);
+              deferred_ref = JS_DupValue(ctx, desc.value);
+              has_deferred_ref = true;
+            } else if (tag == Tag::Window && key == "children" && JS_IsFunction(ctx, desc.value)) {
               JSValue empty_props = JS_NewObject(ctx);
               JSValue rendered = JS_UNDEFINED;
               self->graph.untracked(
@@ -1181,6 +1283,10 @@ JSValue JsRuntime::Impl::js_host_component(JSContext* ctx,
       }
       js_free(ctx, props);
     }
+  }
+  if (has_deferred_ref) {
+    self->apply_prop(id, "ref", deferred_ref);
+    JS_FreeValue(ctx, deferred_ref);
   }
   return self->wrap_node(id);
 }
