@@ -60,8 +60,18 @@ enum class ResizeMode : uint8_t {
 struct ImageProps {
   std::string source;
   ResizeMode resize_mode = ResizeMode::Cover;
+  std::optional<Color> tint_color;
 
   bool operator==(const ImageProps&) const = default;
+};
+
+struct IconProps {
+  std::string source;
+  Points size = 16.0f;
+  ResizeMode resize_mode = ResizeMode::Contain;
+  std::optional<Color> tint_color;
+
+  bool operator==(const IconProps&) const = default;
 };
 
 struct OverlayProps {
@@ -198,6 +208,11 @@ struct OpSetImageProps {
   ImageProps props;
 };
 
+struct OpSetIconProps {
+  NodeId id = kInvalidNodeId;
+  IconProps props;
+};
+
 struct OpSetOverlayProps {
   NodeId id = kInvalidNodeId;
   OverlayProps props;
@@ -251,6 +266,12 @@ struct OpSetPointerCapture {
 struct OpSetFocus {
   NodeId id = kInvalidNodeId;  // kInvalidNodeId => blur / clear focus
 };
+
+struct OpSetScrollOffset {
+  NodeId id = kInvalidNodeId;
+  Point offset;
+};
+
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -262,6 +283,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetScrollConfig,
                         OpSetInputProps,
                         OpSetImageProps,
+                        OpSetIconProps,
                         OpSetOverlayProps,
                         OpSetWindowProps,
                         OpSetNativeProps,
@@ -272,6 +294,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetSlotOffset,
                         OpAnimation,
                         OpSetPointerCapture,
-                        OpSetFocus>;
+                        OpSetFocus,
+                        OpSetScrollOffset>;
 
 }  // namespace cppsh

@@ -47,8 +47,11 @@ void cppsh_view_set_text_selectable(CppshView* self, bool selectable);
 void cppsh_view_set_text_selection(CppshView* self, std::vector<Bounds> rects, Color color);
 void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
+void cppsh_view_set_scroll_offset(CppshView* self, Point offset);
 void cppsh_view_set_input_props(CppshView* self, InputProps props);
 void cppsh_view_set_image_props(CppshView* self, ImageProps props);
+void cppsh_view_set_icon_props(CppshView* self, IconProps props);
+void cppsh_view_set_scale_factor(CppshView* self, float scale_factor);
 void cppsh_view_set_overlay_props(CppshView* self, OverlayProps props);
 void cppsh_view_attach_native_widget(
     CppshView* self,

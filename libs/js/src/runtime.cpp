@@ -479,6 +479,7 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
   export_host("Scroll", Tag::Scroll);
   export_host("Input", Tag::Input);
   export_host("Image", Tag::Image);
+  export_host("Icon", Tag::Icon);
   export_host("Overlay", Tag::Overlay);
   export_host("Native", Tag::Native);
   export_host("Selectable", Tag::Selectable);
@@ -602,6 +603,7 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
                             "Scroll",
                             "Input",
                             "Image",
+                            "Icon",
                             "Overlay",
                             "Native",
                             "Selectable",
@@ -1081,6 +1083,9 @@ JsEvalResult JsRuntime::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   impl_->graph.batch([&]() {
     for (auto& [_, ls] : impl_->list_states) {
       if (!ls->disposed && ls->scroll_id == node_id) {
+        if (ls->is_variable_height) {
+          impl_->handle_variable_list_scroll(ls.get(), metrics);
+        }
         JSValue sy = JS_NewFloat64(impl_->ctx, metrics.y);
         if (!js_strict_equal(impl_->ctx, impl_->get_signal_val(ls->scroll_y_sig), sy)) {
           impl_->set_signal_val(ls->scroll_y_sig, sy);
@@ -1666,6 +1671,15 @@ std::vector<Op> JsRuntime::take_ops() {
     impl_->pending_free_node_ids.clear();
   }
   return out;
+}
+
+bool JsRuntime::has_dynamic_lists() const noexcept {
+  return impl_->dynamic_list_count > 0;
+}
+
+bool JsRuntime::sync_list_layouts(const std::function<std::optional<Bounds>(NodeId)>& get_frame) {
+  if (impl_->dynamic_list_count == 0) return false;
+  return impl_->sync_variable_list_layouts(get_frame);
 }
 
 void JsRuntime::set_log_sink(LogSink sink) {

@@ -306,6 +306,17 @@ declare module "cppsh" {
     style?: StyleProp;
     source: string | { uri: string };
     resizeMode?: "cover" | "contain" | "stretch" | "center";
+    tintColor?: string | null;
+  }
+
+  export interface IconProps extends CommonEvents {
+    style?: StyleProp;
+    source?: string | { uri: string };
+    svg?: string;
+    size?: number;
+    color?: string | null;
+    tintColor?: string | null;
+    resizeMode?: "contain" | "cover" | "stretch" | "center";
   }
 
   export interface OverlayProps extends CommonEvents {
@@ -337,9 +348,12 @@ declare module "cppsh" {
 
   export interface ListProps<T> {
     data: readonly T[];
-    itemHeight: number;
+    itemHeight?: number;
+    estimatedItemHeight?: number;
     overscan?: number;
     estimatedViewportHeight?: number;
+    stickToBottom?: boolean;
+    key?: (item: T, index: number) => string | number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
     onKeyDown?: (event: KeyEvent) => void;
@@ -357,6 +371,7 @@ declare module "cppsh" {
   export function Scroll(props: ScrollProps): JSX.Element;
   export function Input(props: InputProps): JSX.Element;
   export function Image(props: ImageProps): JSX.Element;
+  export function Icon(props: IconProps): JSX.Element;
   export function Overlay(props: OverlayProps): JSX.Element;
   export function Native(props: NativeProps): JSX.Element;
   export function Selectable(props: SelectableProps): JSX.Element;
