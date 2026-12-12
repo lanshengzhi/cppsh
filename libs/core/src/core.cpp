@@ -316,6 +316,7 @@ void Core::reset() {
   slots_.resize(static_cast<size_t>(kRootNodeId) + 1);
   dirty_nodes_.clear();
   dirty_texts_.clear();
+  pending_pointer_captures_.clear();
   pending_focus_.reset();
   has_unmounted_nodes_ = false;
   has_detached_roots_ = false;
@@ -1131,6 +1132,11 @@ void Core::apply_op(const Op& op) {
     return;
   }
 
+  if (const auto* cap = std::get_if<OpSetPointerCapture>(&op)) {
+    pending_pointer_captures_.push_back(*cap);
+    return;
+  }
+
   if (const auto* foc = std::get_if<OpSetFocus>(&op)) {
     pending_focus_ = foc->id;
     return;
@@ -1538,11 +1544,15 @@ MountBatch Core::commit() {
   }
   pending_anim_ops_.clear();
 
+  for (const auto& cap : pending_pointer_captures_) {
+    batch.items.push_back(MountSetPointerCapture{cap.id, cap.pointer_id, cap.captured});
+  }
+  pending_pointer_captures_.clear();
+
   if (pending_focus_.has_value()) {
     batch.items.push_back(MountSetFocus{*pending_focus_});
     pending_focus_.reset();
   }
-
   return batch;
 }
 
@@ -1550,6 +1560,30 @@ std::optional<Bounds> Core::node_frame(NodeId id) const noexcept {
   const Node* node = get_node(id);
   if (!node || !node->has_last_frame) return std::nullopt;
   return node->last_frame;
+}
+
+std::optional<Point> Core::node_viewport_origin(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  if (!node) return std::nullopt;
+  if (id == kRootNodeId) return Point{0.0f, 0.0f};
+  if (!node->has_last_frame) return std::nullopt;
+
+  Points ox = 0.0f;
+  Points oy = 0.0f;
+  NodeId cur = id;
+  while (cur != kInvalidNodeId && cur != kRootNodeId) {
+    const Node* n = get_node(cur);
+    if (!n) break;
+    if (n->tag == Tag::Overlay || n->tag == Tag::Window) {
+      break;
+    }
+    if (n->has_last_frame) {
+      ox += n->last_frame.x;
+      oy += n->last_frame.y;
+    }
+    cur = n->parent;
+  }
+  return Point{ox, oy};
 }
 
 std::optional<Size> Core::node_scroll_content_size(NodeId id) const noexcept {

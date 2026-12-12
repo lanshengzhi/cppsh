@@ -107,10 +107,15 @@ struct MountAnimOp {
   AnimOp anim;
 };
 
+struct MountSetPointerCapture {
+  NodeId id = kInvalidNodeId;
+  int32_t pointer_id = 1;
+  bool captured = true;
+};
+
 struct MountSetFocus {
   NodeId id = kInvalidNodeId;  // kInvalidNodeId => clear focus
 };
-
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -128,6 +133,7 @@ using MountItem = std::variant<MountCreateView,
                                MountSetNativeProps,
                                MountSetWindowTitle,
                                MountAnimOp,
+                               MountSetPointerCapture,
                                MountSetFocus>;
 
 struct MountBatch {

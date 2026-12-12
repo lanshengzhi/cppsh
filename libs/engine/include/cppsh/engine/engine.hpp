@@ -71,6 +71,10 @@ class HeadlessEngine {
   TurnResult dispatch_hover_out(NodeId node_id);
   TurnResult dispatch_focus(NodeId node_id);
   TurnResult dispatch_blur(NodeId node_id);
+  TurnResult dispatch_pointer_down(NodeId node_id, const PointerEvent& event);
+  TurnResult dispatch_pointer_move(NodeId node_id, const PointerEvent& event);
+  TurnResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);
+  TurnResult dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event);
 
   MountBatch resize(Size size);
   MountBatch resize_window(NodeId window_id, Size size);
@@ -159,6 +163,10 @@ class Engine {
   void dispatch_hover_out(NodeId node_id);
   void dispatch_focus(NodeId node_id);
   void dispatch_blur(NodeId node_id);
+  void dispatch_pointer_down(NodeId node_id, PointerEvent event);
+  void dispatch_pointer_move(NodeId node_id, PointerEvent event);
+  void dispatch_pointer_up(NodeId node_id, PointerEvent event);
+  void dispatch_context_menu(NodeId node_id, ContextMenuEvent event);
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
   void set_color_scheme(ColorScheme scheme);
@@ -226,6 +234,22 @@ class Engine {
   struct CmdBlur {
     NodeId node_id = kInvalidNodeId;
   };
+  struct CmdPointerDown {
+    NodeId node_id = kInvalidNodeId;
+    PointerEvent event;
+  };
+  struct CmdPointerMove {
+    NodeId node_id = kInvalidNodeId;
+    PointerEvent event;
+  };
+  struct CmdPointerUp {
+    NodeId node_id = kInvalidNodeId;
+    PointerEvent event;
+  };
+  struct CmdContextMenu {
+    NodeId node_id = kInvalidNodeId;
+    ContextMenuEvent event;
+  };
   struct CmdResize {
     NodeId window_id = kRootNodeId;
     Size size;
@@ -262,6 +286,10 @@ class Engine {
                                CmdHoverOut,
                                CmdFocus,
                                CmdBlur,
+                               CmdPointerDown,
+                               CmdPointerMove,
+                               CmdPointerUp,
+                               CmdContextMenu,
                                CmdResize,
                                CmdColorScheme,
                                CmdScaleFactor,

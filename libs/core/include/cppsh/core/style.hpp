@@ -57,6 +57,18 @@ enum class Overflow : uint8_t {
   Hidden = 1,
 };
 
+enum class Cursor : uint8_t {
+  Auto = 0,
+  Default = 1,
+  Pointer = 2,
+  Text = 3,
+  ColResize = 4,
+  RowResize = 5,
+  Grab = 6,
+  Grabbing = 7,
+  NotAllowed = 8,
+};
+
 enum class FontWeight : uint16_t {
   Normal = 400,
   Medium = 500,
@@ -115,6 +127,7 @@ struct ViewStyle {
   Overflow overflow = Overflow::Visible;
   std::optional<BoxShadow> box_shadow;
   bool focusable = false;
+  Cursor cursor = Cursor::Auto;
 
   constexpr bool operator==(const ViewStyle&) const = default;
 };

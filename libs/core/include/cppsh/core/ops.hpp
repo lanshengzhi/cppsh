@@ -82,6 +82,35 @@ struct KeyEvent {
   bool repeat = false;
 };
 
+struct PointerEvent {
+  Points x = 0.0f;
+  Points y = 0.0f;
+  Points client_x = 0.0f;
+  Points client_y = 0.0f;
+  int32_t button = 0;      // 0=primary, 1=middle, 2=secondary, -1=none (move)
+  uint32_t buttons = 0;    // Bitmask: 1=primary, 2=secondary, 4=middle
+  int32_t pointer_id = 1;  // Stable pointer identifier (default 1 for mouse)
+  bool ctrl = false;
+  bool shift = false;
+  bool alt = false;
+  bool meta = false;
+
+  constexpr bool operator==(const PointerEvent&) const = default;
+};
+
+struct ContextMenuEvent {
+  Points x = 0.0f;
+  Points y = 0.0f;
+  Points client_x = 0.0f;
+  Points client_y = 0.0f;
+  bool ctrl = false;
+  bool shift = false;
+  bool alt = false;
+  bool meta = false;
+
+  constexpr bool operator==(const ContextMenuEvent&) const = default;
+};
+
 // Pre-decoded static subtree blueprint for zero-decode O(1)-JS cloning.
 struct TemplateNodeDef {
   bool is_text_fragment = false;
@@ -186,10 +215,15 @@ struct OpAnimation {
   AnimOp anim;
 };
 
+struct OpSetPointerCapture {
+  NodeId id = kInvalidNodeId;
+  int32_t pointer_id = 1;
+  bool captured = true;
+};
+
 struct OpSetFocus {
   NodeId id = kInvalidNodeId;  // kInvalidNodeId => blur / clear focus
 };
-
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -208,6 +242,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetWindowTitle,
                         OpSetSlotOffset,
                         OpAnimation,
+                        OpSetPointerCapture,
                         OpSetFocus>;
 
 }  // namespace cppsh

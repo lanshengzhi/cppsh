@@ -31,6 +31,10 @@ struct ViewEventCallbacks {
   std::function<void(NodeId)> on_hover_out;
   std::function<void(NodeId)> on_focus;
   std::function<void(NodeId)> on_blur;
+  std::function<void(NodeId, PointerEvent)> on_pointer_down;
+  std::function<void(NodeId, PointerEvent)> on_pointer_move;
+  std::function<void(NodeId, PointerEvent)> on_pointer_up;
+  std::function<void(NodeId, ContextMenuEvent)> on_context_menu;
 };
 
 CppshView* cppsh_view_new(NodeId id, ViewKind kind);
@@ -60,5 +64,8 @@ void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> o
 [[nodiscard]] NodeId cppsh_view_get_node_id(CppshView* self);
 [[nodiscard]] ViewKind cppsh_view_get_kind(CppshView* self);
 [[nodiscard]] bool cppsh_view_has_native_widget(CppshView* self);
+[[nodiscard]] const char* cppsh_cursor_to_gtk_name(Cursor cursor) noexcept;
+[[nodiscard]] const char* cppsh_view_get_effective_cursor_name(CppshView* self) noexcept;
+void cppsh_view_set_cursor_override(CppshView* self, const char* cursor_name);
 
 }  // namespace cppsh::linux_platform

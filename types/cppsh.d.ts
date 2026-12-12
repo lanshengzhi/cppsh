@@ -42,16 +42,20 @@ declare module "cppsh" {
   };
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
-
   export interface ElementHandle {
     focus(): void;
     blur(): void;
+    setPointerCapture(pointerId?: number): void;
+    releasePointerCapture(pointerId?: number): void;
+    hasPointerCapture(pointerId?: number): boolean;
   }
 
   export type ElementRef =
     | ((el: ElementHandle) => void)
     | Signal<ElementHandle | null>
-    | { current: ElementHandle | null };
+    | Signal<ElementHandle | undefined>
+    | { current: ElementHandle | null }
+    | Signal<unknown>;
 
   export interface KeyEvent {
     key: string;
@@ -66,6 +70,17 @@ declare module "cppsh" {
     preventDefault(): void;
     stopPropagation(): void;
   }
+
+  export type CursorStyle =
+    | "auto"
+    | "default"
+    | "pointer"
+    | "text"
+    | "col-resize"
+    | "row-resize"
+    | "grab"
+    | "grabbing"
+    | "not-allowed";
 
   export interface AnimExpr {
     readonly __cppsh_anim_id: number;
@@ -161,6 +176,7 @@ declare module "cppsh" {
     overflow?: "visible" | "hidden";
     boxShadow?: string | BoxShadowObject;
     focusable?: boolean;
+    cursor?: CursorStyle;
     transform?: TransformStyle;
     color?: string;
     fontSize?: number;
@@ -172,6 +188,34 @@ declare module "cppsh" {
 
   export type StyleProp = Style | false | null | undefined | StyleProp[];
 
+  export interface PointerEvent {
+    x: number;
+    y: number;
+    clientX: number;
+    clientY: number;
+    button: number;
+    buttons: number;
+    pointerId: number;
+    ctrl: boolean;
+    shift: boolean;
+    alt: boolean;
+    meta: boolean;
+    setPointerCapture(): void;
+    releasePointerCapture(): void;
+    hasPointerCapture(): boolean;
+  }
+
+  export interface ContextMenuEvent {
+    x: number;
+    y: number;
+    clientX: number;
+    clientY: number;
+    ctrl: boolean;
+    shift: boolean;
+    alt: boolean;
+    meta: boolean;
+  }
+
   export interface CommonEvents {
     onPress?: () => void;
     onHoverIn?: () => void;
@@ -180,6 +224,10 @@ declare module "cppsh" {
     onBlur?: () => void;
     onKeyDown?: (event: KeyEvent) => void;
     onKeyUp?: (event: KeyEvent) => void;
+    onPointerDown?: (event: PointerEvent) => void;
+    onPointerMove?: (event: PointerEvent) => void;
+    onPointerUp?: (event: PointerEvent) => void;
+    onContextMenu?: (event: ContextMenuEvent) => void;
     ref?: ElementRef;
   }
 
@@ -273,6 +321,8 @@ declare module "cppsh" {
 }
 
 declare module "cppsh/desktop" {
+  import type { ContextMenuEvent, PointerEvent } from "cppsh";
+
   export interface KeyEvent {
     key: string;
     ctrl: boolean;
@@ -295,6 +345,10 @@ declare module "cppsh/desktop" {
     onClose?: () => void;
     onKeyDown?: (event: KeyEvent) => void;
     onKeyUp?: (event: KeyEvent) => void;
+    onPointerDown?: (event: PointerEvent) => void;
+    onPointerMove?: (event: PointerEvent) => void;
+    onPointerUp?: (event: PointerEvent) => void;
+    onContextMenu?: (event: ContextMenuEvent) => void;
     ref?: import("cppsh").ElementRef;
     children?: (() => JSX.Element) | JSX.Children;
   }

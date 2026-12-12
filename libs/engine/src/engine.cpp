@@ -11,6 +11,20 @@ namespace cppsh {
 
 namespace {
 
+PointerEvent translate_captured_pointer_event(const Core& core,
+                                              const JsRuntime& js,
+                                              NodeId node_id,
+                                              PointerEvent ev) noexcept {
+  NodeId cap_id = js.pointer_capture_target(ev.pointer_id);
+  if (cap_id != kInvalidNodeId && cap_id != node_id) {
+    if (auto origin = core.node_viewport_origin(cap_id)) {
+      ev.x = ev.client_x - origin->x;
+      ev.y = ev.client_y - origin->y;
+    }
+  }
+  return ev;
+}
+
 // Simple persistent binary KV store (length-prefixed UTF-8 key/value pairs, atomic rename).
 class FileStorage {
  public:
@@ -378,6 +392,44 @@ TurnResult HeadlessEngine::dispatch_blur(NodeId node_id) {
   return res;
 }
 
+TurnResult HeadlessEngine::dispatch_pointer_down(NodeId node_id, const PointerEvent& event) {
+  TurnResult res;
+  res.js = js_->dispatch_pointer_down(node_id, event);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_pointer_move(NodeId node_id, const PointerEvent& event) {
+  TurnResult res;
+  PointerEvent adjusted = translate_captured_pointer_event(core_, *js_, node_id, event);
+  res.js = js_->dispatch_pointer_move(node_id, adjusted);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_pointer_up(NodeId node_id, const PointerEvent& event) {
+  TurnResult res;
+  PointerEvent adjusted = translate_captured_pointer_event(core_, *js_, node_id, event);
+  res.js = js_->dispatch_pointer_up(node_id, adjusted);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event) {
+  TurnResult res;
+  res.js = js_->dispatch_context_menu(node_id, event);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
 MountBatch HeadlessEngine::resize(Size size) {
   env_.window_size = size;
   js_->set_env(env_);
@@ -533,6 +585,34 @@ void Engine::dispatch_focus(NodeId node_id) {
 
 void Engine::dispatch_blur(NodeId node_id) {
   inbox_->push(CmdBlur{node_id});
+}
+
+void Engine::dispatch_pointer_down(NodeId node_id, PointerEvent event) {
+  inbox_->push(CmdPointerDown{node_id, event});
+}
+
+void Engine::dispatch_pointer_move(NodeId node_id, PointerEvent event) {
+  {
+    std::lock_guard lock(inbox_->mu);
+    if (inbox_->stopped) return;
+    if (!inbox_->queue.empty()) {
+      if (auto* prev = std::get_if<CmdPointerMove>(&inbox_->queue.back());
+          prev && prev->node_id == node_id && prev->event.pointer_id == event.pointer_id) {
+        prev->event = event;
+        return;
+      }
+    }
+    inbox_->queue.push_back(CmdPointerMove{node_id, event});
+  }
+  inbox_->cv.notify_one();
+}
+
+void Engine::dispatch_pointer_up(NodeId node_id, PointerEvent event) {
+  inbox_->push(CmdPointerUp{node_id, event});
+}
+
+void Engine::dispatch_context_menu(NodeId node_id, ContextMenuEvent event) {
+  inbox_->push(CmdContextMenu{node_id, event});
 }
 
 void Engine::resize(Size size) {
@@ -765,6 +845,20 @@ void Engine::thread_main() {
         needs_commit = true;
       } else if (auto* bl = std::get_if<CmdBlur>(&cmd)) {
         report_eval(js->dispatch_blur(bl->node_id), false);
+        needs_commit = true;
+      } else if (auto* pd = std::get_if<CmdPointerDown>(&cmd)) {
+        report_eval(js->dispatch_pointer_down(pd->node_id, pd->event), false);
+        needs_commit = true;
+      } else if (auto* pm = std::get_if<CmdPointerMove>(&cmd)) {
+        PointerEvent adjusted = translate_captured_pointer_event(core, *js, pm->node_id, pm->event);
+        report_eval(js->dispatch_pointer_move(pm->node_id, adjusted), false);
+        needs_commit = true;
+      } else if (auto* pu = std::get_if<CmdPointerUp>(&cmd)) {
+        PointerEvent adjusted = translate_captured_pointer_event(core, *js, pu->node_id, pu->event);
+        report_eval(js->dispatch_pointer_up(pu->node_id, adjusted), false);
+        needs_commit = true;
+      } else if (auto* cm = std::get_if<CmdContextMenu>(&cmd)) {
+        report_eval(js->dispatch_context_menu(cm->node_id, cm->event), false);
         needs_commit = true;
       } else if (auto* rsz = std::get_if<CmdResize>(&cmd)) {
         if (rsz->window_id == kRootNodeId) {

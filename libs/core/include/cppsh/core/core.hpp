@@ -46,6 +46,7 @@ class Core {
 
   // Diagnostic inspection (useful for headless tests)
   [[nodiscard]] std::optional<Bounds> node_frame(NodeId id) const noexcept;
+  [[nodiscard]] std::optional<Point> node_viewport_origin(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Size> node_scroll_content_size(NodeId id) const noexcept;
   [[nodiscard]] std::optional<std::string> node_plain_text(NodeId id) const;
   [[nodiscard]] bool node_exists(NodeId id) const noexcept;
@@ -235,6 +236,7 @@ class Core {
   std::optional<std::string> pending_window_title_;
   std::optional<NodeId> pending_focus_;
   std::vector<AnimOp> pending_anim_ops_;
+  std::vector<OpSetPointerCapture> pending_pointer_captures_;
   uint64_t commit_counter_ = 0;
 };
 

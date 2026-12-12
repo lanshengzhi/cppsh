@@ -124,11 +124,14 @@ struct CppshViewData {
 
   // Gestures & Controllers & Resize
   GtkGesture* click_gesture = nullptr;
+  GtkGesture* context_menu_gesture = nullptr;
+  GtkEventController* pointer_ctrl = nullptr;
   GtkEventController* motion_ctrl = nullptr;
   GtkEventController* focus_ctrl = nullptr;
   bool has_direct_focus = false;
   std::function<void(cppsh::NodeId)> surface_on_focus;
   std::function<void(cppsh::NodeId)> surface_on_blur;
+  std::optional<std::string> cursor_override;
   std::function<void(cppsh::Size)> on_resize;
   int last_alloc_w = -1;
   int last_alloc_h = -1;
@@ -557,6 +560,168 @@ static void cppsh_view_init(CppshView* self) {
   gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_VISIBLE);
 }
 
+static GtkWidget* find_surface_root_view(GtkWidget* widget) {
+  GtkWidget* top = widget;
+  for (GtkWidget* cur = gtk_widget_get_parent(widget); cur != nullptr;
+       cur = gtk_widget_get_parent(cur)) {
+    if (CPPSH_IS_VIEW(cur)) {
+      top = cur;
+    }
+  }
+  return top;
+}
+
+static uint32_t gdk_modifiers_to_buttons(GdkModifierType state) noexcept {
+  uint32_t mask = 0;
+  if (state & GDK_BUTTON1_MASK) mask |= 1u;
+  if (state & GDK_BUTTON3_MASK) mask |= 2u;
+  if (state & GDK_BUTTON2_MASK) mask |= 4u;
+  return mask;
+}
+
+static int32_t gdk_button_to_w3c(guint gdk_btn, uint32_t& out_bit) noexcept {
+  switch (gdk_btn) {
+    case GDK_BUTTON_PRIMARY:
+      out_bit = 1u;
+      return 0;
+    case GDK_BUTTON_MIDDLE:
+      out_bit = 4u;
+      return 1;
+    case GDK_BUTTON_SECONDARY:
+      out_bit = 2u;
+      return 2;
+    default:
+      out_bit = 0u;
+      return static_cast<int32_t>(gdk_btn);
+  }
+}
+
+static void cppsh_view_sync_cursor(CppshView* self) {
+  if (!self || !self->data) return;
+  const char* name = cppsh::linux_platform::cppsh_view_get_effective_cursor_name(self);
+  if (name) {
+    gtk_widget_set_cursor_from_name(GTK_WIDGET(self), name);
+  } else {
+    gtk_widget_set_cursor(GTK_WIDGET(self), nullptr);
+  }
+}
+
+static void on_context_menu_pressed(GtkGestureClick* gesture,
+                                    int /*n_press*/,
+                                    double x,
+                                    double y,
+                                    gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data || !self->data->event_mask.has(cppsh::EventMask::kContextMenu) ||
+      !self->data->callbacks.on_context_menu) {
+    return;
+  }
+  int w = gtk_widget_get_width(GTK_WIDGET(self));
+  int h = gtk_widget_get_height(GTK_WIDGET(self));
+  if (x < 0.0 || y < 0.0 || x > static_cast<double>(w) || y > static_cast<double>(h)) {
+    return;
+  }
+
+  graphene_point_t local_pt{static_cast<float>(x), static_cast<float>(y)};
+  graphene_point_t vp_pt = local_pt;
+  GtkWidget* root = find_surface_root_view(GTK_WIDGET(self));
+  if (root && root != GTK_WIDGET(self)) {
+    (void)gtk_widget_compute_point(GTK_WIDGET(self), root, &local_pt, &vp_pt);
+  }
+
+  GdkModifierType state =
+      gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
+  cppsh::ContextMenuEvent ev;
+  ev.x = local_pt.x;
+  ev.y = local_pt.y;
+  ev.client_x = vp_pt.x;
+  ev.client_y = vp_pt.y;
+  ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
+  ev.shift = (state & GDK_SHIFT_MASK) != 0;
+  ev.alt = (state & GDK_ALT_MASK) != 0;
+  ev.meta = (state & GDK_SUPER_MASK) != 0;
+
+  gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  self->data->callbacks.on_context_menu(self->data->node_id, ev);
+}
+
+static gboolean on_pointer_legacy_event(GtkEventControllerLegacy* /*ctrl*/,
+                                        GdkEvent* event,
+                                        gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data || !event) return FALSE;
+  auto* d = self->data;
+
+  GdkEventType type = gdk_event_get_event_type(event);
+  if (type != GDK_BUTTON_PRESS && type != GDK_MOTION_NOTIFY && type != GDK_BUTTON_RELEASE) {
+    return FALSE;
+  }
+
+  if (type == GDK_BUTTON_PRESS &&
+      (!d->event_mask.has(cppsh::EventMask::kPointerDown) || !d->callbacks.on_pointer_down)) {
+    return FALSE;
+  }
+  if (type == GDK_MOTION_NOTIFY &&
+      (!d->event_mask.has(cppsh::EventMask::kPointerMove) || !d->callbacks.on_pointer_move)) {
+    return FALSE;
+  }
+  if (type == GDK_BUTTON_RELEASE &&
+      (!d->event_mask.has(cppsh::EventMask::kPointerUp) || !d->callbacks.on_pointer_up)) {
+    return FALSE;
+  }
+
+  double sx = 0.0;
+  double sy = 0.0;
+  if (!gdk_event_get_position(event, &sx, &sy)) return FALSE;
+
+  GtkWidget* widget = GTK_WIDGET(self);
+  GtkNative* native = gtk_widget_get_native(widget);
+  if (!native) return FALSE;
+  double nx = 0.0;
+  double ny = 0.0;
+  gtk_native_get_surface_transform(native, &nx, &ny);
+
+  graphene_point_t native_pt{static_cast<float>(sx - nx), static_cast<float>(sy - ny)};
+  graphene_point_t local_pt = native_pt;
+  (void)gtk_widget_compute_point(GTK_WIDGET(native), widget, &native_pt, &local_pt);
+
+  graphene_point_t vp_pt = local_pt;
+  GtkWidget* root = find_surface_root_view(widget);
+  if (root) {
+    (void)gtk_widget_compute_point(GTK_WIDGET(native), root, &native_pt, &vp_pt);
+  }
+
+  GdkModifierType state = gdk_event_get_modifier_state(event);
+  cppsh::PointerEvent ev;
+  ev.x = local_pt.x;
+  ev.y = local_pt.y;
+  ev.client_x = vp_pt.x;
+  ev.client_y = vp_pt.y;
+  ev.buttons = gdk_modifiers_to_buttons(state);
+  ev.pointer_id = 1;
+  ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
+  ev.shift = (state & GDK_SHIFT_MASK) != 0;
+  ev.alt = (state & GDK_ALT_MASK) != 0;
+  ev.meta = (state & GDK_SUPER_MASK) != 0;
+
+  if (type == GDK_BUTTON_PRESS) {
+    uint32_t bit = 0;
+    ev.button = gdk_button_to_w3c(gdk_button_event_get_button(event), bit);
+    ev.buttons |= bit;
+    d->callbacks.on_pointer_down(d->node_id, ev);
+  } else if (type == GDK_MOTION_NOTIFY) {
+    ev.button = -1;
+    d->callbacks.on_pointer_move(d->node_id, ev);
+  } else if (type == GDK_BUTTON_RELEASE) {
+    uint32_t bit = 0;
+    ev.button = gdk_button_to_w3c(gdk_button_event_get_button(event), bit);
+    ev.buttons &= ~bit;
+    d->callbacks.on_pointer_up(d->node_id, ev);
+  }
+
+  return FALSE;
+}
+
 static void on_click_released(GtkGestureClick* gesture,
                               int /*n_press*/,
                               double x,
@@ -838,6 +1003,7 @@ void cppsh_view_set_style(CppshView* self, ViewStyle style) {
         style.overflow == Overflow::Hidden ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
   }
   sync_focus_controller(self);
+  cppsh_view_sync_cursor(self);
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
@@ -985,14 +1151,41 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
       gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(gesture));
       d->click_gesture = gesture;
     }
-    gtk_widget_set_cursor_from_name(GTK_WIDGET(self), "pointer");
   } else {
     if (d->click_gesture) {
       gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->click_gesture));
       d->click_gesture = nullptr;
     }
-    gtk_widget_set_cursor(GTK_WIDGET(self), nullptr);
   }
+
+  // ContextMenu (secondary / right click)
+  if (mask.has(EventMask::kContextMenu)) {
+    if (!d->context_menu_gesture) {
+      GtkGesture* gesture = gtk_gesture_click_new();
+      gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_SECONDARY);
+      g_signal_connect(gesture, "pressed", G_CALLBACK(on_context_menu_pressed), self);
+      gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(gesture));
+      d->context_menu_gesture = gesture;
+    }
+  } else if (d->context_menu_gesture) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->context_menu_gesture));
+    d->context_menu_gesture = nullptr;
+  }
+
+  // Pointer down / move / up
+  bool wants_pointer = mask.has(EventMask::kPointerDown) || mask.has(EventMask::kPointerMove) ||
+                       mask.has(EventMask::kPointerUp);
+  if (wants_pointer && !d->pointer_ctrl) {
+    GtkEventController* pctrl = gtk_event_controller_legacy_new();
+    g_signal_connect(pctrl, "event", G_CALLBACK(on_pointer_legacy_event), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), pctrl);
+    d->pointer_ctrl = pctrl;
+  } else if (!wants_pointer && d->pointer_ctrl) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), d->pointer_ctrl);
+    d->pointer_ctrl = nullptr;
+  }
+
+  cppsh_view_sync_cursor(self);
 
   // Hover (Motion controller)
   bool wants_hover = mask.has(EventMask::kHoverIn) || mask.has(EventMask::kHoverOut);
@@ -1048,6 +1241,55 @@ ViewKind cppsh_view_get_kind(CppshView* self) {
 bool cppsh_view_has_native_widget(CppshView* self) {
   if (!self || !self->data) return false;
   return self->data->native_widget != nullptr;
+}
+
+const char* cppsh_cursor_to_gtk_name(Cursor cursor) noexcept {
+  switch (cursor) {
+    case Cursor::Auto:
+      return nullptr;
+    case Cursor::Default:
+      return "default";
+    case Cursor::Pointer:
+      return "pointer";
+    case Cursor::Text:
+      return "text";
+    case Cursor::ColResize:
+      return "col-resize";
+    case Cursor::RowResize:
+      return "row-resize";
+    case Cursor::Grab:
+      return "grab";
+    case Cursor::Grabbing:
+      return "grabbing";
+    case Cursor::NotAllowed:
+      return "not-allowed";
+  }
+  return nullptr;
+}
+
+const char* cppsh_view_get_effective_cursor_name(CppshView* self) noexcept {
+  if (!self || !self->data) return nullptr;
+  const auto* d = self->data;
+  if (d->cursor_override.has_value()) {
+    return d->cursor_override->empty() ? nullptr : d->cursor_override->c_str();
+  }
+  if (const char* explicit_name = cppsh_cursor_to_gtk_name(d->style.cursor)) {
+    return explicit_name;
+  }
+  if (d->event_mask.has(EventMask::kPress)) {
+    return "pointer";
+  }
+  return nullptr;
+}
+
+void cppsh_view_set_cursor_override(CppshView* self, const char* cursor_name) {
+  if (!self || !self->data) return;
+  if (cursor_name) {
+    self->data->cursor_override = std::string(cursor_name);
+  } else {
+    self->data->cursor_override.reset();
+  }
+  cppsh_view_sync_cursor(self);
 }
 
 }  // namespace cppsh::linux_platform
