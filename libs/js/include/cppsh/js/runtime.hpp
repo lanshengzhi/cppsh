@@ -102,6 +102,12 @@ class JsRuntime {
   JsEvalResult dispatch_hover_out(NodeId node_id);
   JsEvalResult dispatch_focus(NodeId node_id);
   JsEvalResult dispatch_blur(NodeId node_id);
+  JsEvalResult dispatch_pointer_down(NodeId node_id, const PointerEvent& event);
+  JsEvalResult dispatch_pointer_move(NodeId node_id, const PointerEvent& event);
+  JsEvalResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);
+  JsEvalResult dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event);
+
+  [[nodiscard]] NodeId pointer_capture_target(int32_t pointer_id) const noexcept;
 
   // Async completions driven by Engine thread
   JsEvalResult fire_timer(uint32_t timer_id);
