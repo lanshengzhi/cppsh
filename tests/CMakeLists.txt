@@ -5,6 +5,7 @@ add_executable(cppsh_tests
   test_core.cpp
   test_engine.cpp
   test_pointer_cursor.cpp
+  test_web_globals.cpp
   test_keyboard_focus.cpp
 )
 

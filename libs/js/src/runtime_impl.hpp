@@ -636,6 +636,20 @@ struct JsRuntime::Impl {
   static JSValue js_native_sync_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static JSValue js_native_async_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static int init_mod_registry(JSContext* ctx, JSModuleDef* m);
+
+  // ---- Lightweight Web standard globals (web_globals.cpp) ----
+  struct WebGlobalsState;
+  struct WebGlobalsDeleter {
+    void operator()(WebGlobalsState* p) const noexcept;
+  };
+  std::unique_ptr<WebGlobalsState, WebGlobalsDeleter> web_globals;
+
+  void init_web_globals(JSValueConst global);
+  [[nodiscard]] bool is_abort_signal(JSValueConst val) const noexcept;
+  [[nodiscard]] bool abort_signal_is_aborted(JSValueConst val) const noexcept;
+  JSValue abort_signal_reason(JSValueConst val) const;
+  uint64_t attach_abort_callback(JSValueConst val, std::function<void()> cb);
+  void detach_abort_callback(JSValueConst val, uint64_t id);
 };
 
 }  // namespace cppsh
