@@ -6,6 +6,7 @@ add_library(cppsh_js STATIC
   src/reactive_js.cpp
   src/runtime.cpp
   src/web_api.cpp
+  src/web_globals.cpp
 )
 
 add_library(cppsh::js ALIAS cppsh_js)
