@@ -108,6 +108,7 @@ struct JsHostServices {
   std::function<void(uint64_t ws_id, WsConnectRequest req)> ws_connect;
   std::function<void(uint64_t ws_id, WsFrame frame)> ws_send;
   std::function<void(uint64_t ws_id, uint16_t code, std::string reason)> ws_close;
+  std::function<std::optional<Bounds>(NodeId id, const InputProps* latest_props)> query_caret_rect;
   StorageBackend storage;
 };
 
@@ -181,6 +182,7 @@ class JsRuntime {
 
   [[nodiscard]] uint32_t allocated_node_count() const noexcept;
   [[nodiscard]] NodeId focused_node() const noexcept;
+  void sync_input_value(NodeId id, std::string_view value);
 
  private:
   struct Impl;

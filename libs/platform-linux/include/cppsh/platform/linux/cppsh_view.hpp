@@ -38,6 +38,15 @@ struct ViewEventCallbacks {
   std::function<void(NodeId, FileDropEvent)> on_file_drop;
 };
 
+struct InputEventCallbacks {
+  std::function<void(NodeId, Points, Points)> on_scroll;
+  std::function<void(NodeId, std::string, uint32_t)> on_ime_preedit;
+  std::function<void(NodeId, std::string)> on_ime_commit;
+  std::function<void(NodeId, PointerEvent, int)> on_pointer_down;
+  std::function<void(NodeId, PointerEvent)> on_pointer_move;
+  std::function<void(NodeId, PointerEvent)> on_pointer_up;
+};
+
 // Per-Surface main-thread cache for PangoFont and decoded GdkTexture objects.
 // Owned by CppshSurface::State (eliminates cross-Surface global mutable singletons).
 class SurfaceRenderCache {
@@ -80,6 +89,16 @@ void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
 void cppsh_view_set_scroll_offset(CppshView* self, Point offset);
 void cppsh_view_set_input_props(CppshView* self, InputProps props);
+void cppsh_view_set_input_state(CppshView* self, InputRenderState state);
+void cppsh_view_set_input_callbacks(CppshView* self, InputEventCallbacks callbacks);
+// Filters a GTK key press through GtkIMMulticontext for a focused Input view.
+// Returns true if the caller should dispatch `out_key_override` (if non-empty) or the normal KeyEvent to Engine.
+// Returns false if the IME consumed the key (e.g. active CJK composition).
+bool cppsh_view_filter_input_key(CppshView* self,
+                                 GdkEvent* event,
+                                 guint keyval,
+                                 GdkModifierType mods,
+                                 std::string& out_committed_text);
 void cppsh_view_set_image_props(CppshView* self, ImageProps props);
 void cppsh_view_set_icon_props(CppshView* self, IconProps props);
 void cppsh_view_set_scale_factor(CppshView* self, float scale_factor);

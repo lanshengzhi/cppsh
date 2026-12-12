@@ -35,10 +35,18 @@ struct CppshViewData {
   cppsh::Size scroll_content_size;
   cppsh::Point scroll_offset;
 
-  // Input (native GtkText for full IME / selection / clipboard)
-  GtkWidget* input_widget = nullptr;
+  // Custom-drawn Input (Pango + GSK + GtkIMMulticontext; zero GtkText child!)
   cppsh::InputProps input_props;
-  bool syncing_input = false;
+  cppsh::InputRenderState input_state;
+  bool has_input_state = false;
+  GtkIMContext* im_context = nullptr;
+  std::string im_preedit;
+  bool im_in_key_press = false;
+  std::string im_committed_in_key;
+  bool input_pointer_dragging = false;
+  guint caret_blink_id = 0;
+  bool caret_visible = true;
+  cppsh::linux_platform::InputEventCallbacks input_callbacks;
 
   // Image & Icon (async GTask raster/SVG decoding + shared HiDPI texture cache)
   cppsh::ImageProps image_props;
@@ -73,24 +81,6 @@ struct CppshViewData {
   int last_alloc_w = -1;
   int last_alloc_h = -1;
 };
-
-PangoWeight to_pango_weight(cppsh::FontWeight w) noexcept {
-  switch (w) {
-    case cppsh::FontWeight::Normal:
-      return PANGO_WEIGHT_NORMAL;
-    case cppsh::FontWeight::Medium:
-      return PANGO_WEIGHT_MEDIUM;
-    case cppsh::FontWeight::SemiBold:
-      return PANGO_WEIGHT_SEMIBOLD;
-    case cppsh::FontWeight::Bold:
-      return PANGO_WEIGHT_BOLD;
-  }
-  return PANGO_WEIGHT_NORMAL;
-}
-
-guint16 to_u16_color(float c) noexcept {
-  return static_cast<guint16>(std::lround(std::clamp(c, 0.0f, 1.0f) * 65535.0f));
-}
 
 void init_rounded_rect(GskRoundedRect* rr,
                        const graphene_rect_t* rect,
@@ -129,7 +119,15 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
   auto* d = self->data;
   if (!d) return;
   clear_cached_text(d);
-  if (d->kind != cppsh::ViewKind::Text || !d->prepared_text || d->prepared_text->content.empty()) {
+
+  std::shared_ptr<const cppsh::PreparedText> prepared;
+  if (d->kind == cppsh::ViewKind::Text) {
+    prepared = d->prepared_text;
+  } else if (d->kind == cppsh::ViewKind::Input && d->has_input_state) {
+    prepared = d->input_state.text_layout;
+  }
+
+  if (!prepared || prepared->content.empty()) {
     d->text_nodes_built = true;
     return;
   }
@@ -137,12 +135,12 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
   PangoContext* pctx = gtk_widget_get_pango_context(GTK_WIDGET(self));
   if (!pctx) return;
 
-  if (d->prepared_text->has_shaped_runs) {
+  if (prepared->has_shaped_runs) {
     // ZERO Pango shaping on main thread! Construct GskRenderNodes directly from engine GlyphRuns:
     // 1. Inline background highlight rects (behind glyphs)
     // 2. GskTextNodes for glyph runs
     // 3. Underline / strikethrough decoration rects
-    const auto& runs = d->prepared_text->runs;
+    const auto& runs = prepared->runs;
     d->cached_text_nodes.reserve(runs.size() * 2);
 
     for (const auto& run : runs) {
@@ -209,9 +207,9 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
 
   // Fallback path (only when running with non-shaping TextEngine such as FallbackTextEngine)
   d->cached_layout = pango_layout_new(pctx);
-  float wrap_w = (d->frame.width > 0.0f) ? d->frame.width : d->prepared_text->wrap_width;
-  cppsh::linux_platform::configure_pango_layout(
-      d->cached_layout, d->prepared_text->content, wrap_w, true);
+  float wrap_w = (prepared->wrap_width > 0.0f) ? prepared->wrap_width
+                 : (d->kind == cppsh::ViewKind::Text && d->frame.width > 0.0f ? d->frame.width : 0.0f);
+  cppsh::linux_platform::configure_pango_layout(d->cached_layout, prepared->content, wrap_w, true);
   d->text_nodes_built = true;
 }
 
@@ -249,16 +247,7 @@ static void cppsh_view_size_allocate(GtkWidget* widget, int width, int height, i
     d->on_resize(cppsh::Size{static_cast<float>(width), static_cast<float>(height)});
   }
 
-  if (d->kind == cppsh::ViewKind::Input && d->input_widget) {
-    float pl = d->input_props.padding.left.value_or(10.0f);
-    float pr = d->input_props.padding.right.value_or(10.0f);
-    float pt = d->input_props.padding.top.value_or(6.0f);
-    float pb = d->input_props.padding.bottom.value_or(6.0f);
-    int iw = std::max(0, static_cast<int>(std::lround(static_cast<float>(width) - pl - pr)));
-    int ih = std::max(0, static_cast<int>(std::lround(static_cast<float>(height) - pt - pb)));
-    graphene_point_t pt_pos{pl, pt};
-    GskTransform* tr = gsk_transform_translate(nullptr, &pt_pos);
-    gtk_widget_allocate(d->input_widget, iw, ih, -1, tr);
+  if (d->kind == cppsh::ViewKind::Input) {
     return;
   }
 
@@ -474,6 +463,80 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     }
   }
 
+  if (d->kind == cppsh::ViewKind::Input && d->has_input_state && w > 0.0f && h > 0.0f) {
+    const auto& ist = d->input_state;
+    float pl = ist.padding.left.value_or(10.0f) + s.border_widths.left;
+    float pr = ist.padding.right.value_or(10.0f) + s.border_widths.right;
+    float pt = ist.padding.top.value_or(6.0f) + s.border_widths.top;
+    float pb = ist.padding.bottom.value_or(6.0f) + s.border_widths.bottom;
+    float iw = std::max(0.0f, w - pl - pr);
+    float ih = std::max(0.0f, h - pt - pb);
+
+    if (iw > 0.0f && ih > 0.0f) {
+      graphene_rect_t inner_rect{{pl, pt}, {iw, ih}};
+      gtk_snapshot_push_clip(snapshot, &inner_rect);
+      gtk_snapshot_save(snapshot);
+      graphene_point_t origin{pl - ist.scroll_offset.x, pt - ist.scroll_offset.y};
+      gtk_snapshot_translate(snapshot, &origin);
+
+      // 1. Selection highlight rects behind text
+      if (!ist.selection_rects.empty()) {
+        float sel_alpha = ist.focused ? ist.selection_color.a : (ist.selection_color.a * 0.5f);
+        GdkRGBA sel_rgba{ist.selection_color.r, ist.selection_color.g, ist.selection_color.b,
+                         sel_alpha};
+        for (const auto& sr : ist.selection_rects) {
+          if (sr.width > 0.0f && sr.height > 0.0f) {
+            graphene_rect_t r{{sr.x, sr.y}, {sr.width, sr.height}};
+            gtk_snapshot_append_color(snapshot, &sel_rgba, &r);
+          }
+        }
+      }
+
+      // 2. Shaped text / placeholder / underlined IME preedit
+      if (ist.text_layout && !ist.text_layout->content.empty()) {
+        if (!d->text_nodes_built) {
+          cppsh_view_build_text_nodes(self);
+        }
+        if (!d->cached_text_nodes.empty()) {
+          for (GskRenderNode* node : d->cached_text_nodes) {
+            gtk_snapshot_append_node(snapshot, node);
+          }
+        } else if (d->cached_layout) {
+          GdkRGBA fg{0.0f, 0.0f, 0.0f, 1.0f};
+          gtk_snapshot_append_layout(snapshot, d->cached_layout, &fg);
+        }
+      }
+
+      // 3. Caret bar
+      if (ist.focused && ist.editable && d->caret_visible) {
+        const auto& cr = ist.caret_rect;
+        graphene_rect_t caret_r{{cr.x, cr.y},
+                                {std::max(1.5f, cr.width), std::max(1.0f, cr.height)}};
+        GdkRGBA cc{ist.caret_color.r, ist.caret_color.g, ist.caret_color.b, ist.caret_color.a};
+        gtk_snapshot_append_color(snapshot, &cc, &caret_r);
+      }
+
+      gtk_snapshot_restore(snapshot);
+      gtk_snapshot_pop(snapshot);
+
+      // 4. Subtle vertical scrollbar thumb when multiline content overflows inner height
+      if (ist.multiline && ist.content_size.height > ih + 1.0f) {
+        float ch = ist.content_size.height;
+        float thumb_h = std::max(20.0f, (ih / ch) * ih);
+        float track = std::max(1.0f, ih - thumb_h);
+        float ratio = std::clamp(ist.scroll_offset.y / std::max(1.0f, ch - ih), 0.0f, 1.0f);
+        graphene_rect_t bar{{w - s.border_widths.right - 6.0f, pt + ratio * track + 1.0f},
+                            {4.0f, std::max(4.0f, thumb_h - 2.0f)}};
+        GskRoundedRect rr;
+        gsk_rounded_rect_init_from_rect(&rr, &bar, 2.0f);
+        GdkRGBA bar_color{0.15f, 0.18f, 0.22f, 0.30f};
+        gtk_snapshot_push_rounded_clip(snapshot, &rr);
+        gtk_snapshot_append_color(snapshot, &bar_color, &bar);
+        gtk_snapshot_pop(snapshot);
+      }
+    }
+  }
+
   // Overflow clipping for children (supports per-corner border radii!)
   bool pushed_clip = false;
   if ((s.overflow == cppsh::Overflow::Hidden || d->kind == cppsh::ViewKind::Scroll) && w > 0.0f &&
@@ -562,7 +625,16 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
 static void cppsh_view_dispose(GObject* object) {
   auto* self = CPPSH_VIEW(object);
   if (self->data) {
-    self->data->input_widget = nullptr;
+    if (self->data->caret_blink_id != 0) {
+      g_source_remove(self->data->caret_blink_id);
+      self->data->caret_blink_id = 0;
+    }
+    if (self->data->im_context) {
+      g_signal_handlers_disconnect_by_data(self->data->im_context, self);
+      gtk_im_context_set_client_widget(self->data->im_context, nullptr);
+      g_object_unref(self->data->im_context);
+      self->data->im_context = nullptr;
+    }
     self->data->native_widget = nullptr;
   }
   GtkWidget* widget = GTK_WIDGET(object);
@@ -799,15 +871,60 @@ static void on_motion_leave(GtkEventControllerMotion*, gpointer user_data) {
   }
 }
 
+static void cppsh_view_update_im_cursor(CppshView* self) {
+  if (!self || !self->data || !self->data->im_context || !self->data->has_input_state) return;
+  const auto* d = self->data;
+  const auto& ist = d->input_state;
+  const auto& bw = d->style.border_widths;
+  float pl = ist.padding.left.value_or(10.0f) + bw.left;
+  float pt = ist.padding.top.value_or(6.0f) + bw.top;
+  GdkRectangle area{};
+  area.x = static_cast<int>(std::lround(pl + ist.caret_rect.x - ist.scroll_offset.x));
+  area.y = static_cast<int>(std::lround(pt + ist.caret_rect.y - ist.scroll_offset.y));
+  area.width = std::max(1, static_cast<int>(std::lround(ist.caret_rect.width)));
+  area.height = std::max(1, static_cast<int>(std::lround(ist.caret_rect.height)));
+  gtk_im_context_set_cursor_location(d->im_context, &area);
+}
+
+static gboolean on_caret_blink(gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self || !self->data || !self->data->has_direct_focus) {
+    if (self && self->data) self->data->caret_blink_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  self->data->caret_visible = !self->data->caret_visible;
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+  return G_SOURCE_CONTINUE;
+}
+
+static void restart_caret_blink(CppshView* self) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  if (d->caret_blink_id != 0) {
+    g_source_remove(d->caret_blink_id);
+    d->caret_blink_id = 0;
+  }
+  d->caret_visible = true;
+  if (d->kind == cppsh::ViewKind::Input && d->has_direct_focus && d->input_props.editable) {
+    d->caret_blink_id = g_timeout_add(530, on_caret_blink, self);
+  }
+}
+
 static void on_focus_enter(GtkEventControllerFocus* ctrl, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
   auto* d = self->data;
   if (!d) return;
-  bool is_direct = (d->kind == cppsh::ViewKind::Input)
-                       ? (d->input_widget && gtk_widget_has_focus(d->input_widget))
-                       : (gtk_event_controller_focus_is_focus(ctrl) != FALSE);
+  bool is_direct = (gtk_event_controller_focus_is_focus(ctrl) != FALSE);
   if (!is_direct) return;
   d->has_direct_focus = true;
+  if (d->kind == cppsh::ViewKind::Input) {
+    if (d->im_context) {
+      gtk_im_context_focus_in(d->im_context);
+      cppsh_view_update_im_cursor(self);
+    }
+    restart_caret_blink(self);
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+  }
   if (d->surface_on_focus) {
     d->surface_on_focus(d->node_id);
   } else if (d->event_mask.has(cppsh::EventMask::kFocus) && d->callbacks.on_focus) {
@@ -820,6 +937,23 @@ static void on_focus_leave(GtkEventControllerFocus*, gpointer user_data) {
   auto* d = self->data;
   if (!d || !d->has_direct_focus) return;
   d->has_direct_focus = false;
+  if (d->kind == cppsh::ViewKind::Input) {
+    if (d->caret_blink_id != 0) {
+      g_source_remove(d->caret_blink_id);
+      d->caret_blink_id = 0;
+    }
+    d->caret_visible = false;
+    if (d->im_context) {
+      gtk_im_context_focus_out(d->im_context);
+    }
+    if (!d->im_preedit.empty()) {
+      d->im_preedit.clear();
+      if (d->input_callbacks.on_ime_preedit) {
+        d->input_callbacks.on_ime_preedit(d->node_id, {}, 0);
+      }
+    }
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+  }
   if (d->surface_on_blur) {
     d->surface_on_blur(d->node_id);
   } else if (d->event_mask.has(cppsh::EventMask::kBlur) && d->callbacks.on_blur) {
@@ -833,9 +967,7 @@ static void sync_focus_controller(CppshView* self) {
   bool wants_focus = d->style.focusable || d->kind == cppsh::ViewKind::Input ||
                      d->event_mask.has(cppsh::EventMask::kFocus) ||
                      d->event_mask.has(cppsh::EventMask::kBlur);
-  if (d->kind != cppsh::ViewKind::Input) {
-    gtk_widget_set_focusable(GTK_WIDGET(self), wants_focus ? TRUE : FALSE);
-  }
+  gtk_widget_set_focusable(GTK_WIDGET(self), wants_focus ? TRUE : FALSE);
   if (wants_focus) {
     if (!d->focus_ctrl) {
       GtkEventController* fctrl = gtk_event_controller_focus_new();
@@ -961,27 +1093,179 @@ static gboolean on_scroll_event(GtkEventControllerScroll* controller,
   return FALSE;
 }
 
-static void on_input_changed(GtkEditable* editable, gpointer user_data) {
+static gboolean on_input_scroll_event(GtkEventControllerScroll* controller,
+                                      double dx,
+                                      double dy,
+                                      gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
   auto* d = self->data;
-  if (!d || d->syncing_input) return;
-  const char* txt = gtk_editable_get_text(editable);
-  std::string s = txt ? txt : "";
-  d->input_props.value = s;
-  if (d->event_mask.has(cppsh::EventMask::kChangeText) && d->callbacks.on_change_text) {
-    d->callbacks.on_change_text(d->node_id, std::move(s));
+  if (!d || d->kind != cppsh::ViewKind::Input || !d->has_input_state) return FALSE;
+  if (!d->input_state.multiline) return FALSE;
+
+  float step = 32.0f;
+  GdkScrollUnit unit = gtk_event_controller_scroll_get_unit(controller);
+  if (unit == GDK_SCROLL_UNIT_SURFACE) {
+    step = 1.0f;
+  }
+  float ih = std::max(0.0f, static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self))) -
+                                d->input_state.padding.top.value_or(6.0f) -
+                                d->input_state.padding.bottom.value_or(6.0f) -
+                                d->style.border_widths.top - d->style.border_widths.bottom);
+  if (d->input_state.content_size.height <= ih + 1.0f) return FALSE;
+  if (d->input_callbacks.on_scroll) {
+    d->input_callbacks.on_scroll(
+        d->node_id, static_cast<cppsh::Points>(dx) * step, static_cast<cppsh::Points>(dy) * step);
+    return TRUE;
+  }
+  return FALSE;
+}
+
+static void on_input_im_commit(GtkIMContext*, const gchar* str, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || !str) return;
+  if (d->im_in_key_press && d->im_preedit.empty()) {
+    d->im_committed_in_key += str;
+    return;
+  }
+  d->im_preedit.clear();
+  if (d->input_callbacks.on_ime_commit) {
+    d->input_callbacks.on_ime_commit(d->node_id, std::string(str));
   }
 }
 
-static void on_input_activate(GtkText* text_widget, gpointer user_data) {
+static void on_input_im_preedit_changed(GtkIMContext* ctx, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
   auto* d = self->data;
   if (!d) return;
-  const char* txt = gtk_editable_get_text(GTK_EDITABLE(text_widget));
-  std::string s = txt ? txt : "";
-  if (d->event_mask.has(cppsh::EventMask::kSubmit) && d->callbacks.on_submit) {
-    d->callbacks.on_submit(d->node_id, std::move(s));
+  gchar* str = nullptr;
+  PangoAttrList* attrs = nullptr;
+  gint cursor_chars = 0;
+  gtk_im_context_get_preedit_string(ctx, &str, &attrs, &cursor_chars);
+  std::string pre = str ? str : "";
+  uint32_t cursor_bytes = static_cast<uint32_t>(pre.size());
+  if (str && !pre.empty()) {
+    glong nchars = g_utf8_strlen(str, -1);
+    glong clamped = std::clamp<glong>(cursor_chars, 0, nchars);
+    const gchar* p = g_utf8_offset_to_pointer(str, clamped);
+    cursor_bytes = static_cast<uint32_t>(p - str);
   }
+  if (attrs) pango_attr_list_unref(attrs);
+  g_free(str);
+
+  d->im_preedit = pre;
+  if (d->input_callbacks.on_ime_preedit) {
+    d->input_callbacks.on_ime_preedit(d->node_id, std::move(pre), cursor_bytes);
+  }
+}
+
+static void on_input_im_preedit_end(GtkIMContext*, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || d->im_preedit.empty()) return;
+  d->im_preedit.clear();
+  if (d->input_callbacks.on_ime_preedit) {
+    d->input_callbacks.on_ime_preedit(d->node_id, {}, 0);
+  }
+}
+
+static void on_input_click_pressed(GtkGestureClick* gesture,
+                                   int n_press,
+                                   double x,
+                                   double y,
+                                   gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || d->kind != cppsh::ViewKind::Input) return;
+
+  gtk_widget_grab_focus(GTK_WIDGET(self));
+  restart_caret_blink(self);
+
+  graphene_point_t local_pt{static_cast<float>(x), static_cast<float>(y)};
+  graphene_point_t vp_pt = local_pt;
+  GtkWidget* root = find_surface_root_view(GTK_WIDGET(self));
+  if (root && root != GTK_WIDGET(self)) {
+    (void)gtk_widget_compute_point(GTK_WIDGET(self), root, &local_pt, &vp_pt);
+  }
+
+  GdkModifierType state =
+      gtk_event_controller_get_current_event_state(GTK_EVENT_CONTROLLER(gesture));
+  cppsh::PointerEvent ev;
+  ev.x = local_pt.x;
+  ev.y = local_pt.y;
+  ev.client_x = vp_pt.x;
+  ev.client_y = vp_pt.y;
+  ev.button = 0;
+  ev.buttons = gdk_modifiers_to_buttons(state) | 1u;
+  ev.pointer_id = 1;
+  ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
+  ev.shift = (state & GDK_SHIFT_MASK) != 0;
+  ev.alt = (state & GDK_ALT_MASK) != 0;
+  ev.meta = (state & GDK_SUPER_MASK) != 0;
+
+  d->input_pointer_dragging = (n_press == 1);
+  if (d->input_callbacks.on_pointer_down) {
+    d->input_callbacks.on_pointer_down(d->node_id, ev, n_press);
+  }
+}
+
+static gboolean on_input_pointer_drag_event(GtkEventControllerLegacy*,
+                                            GdkEvent* event,
+                                            gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || d->kind != cppsh::ViewKind::Input || !event || !d->input_pointer_dragging) return FALSE;
+
+  GdkEventType type = gdk_event_get_event_type(event);
+  if (type != GDK_MOTION_NOTIFY && type != GDK_BUTTON_RELEASE) return FALSE;
+
+  double sx = 0.0;
+  double sy = 0.0;
+  if (!gdk_event_get_position(event, &sx, &sy)) return FALSE;
+
+  GtkWidget* widget = GTK_WIDGET(self);
+  GtkNative* native = gtk_widget_get_native(widget);
+  if (!native) return FALSE;
+  double nx = 0.0;
+  double ny = 0.0;
+  gtk_native_get_surface_transform(native, &nx, &ny);
+
+  graphene_point_t native_pt{static_cast<float>(sx - nx), static_cast<float>(sy - ny)};
+  graphene_point_t local_pt = native_pt;
+  (void)gtk_widget_compute_point(GTK_WIDGET(native), widget, &native_pt, &local_pt);
+  graphene_point_t vp_pt = local_pt;
+  if (GtkWidget* root = find_surface_root_view(widget)) {
+    (void)gtk_widget_compute_point(GTK_WIDGET(native), root, &native_pt, &vp_pt);
+  }
+
+  GdkModifierType state = gdk_event_get_modifier_state(event);
+  cppsh::PointerEvent ev;
+  ev.x = local_pt.x;
+  ev.y = local_pt.y;
+  ev.client_x = vp_pt.x;
+  ev.client_y = vp_pt.y;
+  ev.buttons = gdk_modifiers_to_buttons(state);
+  ev.pointer_id = 1;
+  ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
+  ev.shift = (state & GDK_SHIFT_MASK) != 0;
+  ev.alt = (state & GDK_ALT_MASK) != 0;
+  ev.meta = (state & GDK_SUPER_MASK) != 0;
+
+  if (type == GDK_MOTION_NOTIFY) {
+    ev.button = -1;
+    if (d->input_callbacks.on_pointer_move) {
+      d->input_callbacks.on_pointer_move(d->node_id, ev);
+    }
+  } else {
+    d->input_pointer_dragging = false;
+    uint32_t bit = 0;
+    ev.button = gdk_button_to_w3c(gdk_button_event_get_button(event), bit);
+    ev.buttons &= ~bit;
+    if (d->input_callbacks.on_pointer_up) {
+      d->input_callbacks.on_pointer_up(d->node_id, ev);
+    }
+  }
+  return FALSE;
 }
 
 // Async GTask image/SVG loader payload
@@ -1255,14 +1539,32 @@ CppshView* cppsh_view_new(NodeId id,
     gtk_widget_add_controller(GTK_WIDGET(self), scroll_ctrl);
   } else if (kind == ViewKind::Input) {
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
-    GtkWidget* entry = gtk_text_new();
-    gtk_widget_set_hexpand(entry, TRUE);
-    gtk_widget_set_vexpand(entry, TRUE);
-    gtk_widget_set_parent(entry, GTK_WIDGET(self));
-    g_signal_connect(entry, "changed", G_CALLBACK(on_input_changed), self);
-    g_signal_connect(entry, "activate", G_CALLBACK(on_input_activate), self);
-    self->data->input_widget = entry;
+    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
+
+    GtkIMContext* im = gtk_im_multicontext_new();
+    gtk_im_context_set_client_widget(im, GTK_WIDGET(self));
+    gtk_im_context_set_use_preedit(im, TRUE);
+    g_signal_connect(im, "commit", G_CALLBACK(on_input_im_commit), self);
+    g_signal_connect(im, "preedit-changed", G_CALLBACK(on_input_im_preedit_changed), self);
+    g_signal_connect(im, "preedit-end", G_CALLBACK(on_input_im_preedit_end), self);
+    self->data->im_context = im;
+
+    GtkEventController* scroll_ctrl = gtk_event_controller_scroll_new(
+        static_cast<GtkEventControllerScrollFlags>(GTK_EVENT_CONTROLLER_SCROLL_VERTICAL));
+    g_signal_connect(scroll_ctrl, "scroll", G_CALLBACK(on_input_scroll_event), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), scroll_ctrl);
+
+    GtkGesture* click_g = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click_g), GDK_BUTTON_PRIMARY);
+    g_signal_connect(click_g, "pressed", G_CALLBACK(on_input_click_pressed), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(click_g));
+
+    GtkEventController* drag_ctrl = gtk_event_controller_legacy_new();
+    g_signal_connect(drag_ctrl, "event", G_CALLBACK(on_input_pointer_drag_event), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), drag_ctrl);
+
     sync_focus_controller(self);
+    cppsh_view_sync_cursor(self);
   } else if (kind == ViewKind::Overlay) {
     GtkGesture* gesture = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_PRIMARY);
@@ -1355,40 +1657,112 @@ void cppsh_view_set_scroll_offset(CppshView* self, Point offset) {
 }
 
 void cppsh_view_set_input_props(CppshView* self, InputProps props) {
-  if (!self || !self->data || !self->data->input_widget) return;
-  auto* d = self->data;
-  d->input_props = std::move(props);
-
-  GtkText* text = GTK_TEXT(d->input_widget);
-  GtkEditable* editable = GTK_EDITABLE(d->input_widget);
-
-  d->syncing_input = true;
-  const char* cur = gtk_editable_get_text(editable);
-  if (!cur || std::strcmp(cur, d->input_props.value.c_str()) != 0) {
-    gtk_editable_set_text(editable, d->input_props.value.c_str());
-  }
-  d->syncing_input = false;
-
-  gtk_text_set_placeholder_text(
-      text, d->input_props.placeholder.empty() ? nullptr : d->input_props.placeholder.c_str());
-  gtk_editable_set_editable(editable, d->input_props.editable ? TRUE : FALSE);
-  gtk_text_set_visibility(text, d->input_props.secure_text_entry ? FALSE : TRUE);
-
-  PangoAttrList* attrs = pango_attr_list_new();
-  pango_attr_list_insert(
-      attrs,
-      pango_attr_size_new_absolute(static_cast<int>(
-          std::lround(d->input_props.font_size * static_cast<float>(PANGO_SCALE)))));
-  pango_attr_list_insert(attrs, pango_attr_weight_new(to_pango_weight(d->input_props.font_weight)));
-  pango_attr_list_insert(attrs,
-                         pango_attr_foreground_new(to_u16_color(d->input_props.color.r),
-                                                   to_u16_color(d->input_props.color.g),
-                                                   to_u16_color(d->input_props.color.b)));
-  gtk_text_set_attributes(text, attrs);
-  pango_attr_list_unref(attrs);
-
-  gtk_widget_queue_allocate(GTK_WIDGET(self));
+  if (!self || !self->data) return;
+  self->data->input_props = std::move(props);
   gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_set_input_state(CppshView* self, InputRenderState state) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  bool text_changed = !d->has_input_state || d->input_state.text_layout != state.text_layout;
+  if (text_changed && d->has_input_state && d->input_state.text_layout && state.text_layout) {
+    text_changed = !(*d->input_state.text_layout == *state.text_layout);
+  }
+  bool caret_moved = !d->has_input_state ||
+                     !d->input_state.caret_rect.approx_equal(state.caret_rect) ||
+                     d->input_state.scroll_offset != state.scroll_offset;
+
+  d->input_state = std::move(state);
+  d->has_input_state = true;
+  if (text_changed) {
+    clear_cached_text(d);
+  }
+  if (caret_moved || text_changed) {
+    if (d->has_direct_focus) {
+      restart_caret_blink(self);
+    }
+    cppsh_view_update_im_cursor(self);
+  }
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_set_input_callbacks(CppshView* self, InputEventCallbacks callbacks) {
+  if (!self || !self->data) return;
+  self->data->input_callbacks = std::move(callbacks);
+}
+
+bool cppsh_view_filter_input_key(CppshView* self,
+                                 GdkEvent* event,
+                                 guint keyval,
+                                 GdkModifierType mods,
+                                 std::string& out_committed_text) {
+  out_committed_text.clear();
+  if (!self || !self->data || self->data->kind != ViewKind::Input) return true;
+  auto* d = self->data;
+  if (!d->im_context || !event) return true;
+
+  // While actively composing CJK preedit, IME owns every keystroke (Enter/Space/Arrows/Backspace).
+  if (!d->im_preedit.empty()) {
+    gtk_im_context_filter_keypress(d->im_context, event);
+    return false;
+  }
+
+  // Control/shortcut/navigation/Enter/Tab/Escape bypass GtkIMContext so onKeyDown + preventDefault()
+  // and our editing engine handle them directly.
+  bool has_cmd_mod = (mods & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK)) != 0;
+  bool is_nav_or_ctrl_key = false;
+  switch (keyval) {
+    case GDK_KEY_Return:
+    case GDK_KEY_KP_Enter:
+    case GDK_KEY_Tab:
+    case GDK_KEY_ISO_Left_Tab:
+    case GDK_KEY_Escape:
+    case GDK_KEY_BackSpace:
+    case GDK_KEY_Delete:
+    case GDK_KEY_KP_Delete:
+    case GDK_KEY_Home:
+    case GDK_KEY_KP_Home:
+    case GDK_KEY_End:
+    case GDK_KEY_KP_End:
+    case GDK_KEY_Page_Up:
+    case GDK_KEY_KP_Page_Up:
+    case GDK_KEY_Page_Down:
+    case GDK_KEY_KP_Page_Down:
+    case GDK_KEY_Up:
+    case GDK_KEY_KP_Up:
+    case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
+    case GDK_KEY_Left:
+    case GDK_KEY_KP_Left:
+    case GDK_KEY_Right:
+    case GDK_KEY_KP_Right:
+      is_nav_or_ctrl_key = true;
+      break;
+    default:
+      break;
+  }
+  if (has_cmd_mod || is_nav_or_ctrl_key) {
+    return true;
+  }
+
+  d->im_in_key_press = true;
+  d->im_committed_in_key.clear();
+  gboolean handled = gtk_im_context_filter_keypress(d->im_context, event);
+  d->im_in_key_press = false;
+
+  if (!d->im_preedit.empty()) {
+    return false;  // IME entered composition mode; preedit-changed already notified Engine.
+  }
+  if (handled) {
+    if (!d->im_committed_in_key.empty()) {
+      out_committed_text = std::move(d->im_committed_in_key);
+      d->im_committed_in_key.clear();
+      return true;  // Route single-key commit through onKeyDown (so preventDefault() works!).
+    }
+    return false;  // Dead key / intermediate IME state consumed.
+  }
+  return true;
 }
 
 void cppsh_view_set_image_props(CppshView* self, ImageProps props) {
@@ -1489,9 +1863,10 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
     d->context_menu_gesture = nullptr;
   }
 
-  // Pointer down / move / up
-  bool wants_pointer = mask.has(EventMask::kPointerDown) || mask.has(EventMask::kPointerMove) ||
-                       mask.has(EventMask::kPointerUp);
+  // Pointer down / move / up (for non-Input views; Input uses its unified click/drag controller)
+  bool wants_pointer = d->kind != ViewKind::Input &&
+                       (mask.has(EventMask::kPointerDown) || mask.has(EventMask::kPointerMove) ||
+                        mask.has(EventMask::kPointerUp));
   if (wants_pointer && !d->pointer_ctrl) {
     GtkEventController* pctrl = gtk_event_controller_legacy_new();
     g_signal_connect(pctrl, "event", G_CALLBACK(on_pointer_legacy_event), self);
@@ -1546,9 +1921,7 @@ void cppsh_view_set_focus_callbacks(CppshView* self,
 
 void cppsh_view_grab_focus(CppshView* self) {
   if (!self || !self->data) return;
-  GtkWidget* target = (self->data->kind == ViewKind::Input && self->data->input_widget)
-                          ? self->data->input_widget
-                          : GTK_WIDGET(self);
+  GtkWidget* target = GTK_WIDGET(self);
   if (!gtk_widget_get_focusable(target)) {
     gtk_widget_set_focusable(target, TRUE);
   }
@@ -1610,6 +1983,9 @@ const char* cppsh_view_get_effective_cursor_name(CppshView* self) noexcept {
   }
   if (d->event_mask.has(EventMask::kPress)) {
     return "pointer";
+  }
+  if (d->kind == ViewKind::Input) {
+    return "text";
   }
   return nullptr;
 }

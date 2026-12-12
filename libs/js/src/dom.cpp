@@ -529,10 +529,43 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     } else if (key == "secureTextEntry") {
       ip.secure_text_entry = JS_ToBool(ctx, val) > 0;
       changed = true;
+    } else if (key == "multiline") {
+      ip.multiline = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "maxHeight") {
+      if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        if (ip.max_height.has_value()) {
+          ip.max_height.reset();
+          changed = true;
+        }
+      } else if (JS_IsNumber(val)) {
+        double mh = 0.0;
+        if (JS_ToFloat64(ctx, &mh, val) == 0 && std::isfinite(mh) && mh > 0.0) {
+          ip.max_height = static_cast<Points>(mh);
+          changed = true;
+        }
+      }
     } else if (key == "placeholderTextColor" && JS_IsString(val)) {
       if (auto c = Color::parse(js_to_std_string(ctx, val))) {
         ip.placeholder_color = *c;
         changed = true;
+      }
+    } else if (key == "selectionColor" && JS_IsString(val)) {
+      if (auto c = Color::parse(js_to_std_string(ctx, val))) {
+        ip.selection_color = *c;
+        changed = true;
+      }
+    } else if (key == "caretColor") {
+      if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        if (ip.caret_color.has_value()) {
+          ip.caret_color.reset();
+          changed = true;
+        }
+      } else if (JS_IsString(val)) {
+        if (auto c = Color::parse(js_to_std_string(ctx, val))) {
+          ip.caret_color = *c;
+          changed = true;
+        }
       }
     }
     if (changed) ops.push_back(OpSetInputProps{id, ip});

@@ -145,63 +145,72 @@ void configure_pango_layout(PangoLayout* layout,
 
   PangoAttrList* attrs = pango_attr_list_new();
 
-  for (const auto& span : text.spans) {
+  for (size_t si = 0; si < text.spans.size(); ++si) {
+    const auto& span = text.spans[si];
+    const bool is_last_span = (si + 1 == text.spans.size());
     guint start = static_cast<guint>(full_text.size());
     full_text += span.text;
     guint end = static_cast<guint>(full_text.size());
     if (start == end) continue;
+    guint metric_end = is_last_span ? PANGO_ATTR_INDEX_TO_TEXT_END : end;
 
-    auto insert_attr = [&](PangoAttribute* attr) {
+    auto insert_attr = [&](PangoAttribute* attr, guint attr_end) {
       attr->start_index = start;
-      attr->end_index = end;
+      attr->end_index = attr_end;
       pango_attr_list_insert(attrs, attr);
     };
 
-    insert_attr(pango_attr_size_new_absolute(
-        static_cast<int>(std::lround(span.style.font_size * static_cast<float>(PANGO_SCALE)))));
-    insert_attr(pango_attr_weight_new(to_pango_weight(span.style.font_weight)));
+    insert_attr(
+        pango_attr_size_new_absolute(
+            static_cast<int>(std::lround(span.style.font_size * static_cast<float>(PANGO_SCALE)))),
+        metric_end);
+    insert_attr(pango_attr_weight_new(to_pango_weight(span.style.font_weight)), metric_end);
     if (span.style.font_style != FontStyle::Normal) {
-      insert_attr(pango_attr_style_new(to_pango_style(span.style.font_style)));
+      insert_attr(pango_attr_style_new(to_pango_style(span.style.font_style)), metric_end);
     }
     if (span.style.letter_spacing != 0.0f) {
       insert_attr(pango_attr_letter_spacing_new(static_cast<int>(
-          std::lround(span.style.letter_spacing * static_cast<float>(PANGO_SCALE)))));
+                      std::lround(span.style.letter_spacing * static_cast<float>(PANGO_SCALE)))),
+                  metric_end);
     }
 
     if (!span.style.font_family.empty()) {
-      insert_attr(pango_attr_family_new(span.style.font_family.c_str()));
+      insert_attr(pango_attr_family_new(span.style.font_family.c_str()), metric_end);
     } else {
-      insert_attr(pango_attr_family_new("Sans"));
+      insert_attr(pango_attr_family_new("Sans"), metric_end);
     }
 
     if (span.style.line_height.has_value() && *span.style.line_height > 0.0f) {
       insert_attr(pango_attr_line_height_new_absolute(static_cast<int>(
-          std::lround(*span.style.line_height * static_cast<float>(PANGO_SCALE)))));
+                      std::lround(*span.style.line_height * static_cast<float>(PANGO_SCALE)))),
+                  metric_end);
     }
 
     if (include_colors) {
       insert_attr(pango_attr_foreground_new(to_u16_color(span.style.color.r),
                                             to_u16_color(span.style.color.g),
-                                            to_u16_color(span.style.color.b)));
+                                            to_u16_color(span.style.color.b)),
+                  end);
       if (span.style.color.a < 1.0f) {
-        insert_attr(pango_attr_foreground_alpha_new(to_u16_color(span.style.color.a)));
+        insert_attr(pango_attr_foreground_alpha_new(to_u16_color(span.style.color.a)), end);
       }
       if (!span.style.background_color.is_transparent()) {
         insert_attr(pango_attr_background_new(to_u16_color(span.style.background_color.r),
                                               to_u16_color(span.style.background_color.g),
-                                              to_u16_color(span.style.background_color.b)));
+                                              to_u16_color(span.style.background_color.b)),
+                    end);
         if (span.style.background_color.a < 1.0f) {
           insert_attr(
-              pango_attr_background_alpha_new(to_u16_color(span.style.background_color.a)));
+              pango_attr_background_alpha_new(to_u16_color(span.style.background_color.a)), end);
         }
       }
       if (span.style.text_decoration_line == TextDecorationLine::Underline ||
           span.style.text_decoration_line == TextDecorationLine::UnderlineLineThrough) {
-        insert_attr(pango_attr_underline_new(PANGO_UNDERLINE_SINGLE));
+        insert_attr(pango_attr_underline_new(PANGO_UNDERLINE_SINGLE), end);
       }
       if (span.style.text_decoration_line == TextDecorationLine::LineThrough ||
           span.style.text_decoration_line == TextDecorationLine::UnderlineLineThrough) {
-        insert_attr(pango_attr_strikethrough_new(TRUE));
+        insert_attr(pango_attr_strikethrough_new(TRUE), end);
       }
     }
   }
@@ -487,6 +496,97 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
   return out;
 }
 
+std::vector<TextLineMetrics> PangoTextEngine::extract_line_metrics(PangoLayout* layout,
+                                                                   const AttributedText& text) {
+  std::vector<TextLineMetrics> out;
+  const char* raw_text = pango_layout_get_text(layout);
+  const size_t total_bytes = raw_text ? std::strlen(raw_text) : 0;
+
+  int n_attrs = 0;
+  const PangoLogAttr* log_attrs = pango_layout_get_log_attrs_readonly(layout, &n_attrs);
+
+  // Build byte_offset -> char_index lookup table for grapheme-aware cursor stops.
+  std::vector<int> byte_to_char;
+  if (log_attrs && n_attrs > 0 && raw_text && total_bytes > 0) {
+    byte_to_char.assign(total_bytes + 1, -1);
+    int cidx = 0;
+    size_t pos = 0;
+    while (pos < total_bytes && cidx < n_attrs) {
+      byte_to_char[pos] = cidx++;
+      ++pos;
+      while (pos < total_bytes && (static_cast<unsigned char>(raw_text[pos]) & 0xC0) == 0x80) {
+        ++pos;
+      }
+    }
+    if (cidx < n_attrs) {
+      byte_to_char[total_bytes] = cidx;
+    }
+  }
+
+  constexpr float kInvScale = 1.0f / static_cast<float>(PANGO_SCALE);
+  int total_lines = pango_layout_get_line_count(layout);
+  int max_lines = (text.number_of_lines > 0) ? text.number_of_lines : total_lines;
+  out.reserve(static_cast<size_t>(std::max(1, max_lines)));
+
+  PangoLayoutIter* iter = pango_layout_get_iter(layout);
+  if (!iter) return out;
+
+  int line_idx = 0;
+  do {
+    if (line_idx >= max_lines) break;
+    ++line_idx;
+
+    PangoRectangle line_logical{};
+    pango_layout_iter_get_line_extents(iter, nullptr, &line_logical);
+    PangoLayoutLine* line = pango_layout_iter_get_line_readonly(iter);
+    if (!line) continue;
+
+    TextLineMetrics lm;
+    lm.start_byte = static_cast<uint32_t>(std::max(0, line->start_index));
+    lm.end_byte = lm.start_byte + static_cast<uint32_t>(std::max(0, line->length));
+    lm.x = static_cast<Points>(line_logical.x) * kInvScale;
+    lm.y = static_cast<Points>(line_logical.y) * kInvScale;
+    lm.width = static_cast<Points>(line_logical.width) * kInvScale;
+    lm.height = static_cast<Points>(line_logical.height) * kInvScale;
+
+    if (lm.start_byte == lm.end_byte || !raw_text) {
+      lm.stops.push_back(CaretStop{lm.start_byte, lm.x});
+    } else {
+      uint32_t b = lm.start_byte;
+      uint32_t last_char_start = lm.start_byte;
+      while (b < lm.end_byte && b < total_bytes) {
+        bool is_stop = (b == lm.start_byte);
+        if (!is_stop) {
+          if (!byte_to_char.empty() && b < byte_to_char.size() && byte_to_char[b] >= 0) {
+            is_stop = (log_attrs[byte_to_char[b]].is_cursor_position != 0);
+          } else {
+            is_stop = true;
+          }
+        }
+        if (is_stop) {
+          int x_pu = 0;
+          pango_layout_line_index_to_x(line, static_cast<int>(b), FALSE, &x_pu);
+          lm.stops.push_back(CaretStop{b, lm.x + static_cast<Points>(x_pu) * kInvScale});
+        }
+        last_char_start = b;
+        ++b;
+        while (b < lm.end_byte && b < total_bytes &&
+               (static_cast<unsigned char>(raw_text[b]) & 0xC0) == 0x80) {
+          ++b;
+        }
+      }
+      int x_end_pu = 0;
+      pango_layout_line_index_to_x(line, static_cast<int>(last_char_start), TRUE, &x_end_pu);
+      lm.stops.push_back(CaretStop{lm.end_byte, lm.x + static_cast<Points>(x_end_pu) * kInvScale});
+    }
+
+    out.push_back(std::move(lm));
+  } while (line_idx < max_lines && pango_layout_iter_next_line(iter));
+
+  pango_layout_iter_free(iter);
+  return out;
+}
+
 Size PangoTextEngine::measure(const AttributedText& text, Points max_width) {
   if (text.empty()) {
     return Size{0.0f, 0.0f};
@@ -528,11 +628,25 @@ Size PangoTextEngine::measure(const AttributedText& text, Points max_width) {
 std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText& text,
                                                             Points width,
                                                             Points height) {
+  return layout_internal(text, width, height, /*include_line_metrics=*/false);
+}
+
+std::shared_ptr<const PreparedText> PangoTextEngine::layout_with_metrics(const AttributedText& text,
+                                                                         Points width,
+                                                                         Points height) {
+  return layout_internal(text, width, height, /*include_line_metrics=*/true);
+}
+
+std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(const AttributedText& text,
+                                                                     Points width,
+                                                                     Points height,
+                                                                     bool include_line_metrics) {
   auto prepared = std::make_shared<PreparedText>();
   prepared->content = text;
   prepared->wrap_width = width;
   prepared->measured_size = Size{width, height};
   prepared->has_shaped_runs = true;
+  prepared->has_line_metrics = include_line_metrics;
 
   if (text.empty()) {
     return prepared;
@@ -543,10 +657,14 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText
 
   // 1. O(1) shaped-run cache hit
   if (auto it = shaped_cache_.find(key); it != shaped_cache_.end()) {
-    if (it->second.text.metrics_equal(text)) {
+    if (it->second.text.metrics_equal(text) &&
+        (!include_line_metrics || it->second.has_line_metrics)) {
       prepared->runs = it->second.runs;
       prepared->line_count = it->second.line_count;
       prepared->is_truncated = it->second.is_truncated;
+      if (include_line_metrics) {
+        prepared->lines = it->second.lines;
+      }
       for (auto& r : prepared->runs) {
         if (r.span_index < text.spans.size()) {
           const auto& st = text.spans[r.span_index].style;
@@ -593,13 +711,23 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText
 
   prepared->runs =
       extract_glyph_runs(ready_layout, text, prepared->line_count, prepared->is_truncated);
+  if (include_line_metrics) {
+    prepared->lines = extract_line_metrics(ready_layout, text);
+    if (!prepared->lines.empty()) {
+      prepared->line_count = static_cast<uint32_t>(prepared->lines.size());
+    }
+  }
 
   if (shaped_cache_.size() >= kMaxShapedCacheEntries) {
     shaped_cache_.clear();
   }
-  shaped_cache_.emplace(
-      key, ShapedEntry{text, Size{width, height}, prepared->runs, prepared->line_count,
-                       prepared->is_truncated});
+  shaped_cache_[key] = ShapedEntry{text,
+                                   Size{width, height},
+                                   prepared->runs,
+                                   prepared->lines,
+                                   prepared->line_count,
+                                   prepared->is_truncated,
+                                   include_line_metrics};
   return prepared;
 }
 

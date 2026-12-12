@@ -670,6 +670,7 @@ struct JsRuntime::Impl {
   static void node_finalizer(JSRuntime* rt, JSValue val);
   static JSValue js_node_focus(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_node_blur(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_get_caret_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   JsEvalResult set_focus_internal(NodeId target_id, bool emit_op, bool report_errors);
   bool is_overlay_modal(NodeId id) const noexcept;
   bool is_attached_to_root(NodeId id) const noexcept;

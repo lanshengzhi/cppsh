@@ -13,6 +13,7 @@ add_executable(cppsh_tests
   test_svg_icons.cpp
   test_desktop_services.cpp
   test_streaming_fetch.cpp
+  test_multiline_input.cpp
   test_multi_engine_isolation.cpp
 )
 
