@@ -784,6 +784,7 @@ void Engine::thread_main() {
 
   FileStorage storage(config_.storage_path);
   HttpWorkerPool http_pool(4);
+  detail::CurlHttpRunner curl_runner;
   detail::WsCurlManager ws_manager([inbox = inbox_](uint64_t gen, WsEvent ev) {
     inbox->push(CmdWsEvent{gen, std::move(ev)});
   });
@@ -792,6 +793,31 @@ void Engine::thread_main() {
   std::vector<LiveTimer> live_timers;
   std::string fallback_clipboard;
   std::optional<ClipboardImage> fallback_clipboard_image;
+  struct MockFetchKey {
+    uint64_t gen = 0;
+    uint64_t fid = 0;
+    bool operator==(const MockFetchKey&) const noexcept = default;
+  };
+  struct MockFetchKeyHash {
+    size_t operator()(const MockFetchKey& k) const noexcept {
+      size_t h1 = std::hash<uint64_t>{}(k.gen);
+      size_t h2 = std::hash<uint64_t>{}(k.fid);
+      return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+  };
+  std::unordered_map<MockFetchKey, std::shared_ptr<std::atomic<bool>>, MockFetchKeyHash>
+      mock_fetch_cancels;
+
+  auto cancel_mock_generation = [&mock_fetch_cancels](uint64_t gen) {
+    for (auto it = mock_fetch_cancels.begin(); it != mock_fetch_cancels.end();) {
+      if (it->first.gen == gen) {
+        it->second->store(true, std::memory_order_relaxed);
+        it = mock_fetch_cancels.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  };
 
   auto inbox = inbox_;
   auto transport = config_.http_transport;
@@ -809,16 +835,47 @@ void Engine::thread_main() {
       std::erase_if(live_timers,
                     [id, gen](const LiveTimer& t) { return t.generation == gen && t.id == id; });
     };
-    svc.start_fetch = [&http_pool, inbox, transport, gen](uint64_t pid, HttpRequest req) {
-      http_pool.enqueue([inbox, transport, gen, pid, req = std::move(req)](
-                            const std::atomic<bool>& cancel) {
-        if (cancel.load(std::memory_order_relaxed)) return;
-        HttpResponse resp =
-            transport ? transport(req) : detail::perform_curl_request(req, &cancel);
-        if (!cancel.load(std::memory_order_relaxed)) {
-          inbox->push(CmdSettleFetch{gen, pid, std::move(resp)});
+    svc.start_fetch = [&http_pool, &curl_runner, &mock_fetch_cancels, inbox, transport, gen](
+                          uint64_t fid, HttpRequest req) {
+      if (transport) {
+        auto req_cancel = std::make_shared<std::atomic<bool>>(false);
+        mock_fetch_cancels[MockFetchKey{gen, fid}] = req_cancel;
+        http_pool.enqueue([inbox, transport, gen, fid, req_cancel, req = std::move(req)](
+                              const std::atomic<bool>& pool_cancel) {
+          if (pool_cancel.load(std::memory_order_relaxed) ||
+              req_cancel->load(std::memory_order_relaxed)) {
+            return;
+          }
+          HttpResponse resp = transport(req);
+          if (!pool_cancel.load(std::memory_order_relaxed) &&
+              !req_cancel->load(std::memory_order_relaxed)) {
+            inbox->push(CmdSettleFetch{gen, fid, std::move(resp)});
+          }
+        });
+      } else {
+        detail::CurlStreamCallbacks cbs;
+        cbs.on_headers = [inbox, gen, fid](HttpResponseHead head) {
+          inbox->push(CmdFetchHeaders{gen, fid, std::move(head)});
+        };
+        cbs.on_chunk = [inbox, gen, fid](std::vector<uint8_t> chunk) {
+          inbox->push(CmdFetchChunk{gen, fid, std::move(chunk)});
+        };
+        cbs.on_end = [inbox, gen, fid](std::string err) {
+          inbox->push(CmdFetchEnd{gen, fid, std::move(err)});
+        };
+        curl_runner.start(gen, fid, std::move(req), std::move(cbs));
+      }
+    };
+    svc.cancel_fetch = [&curl_runner, &mock_fetch_cancels, transport, gen](uint64_t fid) {
+      if (transport) {
+        if (auto it = mock_fetch_cancels.find(MockFetchKey{gen, fid});
+            it != mock_fetch_cancels.end()) {
+          it->second->store(true, std::memory_order_relaxed);
+          mock_fetch_cancels.erase(it);
         }
-      });
+      } else {
+        curl_runner.cancel(gen, fid);
+      }
     };
     svc.clipboard_write = [inbox, clipboard, desktop, &fallback_clipboard, gen](uint64_t pid,
                                                                                 std::string text) {
@@ -1014,12 +1071,17 @@ void Engine::thread_main() {
           next_js->set_env(env);
           auto r = next_js->eval_module(load->source, load->filename);
           if (!r.ok) {
+            curl_runner.cancel_generation(next_gen);
+            cancel_mock_generation(next_gen);
             ws_manager.cancel_generation(next_gen);
             live_timers = std::move(saved_timers);
             if (config_.on_error) config_.on_error(r.error);
           } else {
-            ws_manager.cancel_generation(runtime_gen);
+            uint64_t prev_gen = runtime_gen;
             runtime_gen = next_gen;
+            ws_manager.cancel_generation(prev_gen);
+            curl_runner.cancel_generation(prev_gen);
+            cancel_mock_generation(prev_gen);
             js = std::move(next_js);
             core.reset();
             report_eval(r, true);
@@ -1113,7 +1175,23 @@ void Engine::thread_main() {
         }
       } else if (auto* sf = std::get_if<CmdSettleFetch>(&cmd)) {
         if (sf->generation == runtime_gen) {
+          mock_fetch_cancels.erase(MockFetchKey{sf->generation, sf->promise_id});
           report_eval(js->settle_fetch(sf->promise_id, sf->response), false);
+          needs_commit = true;
+        }
+      } else if (auto* fh = std::get_if<CmdFetchHeaders>(&cmd)) {
+        if (fh->generation == runtime_gen) {
+          report_eval(js->fetch_headers(fh->fetch_id, fh->head), false);
+          needs_commit = true;
+        }
+      } else if (auto* fc = std::get_if<CmdFetchChunk>(&cmd)) {
+        if (fc->generation == runtime_gen) {
+          report_eval(js->fetch_chunk(fc->fetch_id, fc->chunk), false);
+          needs_commit = true;
+        }
+      } else if (auto* fe = std::get_if<CmdFetchEnd>(&cmd)) {
+        if (fe->generation == runtime_gen) {
+          report_eval(js->fetch_end(fe->fetch_id, fe->error), false);
           needs_commit = true;
         }
       } else if (auto* we = std::get_if<CmdWsEvent>(&cmd)) {
@@ -1159,6 +1237,7 @@ void Engine::thread_main() {
 
   // Cancel & join all background network threads cleanly before returning!
   ws_manager.stop();
+  curl_runner.stop();
   http_pool.stop();
 }
 

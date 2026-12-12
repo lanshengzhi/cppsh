@@ -762,7 +762,6 @@ struct JsRuntime::Impl {
   static JSValue js_console_log(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
   static JSValue js_set_timer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
   static JSValue js_clear_timer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
-  static JSValue js_fetch(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_clipboard_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_clipboard_read(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_storage_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -787,6 +786,19 @@ struct JsRuntime::Impl {
   static JSValue js_desktop_window_action_magic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
   static JSValue js_desktop_window_action(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
+  // ---- Streaming fetch API (fetch.cpp) ----
+  struct FetchState;
+  struct FetchStateDeleter {
+    void operator()(FetchState* p) const noexcept;
+  };
+  std::unique_ptr<FetchState, FetchStateDeleter> fetch_state;
+
+  void init_fetch_api(JSValueConst global);
+  void shutdown_fetch_api();
+  void fetch_headers_internal(uint64_t fetch_id, const HttpResponseHead& head);
+  void fetch_chunk_internal(uint64_t fetch_id, std::span<const uint8_t> chunk);
+  void fetch_end_internal(uint64_t fetch_id, std::string_view error);
+  void settle_fetch_internal(uint64_t fetch_id, const HttpResponse& response);
   // ---- Lightweight Web standard globals (web_globals.cpp) ----
   struct WebGlobalsState;
   struct WebGlobalsDeleter {
