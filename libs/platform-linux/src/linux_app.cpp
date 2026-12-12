@@ -81,6 +81,8 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   GtkCssProvider* overlay_css = nullptr;
 
   GtkEventController* key_ctrl = nullptr;
+  GtkEventController* capture_pointer_ctrl = nullptr;
+  GtkEventController* bubble_pointer_ctrl = nullptr;
   GWeakRef key_ctrl_owner_ref{};
   bool has_key_ctrl_owner_ref = false;
   GWeakRef root_view_ref{};
@@ -92,6 +94,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   guint reload_debounce_id = 0;
 
   NodeId primary_window_node = kInvalidNodeId;
+  NodeId captured_pointer_node = kInvalidNodeId;
+  int32_t captured_pointer_id = 1;
+  bool pending_pointer_press = false;
   std::vector<NodeId> active_overlays;
   std::unordered_map<NodeId, GtkWidget*> views;
   std::unordered_map<NodeId, GtkWindow*> secondary_windows;
@@ -153,6 +158,170 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
           new WeakBox{weak_from_this(), kInvalidNodeId},
           &State::destroy_weak_box);
     }
+  }
+
+  void sync_capture_cursor() {
+    if (!alive.load() || !root_view) return;
+    if (captured_pointer_node != kInvalidNodeId) {
+      const char* cname = nullptr;
+      GtkWidget* target_w = nullptr;
+      if (auto it = views.find(captured_pointer_node); it != views.end()) {
+        target_w = it->second;
+        cname = cppsh_view_get_effective_cursor_name(CPPSH_VIEW(target_w));
+      }
+      const char* active = cname ? cname : "default";
+      cppsh_view_set_cursor_override(root_view, active);
+      GtkWidget* ref_w = target_w ? target_w : GTK_WIDGET(root_view);
+      if (GtkNative* native = gtk_widget_get_native(ref_w)) {
+        if (GdkSurface* surf = gtk_native_get_surface(native)) {
+          GdkCursor* cursor = gdk_cursor_new_from_name(active, nullptr);
+          if (cursor) {
+            gdk_surface_set_cursor(surf, cursor);
+            g_object_unref(cursor);
+          }
+        }
+      }
+    } else {
+      cppsh_view_set_cursor_override(root_view, nullptr);
+    }
+  }
+
+  static bool build_pointer_event_for_widgets(GdkEvent* event,
+                                              GtkWidget* root_widget,
+                                              GtkWidget* target_widget,
+                                              int32_t pointer_id,
+                                              PointerEvent& out) {
+    double sx = 0.0;
+    double sy = 0.0;
+    if (!gdk_event_get_position(event, &sx, &sy)) return false;
+
+    GtkWidget* ref_widget = target_widget ? target_widget : root_widget;
+    GtkNative* native = ref_widget ? gtk_widget_get_native(ref_widget) : nullptr;
+    if (!native) return false;
+    double nx = 0.0;
+    double ny = 0.0;
+    gtk_native_get_surface_transform(native, &nx, &ny);
+
+    graphene_point_t native_pt{static_cast<float>(sx - nx), static_cast<float>(sy - ny)};
+    graphene_point_t vp_pt = native_pt;
+    if (root_widget) {
+      (void)gtk_widget_compute_point(GTK_WIDGET(native), root_widget, &native_pt, &vp_pt);
+    }
+    graphene_point_t local_pt = vp_pt;
+    if (target_widget) {
+      (void)gtk_widget_compute_point(GTK_WIDGET(native), target_widget, &native_pt, &local_pt);
+    }
+
+    GdkModifierType state = gdk_event_get_modifier_state(event);
+    uint32_t buttons = 0;
+    if (state & GDK_BUTTON1_MASK) buttons |= 1u;
+    if (state & GDK_BUTTON3_MASK) buttons |= 2u;
+    if (state & GDK_BUTTON2_MASK) buttons |= 4u;
+
+    out.x = local_pt.x;
+    out.y = local_pt.y;
+    out.client_x = vp_pt.x;
+    out.client_y = vp_pt.y;
+    out.buttons = buttons;
+    out.pointer_id = pointer_id;
+    out.ctrl = (state & GDK_CONTROL_MASK) != 0;
+    out.shift = (state & GDK_SHIFT_MASK) != 0;
+    out.alt = (state & GDK_ALT_MASK) != 0;
+    out.meta = (state & GDK_SUPER_MASK) != 0;
+
+    GdkEventType type = gdk_event_get_event_type(event);
+    if (type == GDK_MOTION_NOTIFY) {
+      out.button = -1;
+    } else if (type == GDK_BUTTON_PRESS || type == GDK_BUTTON_RELEASE) {
+      guint gbtn = gdk_button_event_get_button(event);
+      uint32_t bit = 0;
+      if (gbtn == GDK_BUTTON_PRIMARY) {
+        out.button = 0;
+        bit = 1u;
+      } else if (gbtn == GDK_BUTTON_MIDDLE) {
+        out.button = 1;
+        bit = 4u;
+      } else if (gbtn == GDK_BUTTON_SECONDARY) {
+        out.button = 2;
+        bit = 2u;
+      } else {
+        out.button = static_cast<int32_t>(gbtn);
+      }
+      if (type == GDK_BUTTON_PRESS) {
+        out.buttons |= bit;
+      } else {
+        out.buttons &= ~bit;
+      }
+    }
+    return true;
+  }
+
+  static gboolean on_surface_capture_pointer_event(GtkEventControllerLegacy*,
+                                                   GdkEvent* event,
+                                                   gpointer user_data) {
+    auto* box = static_cast<WeakBox*>(user_data);
+    auto s = box ? box->state.lock() : nullptr;
+    if (!s || !s->alive.load() || !s->engine || !event) return FALSE;
+    if (s->captured_pointer_node == kInvalidNodeId) return FALSE;
+
+    GdkEventType type = gdk_event_get_event_type(event);
+    if (type != GDK_MOTION_NOTIFY && type != GDK_BUTTON_RELEASE) {
+      return FALSE;
+    }
+
+    auto it = s->views.find(s->captured_pointer_node);
+    if (it == s->views.end()) {
+      s->captured_pointer_node = kInvalidNodeId;
+      s->sync_capture_cursor();
+      return FALSE;
+    }
+
+    PointerEvent ev;
+    if (!build_pointer_event_for_widgets(
+            event, GTK_WIDGET(s->root_view), it->second, s->captured_pointer_id, ev)) {
+      return FALSE;
+    }
+
+    NodeId target = s->captured_pointer_node;
+    if (type == GDK_MOTION_NOTIFY) {
+      s->sync_capture_cursor();
+      s->engine->dispatch_pointer_move(target, ev);
+      return TRUE;
+    }
+
+    s->engine->dispatch_pointer_up(target, ev);
+    s->captured_pointer_node = kInvalidNodeId;
+    s->pending_pointer_press = false;
+    s->sync_capture_cursor();
+    return TRUE;
+  }
+
+  static gboolean on_surface_bubble_pointer_event(GtkEventControllerLegacy*,
+                                                  GdkEvent* event,
+                                                  gpointer user_data) {
+    auto* box = static_cast<WeakBox*>(user_data);
+    auto s = box ? box->state.lock() : nullptr;
+    if (!s || !s->alive.load() || !s->engine || !event) return FALSE;
+    if (s->captured_pointer_node != kInvalidNodeId || !s->pending_pointer_press) return FALSE;
+
+    GdkEventType type = gdk_event_get_event_type(event);
+    if (type != GDK_MOTION_NOTIFY && type != GDK_BUTTON_RELEASE) {
+      return FALSE;
+    }
+
+    PointerEvent ev;
+    if (!build_pointer_event_for_widgets(
+            event, GTK_WIDGET(s->root_view), nullptr, s->captured_pointer_id, ev)) {
+      return FALSE;
+    }
+
+    if (type == GDK_MOTION_NOTIFY) {
+      s->engine->dispatch_pointer_move(kInvalidNodeId, ev);
+    } else {
+      s->pending_pointer_press = false;
+      s->engine->dispatch_pointer_up(kInvalidNodeId, ev);
+    }
+    return FALSE;
   }
 
   void show_error(const std::string& msg) {
@@ -318,6 +487,10 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         if (primary_window_node == dst->id) {
           primary_window_node = kInvalidNodeId;
         }
+        if (captured_pointer_node == dst->id) {
+          captured_pointer_node = kInvalidNodeId;
+          sync_capture_cursor();
+        }
         auto cit = views.find(dst->id);
         if (cit == views.end()) continue;
         GtkWidget* w = cit->second;
@@ -334,6 +507,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       } else if (const auto* style = std::get_if<MountSetViewStyle>(&item)) {
         if (auto it = views.find(style->id); it != views.end()) {
           cppsh_view_set_style(CPPSH_VIEW(it->second), style->style);
+          if (style->id == captured_pointer_node) {
+            sync_capture_cursor();
+          }
         }
       } else if (const auto* text = std::get_if<MountSetTextLayout>(&item)) {
         if (auto it = views.find(text->id); it != views.end()) {
@@ -425,6 +601,26 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
             if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
               s->engine->dispatch_blur(nid);
           };
+          cbs.on_pointer_down = [weak_self](NodeId nid, PointerEvent ev) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine) {
+              s->pending_pointer_press = true;
+              s->engine->dispatch_pointer_down(nid, ev);
+            }
+          };
+          cbs.on_pointer_move = [weak_self](NodeId nid, PointerEvent ev) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_pointer_move(nid, ev);
+          };
+          cbs.on_pointer_up = [weak_self](NodeId nid, PointerEvent ev) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine) {
+              s->pending_pointer_press = false;
+              s->engine->dispatch_pointer_up(nid, ev);
+            }
+          };
+          cbs.on_context_menu = [weak_self](NodeId nid, ContextMenuEvent ev) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_context_menu(nid, ev);
+          };
           cppsh_view_set_event_mask(CPPSH_VIEW(it->second), mask->mask, std::move(cbs));
         }
       } else if (const auto* title = std::get_if<MountSetWindowTitle>(&item)) {
@@ -436,6 +632,18 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         }
       } else if (const auto* aop = std::get_if<MountAnimOp>(&item)) {
         animator.apply(aop->anim);
+      } else if (const auto* cap = std::get_if<MountSetPointerCapture>(&item)) {
+        if (cap->captured) {
+          if (views.contains(cap->id)) {
+            captured_pointer_node = cap->id;
+            captured_pointer_id = cap->pointer_id;
+            pending_pointer_press = false;
+            sync_capture_cursor();
+          }
+        } else if (captured_pointer_node == cap->id && captured_pointer_id == cap->pointer_id) {
+          captured_pointer_node = kInvalidNodeId;
+          sync_capture_cursor();
+        }
       }
     }
 
@@ -481,6 +689,12 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     }
     if (has_root_view_ref) {
       if (auto* rv = static_cast<GtkWidget*>(g_weak_ref_get(&root_view_ref))) {
+        if (capture_pointer_ctrl) {
+          gtk_widget_remove_controller(rv, capture_pointer_ctrl);
+        }
+        if (bubble_pointer_ctrl) {
+          gtk_widget_remove_controller(rv, bubble_pointer_ctrl);
+        }
         if (scale_notify_id != 0 && g_signal_handler_is_connected(rv, scale_notify_id)) {
           g_signal_handler_disconnect(rv, scale_notify_id);
         }
@@ -491,9 +705,13 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       }
       g_weak_ref_clear(&root_view_ref);
       has_root_view_ref = false;
+      capture_pointer_ctrl = nullptr;
+      bubble_pointer_ctrl = nullptr;
       scale_notify_id = 0;
       anim_tick_id = 0;
     }
+    captured_pointer_node = kInvalidNodeId;
+    pending_pointer_press = false;
 
     animator.clear();
     if (reload_debounce_id != 0) {
@@ -697,6 +915,29 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
 
   g_weak_ref_init(&state_->root_view_ref, root);
   state_->has_root_view_ref = true;
+
+  // Surface-level pointer capture & pending-press controllers (removed cleanly in shutdown)
+  GtkEventController* capture_pctrl = gtk_event_controller_legacy_new();
+  gtk_event_controller_set_propagation_phase(capture_pctrl, GTK_PHASE_CAPTURE);
+  g_signal_connect_data(capture_pctrl,
+                        "event",
+                        G_CALLBACK(&State::on_surface_capture_pointer_event),
+                        new State::WeakBox{weak_state, kInvalidNodeId},
+                        &State::delete_weak_box,
+                        static_cast<GConnectFlags>(0));
+  gtk_widget_add_controller(GTK_WIDGET(root), capture_pctrl);
+  state_->capture_pointer_ctrl = capture_pctrl;
+
+  GtkEventController* bubble_pctrl = gtk_event_controller_legacy_new();
+  gtk_event_controller_set_propagation_phase(bubble_pctrl, GTK_PHASE_BUBBLE);
+  g_signal_connect_data(bubble_pctrl,
+                        "event",
+                        G_CALLBACK(&State::on_surface_bubble_pointer_event),
+                        new State::WeakBox{weak_state, kInvalidNodeId},
+                        &State::delete_weak_box,
+                        static_cast<GConnectFlags>(0));
+  gtk_widget_add_controller(GTK_WIDGET(root), bubble_pctrl);
+  state_->bubble_pointer_ctrl = bubble_pctrl;
 
   cppsh_view_set_resize_callback(root, [weak_state](Size sz) {
     if (auto s = weak_state.lock(); s && s->alive.load() && s->engine) {

@@ -40,6 +40,18 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   release_handler(hover_out_handlers, id);
   release_handler(focus_handlers, id);
   release_handler(blur_handlers, id);
+  release_handler(pointer_down_handlers, id);
+  release_handler(pointer_move_handlers, id);
+  release_handler(pointer_up_handlers, id);
+  release_handler(context_menu_handlers, id);
+  for (auto it = pointer_captures.begin(); it != pointer_captures.end();) {
+    if (it->second == id) {
+      ops.push_back(OpSetPointerCapture{id, it->first, false});
+      it = pointer_captures.erase(it);
+    } else {
+      ++it;
+    }
+  }
   event_masks.erase(id);
   text_props.erase(id);
   scroll_configs.erase(id);
@@ -357,6 +369,22 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
   }
   if (key == "onBlur") {
     set_event_handler(blur_handlers, id, EventMask::kBlur, val);
+    return;
+  }
+  if (key == "onPointerDown") {
+    set_event_handler(pointer_down_handlers, id, EventMask::kPointerDown, val);
+    return;
+  }
+  if (key == "onPointerMove") {
+    set_event_handler(pointer_move_handlers, id, EventMask::kPointerMove, val);
+    return;
+  }
+  if (key == "onPointerUp") {
+    set_event_handler(pointer_up_handlers, id, EventMask::kPointerUp, val);
+    return;
+  }
+  if (key == "onContextMenu") {
+    set_event_handler(context_menu_handlers, id, EventMask::kContextMenu, val);
     return;
   }
 
