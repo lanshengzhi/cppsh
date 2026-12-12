@@ -270,6 +270,21 @@ class Engine {
     uint64_t promise_id = 0;
     HttpResponse response;
   };
+  struct CmdFetchHeaders {
+    uint64_t generation = 0;
+    uint64_t fetch_id = 0;
+    HttpResponseHead head;
+  };
+  struct CmdFetchChunk {
+    uint64_t generation = 0;
+    uint64_t fetch_id = 0;
+    std::vector<uint8_t> chunk;
+  };
+  struct CmdFetchEnd {
+    uint64_t generation = 0;
+    uint64_t fetch_id = 0;
+    std::string error;
+  };
   struct CmdStop {};
 
   using Command = std::variant<CmdLoad,
@@ -295,6 +310,9 @@ class Engine {
                                CmdScaleFactor,
                                CmdSettlePromise,
                                CmdSettleFetch,
+                               CmdFetchHeaders,
+                               CmdFetchChunk,
+                               CmdFetchEnd,
                                CmdStop>;
 
   struct SharedInbox {
