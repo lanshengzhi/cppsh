@@ -1057,6 +1057,9 @@ JsEvalResult JsRuntime::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   impl_->graph.batch([&]() {
     for (auto& [_, ls] : impl_->list_states) {
       if (!ls->disposed && ls->scroll_id == node_id) {
+        if (ls->is_variable_height) {
+          impl_->handle_variable_list_scroll(ls.get(), metrics);
+        }
         JSValue sy = JS_NewFloat64(impl_->ctx, metrics.y);
         if (!js_strict_equal(impl_->ctx, impl_->get_signal_val(ls->scroll_y_sig), sy)) {
           impl_->set_signal_val(ls->scroll_y_sig, sy);
@@ -1642,6 +1645,15 @@ std::vector<Op> JsRuntime::take_ops() {
     impl_->pending_free_node_ids.clear();
   }
   return out;
+}
+
+bool JsRuntime::has_dynamic_lists() const noexcept {
+  return impl_->dynamic_list_count > 0;
+}
+
+bool JsRuntime::sync_list_layouts(const std::function<std::optional<Bounds>(NodeId)>& get_frame) {
+  if (impl_->dynamic_list_count == 0) return false;
+  return impl_->sync_variable_list_layouts(get_frame);
 }
 
 void JsRuntime::set_log_sink(LogSink sink) {
