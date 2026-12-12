@@ -372,6 +372,8 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
           ),
         ];
 
+        const deferredRefStmts: ts.Statement[] = [];
+
         for (const attr of attributes.properties) {
           if (ts.isJsxSpreadAttribute(attr)) {
             const visitedExpr = ts.visitNode(attr.expression, visit) as ts.Expression;
@@ -407,7 +409,13 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
           } else if (ts.isJsxExpression(init) && init.expression) {
             const rawExpr = init.expression;
             const visitedExpr = ts.visitNode(rawExpr, visit) as ts.Expression;
-            if (propName !== "ref" && !isEventProp(propName) && isDynamicExpr(rawExpr)) {
+            if (propName === "ref") {
+              deferredRefStmts.push(
+                f.createExpressionStatement(
+                  rtCall("prop", [elId, f.createStringLiteral(propName), visitedExpr])
+                )
+              );
+            } else if (!isEventProp(propName) && isDynamicExpr(rawExpr)) {
               stmts.push(
                 f.createExpressionStatement(
                   rtCall("bindProp", [
@@ -442,6 +450,8 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
             }
           }
         }
+
+        stmts.push(...deferredRefStmts);
 
         // Fast path: bare element with no props/children avoids IIFE closure allocation!
         if (stmts.length === 1) {

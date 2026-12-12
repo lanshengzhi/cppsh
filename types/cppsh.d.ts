@@ -42,8 +42,9 @@ declare module "cppsh" {
   };
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
-
   export interface ElementHandle {
+    focus(): void;
+    blur(): void;
     setPointerCapture(pointerId?: number): void;
     releasePointerCapture(pointerId?: number): void;
     hasPointerCapture(pointerId?: number): boolean;
@@ -53,7 +54,22 @@ declare module "cppsh" {
     | ((el: ElementHandle) => void)
     | Signal<ElementHandle | null>
     | Signal<ElementHandle | undefined>
+    | { current: ElementHandle | null }
     | Signal<unknown>;
+
+  export interface KeyEvent {
+    key: string;
+    ctrl: boolean;
+    shift: boolean;
+    alt: boolean;
+    meta: boolean;
+    repeat: boolean;
+    target: ElementHandle;
+    currentTarget: ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
+  }
 
   export type CursorStyle =
     | "auto"
@@ -221,6 +237,8 @@ declare module "cppsh" {
     onHoverOut?: () => void;
     onFocus?: () => void;
     onBlur?: () => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
     onPointerDown?: (event: PointerEvent) => void;
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
@@ -307,6 +325,11 @@ declare module "cppsh" {
     estimatedViewportHeight?: number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
+    ref?: ElementRef;
     renderItem?: (item: () => T, index: () => number) => JSX.Element;
     children?: (item: () => T, index: () => number) => JSX.Element;
   }
@@ -331,6 +354,12 @@ declare module "cppsh/desktop" {
     shift: boolean;
     alt: boolean;
     meta: boolean;
+    repeat: boolean;
+    target: import("cppsh").ElementHandle;
+    currentTarget: import("cppsh").ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
   }
 
   export interface WindowProps {
@@ -340,10 +369,12 @@ declare module "cppsh/desktop" {
     height?: number;
     onClose?: () => void;
     onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
     onPointerDown?: (event: PointerEvent) => void;
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
     onContextMenu?: (event: ContextMenuEvent) => void;
+    ref?: import("cppsh").ElementRef;
     children?: (() => JSX.Element) | JSX.Children;
   }
 

@@ -55,6 +55,10 @@ void cppsh_view_attach_native_widget(
 void cppsh_view_update_native_props(CppshView* self,
                                     const std::unordered_map<std::string, NativeValue>& props);
 void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbacks callbacks);
+void cppsh_view_set_focus_callbacks(CppshView* self,
+                                    std::function<void(NodeId)> on_focus,
+                                    std::function<void(NodeId)> on_blur);
+void cppsh_view_grab_focus(CppshView* self);
 void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> on_resize);
 
 [[nodiscard]] NodeId cppsh_view_get_node_id(CppshView* self);
