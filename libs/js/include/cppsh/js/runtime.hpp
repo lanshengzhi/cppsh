@@ -23,6 +23,7 @@ inline constexpr char kBytecodeMagic[4] = {'Q', 'J', 'S', 'B'};
 struct JsEvalResult {
   bool ok = true;
   std::string error;
+  bool default_prevented = false;
 };
 
 struct BytecodeResult {
@@ -45,6 +46,31 @@ struct HttpResponse {
   std::unordered_map<std::string, std::string> headers;
   std::string body;
   std::string error;  // Non-empty on network/transport failure
+};
+
+struct WsConnectRequest {
+  std::string url;
+  std::string unix_socket_path;
+  std::vector<std::string> protocols;
+  std::unordered_map<std::string, std::string> headers;
+};
+
+struct WsFrame {
+  bool is_binary = false;
+  std::vector<uint8_t> data;
+};
+
+struct WsEvent {
+  enum class Kind : uint8_t { Open, Message, Error, Close };
+  Kind kind = Kind::Open;
+  uint64_t ws_id = 0;
+  bool is_binary = false;
+  std::vector<uint8_t> payload;
+  uint16_t close_code = 1005;
+  std::string close_reason;
+  bool was_clean = false;
+  std::string protocol;
+  std::string error;
 };
 
 struct StorageBackend {
@@ -71,6 +97,9 @@ struct JsHostServices {
   std::function<void(uint64_t promise_id, NotificationOptions options)> notify;
   std::function<void(uint64_t promise_id, WindowActionRequest req)> window_action;
   std::function<void(uint64_t promise_id, NativeAsyncResult result)> post_async_result;
+  std::function<void(uint64_t ws_id, WsConnectRequest req)> ws_connect;
+  std::function<void(uint64_t ws_id, WsFrame frame)> ws_send;
+  std::function<void(uint64_t ws_id, uint16_t code, std::string reason)> ws_close;
   StorageBackend storage;
 };
 
@@ -106,7 +135,10 @@ class JsRuntime {
   JsEvalResult dispatch_dismiss(NodeId node_id);
   JsEvalResult dispatch_close(NodeId node_id);
   JsEvalResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
-  JsEvalResult dispatch_key_down(NodeId node_id, const KeyEvent& key_event);
+  JsEvalResult dispatch_key_down(NodeId node_id,
+                                 const KeyEvent& key_event,
+                                 bool apply_input_default = true);
+  JsEvalResult dispatch_key_up(NodeId node_id, const KeyEvent& key_event);
   JsEvalResult dispatch_hover_in(NodeId node_id);
   JsEvalResult dispatch_hover_out(NodeId node_id);
   JsEvalResult dispatch_focus(NodeId node_id);
@@ -124,6 +156,7 @@ class JsRuntime {
   JsEvalResult settle_promise(uint64_t promise_id, const NativeAsyncResult& result);
   JsEvalResult settle_desktop_promise(uint64_t promise_id, const DesktopAsyncResult& result);
   JsEvalResult settle_fetch(uint64_t promise_id, const HttpResponse& response);
+  JsEvalResult dispatch_ws_event(const WsEvent& event);
 
   JsEvalResult drain_jobs();
   std::vector<Op> take_ops();
@@ -132,6 +165,7 @@ class JsRuntime {
   void set_log_sink(LogSink sink);
 
   [[nodiscard]] uint32_t allocated_node_count() const noexcept;
+  [[nodiscard]] NodeId focused_node() const noexcept;
 
  private:
   struct Impl;

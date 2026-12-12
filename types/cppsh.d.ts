@@ -42,8 +42,9 @@ declare module "cppsh" {
   };
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
-
   export interface ElementHandle {
+    focus(): void;
+    blur(): void;
     setPointerCapture(pointerId?: number): void;
     releasePointerCapture(pointerId?: number): void;
     hasPointerCapture(pointerId?: number): boolean;
@@ -53,7 +54,22 @@ declare module "cppsh" {
     | ((el: ElementHandle) => void)
     | Signal<ElementHandle | null>
     | Signal<ElementHandle | undefined>
+    | { current: ElementHandle | null }
     | Signal<unknown>;
+
+  export interface KeyEvent {
+    key: string;
+    ctrl: boolean;
+    shift: boolean;
+    alt: boolean;
+    meta: boolean;
+    repeat: boolean;
+    target: ElementHandle;
+    currentTarget: ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
+  }
 
   export type CursorStyle =
     | "auto"
@@ -228,6 +244,8 @@ declare module "cppsh" {
     onHoverOut?: () => void;
     onFocus?: () => void;
     onBlur?: () => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
     onPointerDown?: (event: PointerEvent) => void;
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
@@ -334,6 +352,11 @@ declare module "cppsh" {
     estimatedViewportHeight?: number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
+    ref?: ElementRef;
     renderItem?: (item: () => T, index: () => number) => JSX.Element;
     children?: (item: () => T, index: () => number) => JSX.Element;
   }
@@ -366,6 +389,12 @@ declare module "cppsh/desktop" {
     shift: boolean;
     alt: boolean;
     meta: boolean;
+    repeat: boolean;
+    target: import("cppsh").ElementHandle;
+    currentTarget: import("cppsh").ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
   }
 
   export type TitlebarStyle = "default" | "custom" | "hidden";
@@ -394,6 +423,7 @@ declare module "cppsh/desktop" {
     ref?: ElementRef;
     onClose?: () => void;
     onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
     onPointerDown?: (event: PointerEvent) => void;
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
@@ -471,6 +501,88 @@ declare function fetch(
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string }
 ): Promise<FetchResponse>;
+
+interface WebSocketOptions {
+  unixSocketPath?: string;
+  protocols?: string | string[];
+  headers?: Record<string, string>;
+}
+
+interface WebSocketEvent {
+  type: "open";
+  target: WebSocket;
+}
+
+interface WebSocketMessageEvent {
+  type: "message";
+  data: string | ArrayBuffer | Uint8Array;
+  target: WebSocket;
+}
+
+interface WebSocketErrorEvent {
+  type: "error";
+  message: string;
+  target: WebSocket;
+}
+
+interface WebSocketCloseEvent {
+  type: "close";
+  code: number;
+  reason: string;
+  wasClean: boolean;
+  target: WebSocket;
+}
+
+type WebSocketBinaryType = "arraybuffer" | "uint8array";
+
+interface WebSocketEventMap {
+  open: WebSocketEvent;
+  message: WebSocketMessageEvent;
+  error: WebSocketErrorEvent;
+  close: WebSocketCloseEvent;
+}
+
+declare class WebSocket {
+  static readonly CONNECTING: 0;
+  static readonly OPEN: 1;
+  static readonly CLOSING: 2;
+  static readonly CLOSED: 3;
+
+  readonly CONNECTING: 0;
+  readonly OPEN: 1;
+  readonly CLOSING: 2;
+  readonly CLOSED: 3;
+
+  readonly url: string;
+  readonly readyState: 0 | 1 | 2 | 3;
+  readonly protocol: string;
+  readonly extensions: string;
+  readonly bufferedAmount: number;
+  binaryType: WebSocketBinaryType;
+
+  onopen: ((event: WebSocketEvent) => void) | null;
+  onmessage: ((event: WebSocketMessageEvent) => void) | null;
+  onerror: ((event: WebSocketErrorEvent) => void) | null;
+  onclose: ((event: WebSocketCloseEvent) => void) | null;
+
+  constructor(
+    url: string,
+    protocolsOrOptions?: string | string[] | WebSocketOptions,
+    options?: WebSocketOptions
+  );
+
+  send(data: string | ArrayBuffer | ArrayBufferView): void;
+  close(code?: number, reason?: string): void;
+
+  addEventListener<K extends keyof WebSocketEventMap>(
+    type: K,
+    listener: (event: WebSocketEventMap[K]) => void
+  ): void;
+  removeEventListener<K extends keyof WebSocketEventMap>(
+    type: K,
+    listener: (event: WebSocketEventMap[K]) => void
+  ): void;
+}
 declare function setTimeout(fn: () => void, ms?: number): number;
 declare function clearTimeout(id: number): void;
 declare function setInterval(fn: () => void, ms?: number): number;

@@ -239,6 +239,7 @@ class Core {
   std::vector<NodeId> pending_destroys_;
 
   std::optional<std::string> pending_window_title_;
+  std::optional<NodeId> pending_focus_;
   std::vector<AnimOp> pending_anim_ops_;
   std::vector<OpSetPointerCapture> pending_pointer_captures_;
   uint64_t commit_counter_ = 0;

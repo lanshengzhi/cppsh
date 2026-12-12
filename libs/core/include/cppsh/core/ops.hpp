@@ -93,6 +93,7 @@ struct KeyEvent {
   bool shift = false;
   bool alt = false;
   bool meta = false;
+  bool repeat = false;
 };
 
 struct PointerEvent {
@@ -239,6 +240,9 @@ struct OpSetPointerCapture {
   bool captured = true;
 };
 
+struct OpSetFocus {
+  NodeId id = kInvalidNodeId;  // kInvalidNodeId => blur / clear focus
+};
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -258,6 +262,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetWindowTitle,
                         OpSetSlotOffset,
                         OpAnimation,
-                        OpSetPointerCapture>;
+                        OpSetPointerCapture,
+                        OpSetFocus>;
 
 }  // namespace cppsh

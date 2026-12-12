@@ -26,9 +26,16 @@ namespace cppsh {
 struct TurnResult {
   JsEvalResult js;
   MountBatch batch;
+  bool default_prevented = false;
 };
 
 using HttpTransport = std::function<HttpResponse(const HttpRequest&)>;
+
+struct WsTransport {
+  std::function<void(uint64_t ws_id, WsConnectRequest req)> connect;
+  std::function<void(uint64_t ws_id, WsFrame frame)> send;
+  std::function<void(uint64_t ws_id, uint16_t code, std::string reason)> close;
+};
 
 struct ClipboardBackend {
   std::function<void(std::string text, std::function<void(NativeAsyncResult)> done)> write_text;
@@ -43,6 +50,7 @@ class HeadlessEngine {
     std::shared_ptr<const NativeRegistry> registry;
     Size initial_viewport{480.0f, 640.0f};
     HttpTransport http_transport;
+    WsTransport ws_transport;
     DesktopServices desktop_services;
   };
 
@@ -61,6 +69,13 @@ class HeadlessEngine {
   TurnResult dispatch_close(NodeId node_id);
   TurnResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
   TurnResult dispatch_key_down(NodeId node_id, const KeyEvent& key_event);
+  TurnResult dispatch_key_down(const KeyEvent& key_event) {
+    return dispatch_key_down(kInvalidNodeId, key_event);
+  }
+  TurnResult dispatch_key_up(NodeId node_id, const KeyEvent& key_event);
+  TurnResult dispatch_key_up(const KeyEvent& key_event) {
+    return dispatch_key_up(kInvalidNodeId, key_event);
+  }
   TurnResult dispatch_hover_in(NodeId node_id);
   TurnResult dispatch_hover_out(NodeId node_id);
   TurnResult dispatch_focus(NodeId node_id);
@@ -78,6 +93,7 @@ class HeadlessEngine {
 
   // Advances virtual clock by `ms` milliseconds and fires all due timers in order.
   TurnResult advance_time(uint64_t ms);
+  TurnResult dispatch_ws_event(const WsEvent& event);
 
   [[nodiscard]] Core& core() noexcept { return core_; }
   [[nodiscard]] const Core& core() const noexcept { return core_; }
@@ -85,6 +101,9 @@ class HeadlessEngine {
   [[nodiscard]] const std::string& clipboard_text() const noexcept { return clipboard_text_; }
   [[nodiscard]] const std::optional<ClipboardImage>& clipboard_image() const noexcept {
     return clipboard_image_;
+  }
+  [[nodiscard]] NodeId focused_node() const noexcept {
+    return js_ ? js_->focused_node() : kInvalidNodeId;
   }
 
  private:
@@ -100,6 +119,7 @@ class HeadlessEngine {
   Core core_;
   std::shared_ptr<const NativeRegistry> registry_;
   HttpTransport http_transport_;
+  WsTransport ws_transport_;
   DesktopServices desktop_services_;
   EnvState env_{};
   std::string clipboard_text_;
@@ -150,6 +170,13 @@ class Engine {
   void dispatch_close(NodeId node_id);
   void dispatch_native_event(NodeId node_id, NativeValue payload);
   void dispatch_key_down(NodeId node_id, KeyEvent key_event);
+  void dispatch_key_down(KeyEvent key_event) {
+    dispatch_key_down(kInvalidNodeId, std::move(key_event));
+  }
+  void dispatch_key_up(NodeId node_id, KeyEvent key_event);
+  void dispatch_key_up(KeyEvent key_event) {
+    dispatch_key_up(kInvalidNodeId, std::move(key_event));
+  }
   void dispatch_hover_in(NodeId node_id);
   void dispatch_hover_out(NodeId node_id);
   void dispatch_focus(NodeId node_id);
@@ -210,6 +237,10 @@ class Engine {
     NodeId node_id = kInvalidNodeId;
     KeyEvent key_event;
   };
+  struct CmdKeyUp {
+    NodeId node_id = kInvalidNodeId;
+    KeyEvent key_event;
+  };
   struct CmdHoverIn {
     NodeId node_id = kInvalidNodeId;
   };
@@ -267,6 +298,10 @@ class Engine {
     uint64_t promise_id = 0;
     HttpResponse response;
   };
+  struct CmdWsEvent {
+    uint64_t generation = 0;
+    WsEvent event;
+  };
   struct CmdStop {};
 
   using Command = std::variant<CmdLoad,
@@ -278,6 +313,7 @@ class Engine {
                                CmdClose,
                                CmdNativeEvent,
                                CmdKeyDown,
+                               CmdKeyUp,
                                CmdHoverIn,
                                CmdHoverOut,
                                CmdFocus,
@@ -293,6 +329,7 @@ class Engine {
                                CmdSettlePromise,
                                CmdSettleDesktopPromise,
                                CmdSettleFetch,
+                               CmdWsEvent,
                                CmdStop>;
 
   struct SharedInbox {

@@ -46,13 +46,73 @@ std::optional<std::string> read_text_file(const std::string& path) {
 
 KeyEvent make_key_event(guint keyval, GdkModifierType state) {
   KeyEvent ev;
-  const char* name = gdk_keyval_name(keyval);
-  ev.key = name ? name : "";
   ev.ctrl = (state & GDK_CONTROL_MASK) != 0;
   ev.shift = (state & GDK_SHIFT_MASK) != 0;
   ev.alt = (state & GDK_ALT_MASK) != 0;
   ev.meta = (state & GDK_SUPER_MASK) != 0;
+
+  switch (keyval) {
+    case GDK_KEY_Return:
+    case GDK_KEY_KP_Enter:
+      ev.key = "Enter";
+      return ev;
+    case GDK_KEY_ISO_Left_Tab:
+      ev.key = "Tab";
+      ev.shift = true;
+      return ev;
+    case GDK_KEY_Tab:
+      ev.key = "Tab";
+      return ev;
+    case GDK_KEY_Escape:
+      ev.key = "Escape";
+      return ev;
+    case GDK_KEY_BackSpace:
+      ev.key = "Backspace";
+      return ev;
+    case GDK_KEY_Up:
+      ev.key = "ArrowUp";
+      return ev;
+    case GDK_KEY_Down:
+      ev.key = "ArrowDown";
+      return ev;
+    case GDK_KEY_Left:
+      ev.key = "ArrowLeft";
+      return ev;
+    case GDK_KEY_Right:
+      ev.key = "ArrowRight";
+      return ev;
+    case GDK_KEY_space:
+      ev.key = " ";
+      return ev;
+    default:
+      break;
+  }
+
+  gunichar uc = gdk_keyval_to_unicode(keyval);
+  if (uc >= 0x20 && uc != 0x7F) {
+    char buf[8];
+    int len = g_unichar_to_utf8(uc, buf);
+    if (len > 0) {
+      ev.key.assign(buf, static_cast<size_t>(len));
+      return ev;
+    }
+  }
+
+  const char* name = gdk_keyval_name(keyval);
+  ev.key = name ? name : "";
   return ev;
+}
+
+NodeId find_focused_view_id(GtkWindow* win, NodeId fallback) {
+  if (!win) return fallback;
+  GtkWidget* cur = gtk_window_get_focus(win);
+  while (cur != nullptr) {
+    if (CPPSH_IS_VIEW(cur)) {
+      return cppsh_view_get_node_id(CPPSH_VIEW(cur));
+    }
+    cur = gtk_widget_get_parent(cur);
+  }
+  return fallback;
 }
 
 ColorScheme detect_color_scheme() {
@@ -95,6 +155,7 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   guint reload_debounce_id = 0;
 
   NodeId primary_window_node = kInvalidNodeId;
+  bool syncing_focus = false;
   NodeId captured_pointer_node = kInvalidNodeId;
   int32_t captured_pointer_id = 1;
   bool pending_pointer_press = false;
@@ -395,19 +456,43 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
           static_cast<GConnectFlags>(0));
 
       GtkEventController* kctrl = gtk_event_controller_key_new();
+      gtk_event_controller_set_propagation_phase(kctrl, GTK_PHASE_CAPTURE);
       g_signal_connect_data(
           kctrl,
           "key-pressed",
-          G_CALLBACK(+[](GtkEventControllerKey*,
+          G_CALLBACK(+[](GtkEventControllerKey* ctrl,
                          guint keyval,
                          guint,
                          GdkModifierType st,
                          gpointer data) -> gboolean {
             auto* b = static_cast<WeakBox*>(data);
             if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
-              s->engine->dispatch_key_down(b->id, make_key_event(keyval, st));
+              GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(ctrl));
+              NodeId target = find_focused_view_id(GTK_IS_WINDOW(w) ? GTK_WINDOW(w) : nullptr, b->id);
+              s->engine->dispatch_key_down(target, make_key_event(keyval, st));
+              if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
+                return TRUE;
+              }
             }
             return FALSE;
+          }),
+          new WeakBox{weak_self, id},
+          &State::delete_weak_box,
+          static_cast<GConnectFlags>(0));
+      g_signal_connect_data(
+          kctrl,
+          "key-released",
+          G_CALLBACK(+[](GtkEventControllerKey* ctrl,
+                         guint keyval,
+                         guint,
+                         GdkModifierType st,
+                         gpointer data) {
+            auto* b = static_cast<WeakBox*>(data);
+            if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
+              GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(ctrl));
+              NodeId target = find_focused_view_id(GTK_IS_WINDOW(w) ? GTK_WINDOW(w) : nullptr, b->id);
+              s->engine->dispatch_key_up(target, make_key_event(keyval, st));
+            }
           }),
           new WeakBox{weak_self, id},
           &State::delete_weak_box,
@@ -450,6 +535,20 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     for (const auto& item : batch.items) {
       if (const auto* create = std::get_if<MountCreateView>(&item)) {
         CppshView* v = cppsh_view_new(create->id, create->kind);
+        cppsh_view_set_focus_callbacks(
+            v,
+            [weak_self](NodeId nid) {
+              if (auto s = weak_self.lock();
+                  s && s->alive.load() && !s->syncing_focus && s->engine) {
+                s->engine->dispatch_focus(nid);
+              }
+            },
+            [weak_self](NodeId nid) {
+              if (auto s = weak_self.lock();
+                  s && s->alive.load() && !s->syncing_focus && s->engine) {
+                s->engine->dispatch_blur(nid);
+              }
+            });
         GtkWidget* w = GTK_WIDGET(v);
         g_object_ref_sink(w);
         views[create->id] = w;
@@ -666,6 +765,18 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         }
       } else if (const auto* aop = std::get_if<MountAnimOp>(&item)) {
         animator.apply(aop->anim);
+      } else if (const auto* foc = std::get_if<MountSetFocus>(&item)) {
+        syncing_focus = true;
+        if (foc->id == kInvalidNodeId) {
+          if (root_view) {
+            if (GtkRoot* root = gtk_widget_get_root(GTK_WIDGET(root_view))) {
+              gtk_root_set_focus(root, nullptr);
+            }
+          }
+        } else if (auto it = views.find(foc->id); it != views.end()) {
+          cppsh_view_grab_focus(CPPSH_VIEW(it->second));
+        }
+        syncing_focus = false;
       } else if (const auto* cap = std::get_if<MountSetPointerCapture>(&item)) {
         if (cap->captured) {
           if (views.contains(cap->id)) {
@@ -858,19 +969,32 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     auto s = box ? box->state.lock() : nullptr;
     if (!s || !s->alive.load()) return FALSE;
 
-    if ((mods & GDK_CONTROL_MASK) && (keyval == GDK_KEY_r || keyval == GDK_KEY_R)) {
+    if ((mods & GDK_CONTROL_MASK) && (keyval == GDK_KEY_r || keyval == GDK_KEY_R) &&
+        !s->options.watch_path.empty()) {
       s->trigger_reload_from_disk();
       return TRUE;
     }
-    if (keyval == GDK_KEY_Escape && !s->active_overlays.empty()) {
-      NodeId top_overlay = s->active_overlays.back();
-      if (s->engine) s->engine->dispatch_dismiss(top_overlay);
+    if (s->engine) {
+      s->engine->dispatch_key_down(kInvalidNodeId, make_key_event(keyval, mods));
+    }
+    if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
       return TRUE;
     }
-    if (s->primary_window_node != kInvalidNodeId && s->engine) {
-      s->engine->dispatch_key_down(s->primary_window_node, make_key_event(keyval, mods));
+    if (keyval == GDK_KEY_Escape && !s->active_overlays.empty()) {
+      return TRUE;
     }
     return FALSE;
+  }
+
+  static void on_surface_key_released(GtkEventControllerKey*,
+                                      guint keyval,
+                                      guint,
+                                      GdkModifierType mods,
+                                      gpointer user_data) {
+    auto* box = static_cast<WeakBox*>(user_data);
+    auto s = box ? box->state.lock() : nullptr;
+    if (!s || !s->alive.load() || !s->engine) return;
+    s->engine->dispatch_key_up(kInvalidNodeId, make_key_event(keyval, mods));
   }
 };
 
@@ -923,9 +1047,16 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
 
   // Safe key controller (weak_ptr + removed cleanly in shutdown)
   GtkEventController* key_ctrl = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);
   g_signal_connect_data(key_ctrl,
                         "key-pressed",
                         G_CALLBACK(&State::on_surface_key_pressed),
+                        new State::WeakBox{weak_state, kInvalidNodeId},
+                        &State::delete_weak_box,
+                        static_cast<GConnectFlags>(0));
+  g_signal_connect_data(key_ctrl,
+                        "key-released",
+                        G_CALLBACK(&State::on_surface_key_released),
                         new State::WeakBox{weak_state, kInvalidNodeId},
                         &State::delete_weak_box,
                         static_cast<GConnectFlags>(0));

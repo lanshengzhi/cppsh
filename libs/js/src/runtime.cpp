@@ -16,6 +16,313 @@ void JsRuntime::Impl::gc_root_mark(JSRuntime* rt, JSValueConst /*val*/, JS_MarkF
 
 void JsRuntime::Impl::node_finalizer(JSRuntime* /*rt*/, JSValue /*val*/) {}
 
+JSValue JsRuntime::Impl::js_node_focus(JSContext* ctx,
+                                       JSValueConst this_val,
+                                       int /*argc*/,
+                                       JSValueConst* /*argv*/) {
+  auto* self = from_ctx(ctx);
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id)) {
+    return JS_UNDEFINED;
+  }
+  self->set_focus_internal(id, /*emit_op=*/true, /*report_errors=*/true);
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_node_blur(JSContext* ctx,
+                                      JSValueConst this_val,
+                                      int /*argc*/,
+                                      JSValueConst* /*argv*/) {
+  auto* self = from_ctx(ctx);
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || self->focused_node != id) {
+    return JS_UNDEFINED;
+  }
+  self->set_focus_internal(kInvalidNodeId, /*emit_op=*/true, /*report_errors=*/true);
+  return JS_UNDEFINED;
+}
+
+JsEvalResult JsRuntime::Impl::set_focus_internal(NodeId target_id,
+                                                 bool emit_op,
+                                                 bool report_errors) {
+  if (target_id != kInvalidNodeId && !has_node_tag(target_id)) {
+    return JsEvalResult{true, {}, false};
+  }
+  if (target_id == focused_node) {
+    return JsEvalResult{true, {}, false};
+  }
+
+  NodeId prev = focused_node;
+  focused_node = target_id;
+  if (emit_op) {
+    ops.push_back(OpSetFocus{target_id});
+  }
+
+  JsEvalResult out{true, {}, false};
+
+  auto invoke = [&](const std::unordered_map<NodeId, uint32_t>& map, NodeId nid) -> bool {
+    auto it = map.find(nid);
+    if (it == map.end()) return true;
+    JSValueConst fn = get_retained(it->second);
+    if (!JS_IsFunction(ctx, fn)) return true;
+    JSValue fn_dup = JS_DupValue(ctx, fn);
+    JSValue res = JS_UNDEFINED;
+    graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 0, nullptr); });
+    JS_FreeValue(ctx, fn_dup);
+    if (JS_IsException(res)) {
+      std::string err = format_js_exception(ctx);
+      if (report_errors) {
+        report_error(err);
+      } else {
+        out.ok = false;
+        out.error = std::move(err);
+      }
+      return false;
+    }
+    JS_FreeValue(ctx, res);
+    return true;
+  };
+
+  if (prev != kInvalidNodeId) {
+    if (!invoke(blur_handlers, prev) && !report_errors) {
+      return out;
+    }
+  }
+  if (target_id != kInvalidNodeId && focused_node == target_id) {
+    if (!invoke(focus_handlers, target_id) && !report_errors) {
+      return out;
+    }
+  }
+  return out;
+}
+
+bool JsRuntime::Impl::is_overlay_modal(NodeId id) const noexcept {
+  if (!has_node_tag(id) || get_node_tag(id) != Tag::Overlay) return false;
+  auto it = overlay_props.find(id);
+  return (it == overlay_props.end()) ? true : it->second.modal;
+}
+
+bool JsRuntime::Impl::is_attached_to_root(NodeId id) const noexcept {
+  NodeId cur = id;
+  for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
+    if (cur == kRootNodeId) return true;
+    cur = get_node_parent(cur);
+  }
+  return false;
+}
+
+bool JsRuntime::Impl::is_descendant_of(NodeId id, NodeId ancestor) const noexcept {
+  if (id == kInvalidNodeId || ancestor == kInvalidNodeId) return false;
+  NodeId cur = id;
+  for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
+    if (cur == ancestor) return true;
+    if (cur == kRootNodeId) break;
+    cur = get_node_parent(cur);
+  }
+  return false;
+}
+
+bool JsRuntime::Impl::is_tab_focusable(NodeId id) const noexcept {
+  if (!has_node_tag(id)) return false;
+  if (id < node_style_focusable.size() && node_style_focusable[id] != 0) {
+    return true;
+  }
+  Tag t = get_node_tag(id);
+  if (t == Tag::Input) {
+    auto it = input_props.find(id);
+    return (it == input_props.end()) ? true : it->second.editable;
+  }
+  if (t != Tag::Window && t != Tag::Overlay) {
+    if (auto it = event_masks.find(id); it != event_masks.end()) {
+      if (it->second.has(EventMask::kFocus) || it->second.has(EventMask::kBlur)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+void JsRuntime::Impl::collect_focusable_descendants(NodeId root_id, std::vector<NodeId>& out) const {
+  if (root_id == kInvalidNodeId || root_id >= node_children.size()) return;
+  for (NodeId child : node_children[root_id]) {
+    if (!is_node_alive(child)) continue;
+    if (is_tab_focusable(child)) {
+      out.push_back(child);
+    }
+    collect_focusable_descendants(child, out);
+  }
+}
+
+void JsRuntime::Impl::activate_modal_overlay(NodeId ov_id) {
+  for (const auto& entry : modal_overlays) {
+    if (entry.overlay_id == ov_id) return;
+  }
+
+  bool already_inside = (focused_node != kInvalidNodeId && is_descendant_of(focused_node, ov_id));
+  NodeId saved = focused_node;
+  if (already_inside) {
+    if (auto it = overlay_pre_open_focus.find(ov_id); it != overlay_pre_open_focus.end()) {
+      saved = it->second;
+    } else {
+      saved = kInvalidNodeId;
+    }
+  }
+  overlay_pre_open_focus.erase(ov_id);
+
+  if (already_inside) {
+    modal_overlays.push_back(ModalOverlayEntry{ov_id, saved, false});
+    return;
+  }
+
+  std::vector<NodeId> focusables;
+  collect_focusable_descendants(ov_id, focusables);
+  if (!focusables.empty()) {
+    modal_overlays.push_back(ModalOverlayEntry{ov_id, saved, false});
+    set_focus_internal(focusables.front(), /*emit_op=*/true, /*report_errors=*/true);
+  } else {
+    modal_overlays.push_back(ModalOverlayEntry{ov_id, saved, true});
+    set_focus_internal(ov_id, /*emit_op=*/true, /*report_errors=*/true);
+  }
+}
+
+void JsRuntime::Impl::deactivate_modal_overlay(NodeId ov_id) {
+  auto it = std::find_if(modal_overlays.begin(),
+                         modal_overlays.end(),
+                         [ov_id](const ModalOverlayEntry& e) { return e.overlay_id == ov_id; });
+  if (it == modal_overlays.end()) return;
+
+  bool was_top = (it + 1 == modal_overlays.end());
+  ModalOverlayEntry entry = *it;
+  size_t idx = static_cast<size_t>(it - modal_overlays.begin());
+  modal_overlays.erase(it);
+
+  if (!was_top) {
+    if (idx < modal_overlays.size() && modal_overlays[idx].saved_focus != kInvalidNodeId &&
+        is_descendant_of(modal_overlays[idx].saved_focus, ov_id)) {
+      modal_overlays[idx].saved_focus = entry.saved_focus;
+    }
+    return;
+  }
+
+  if (entry.saved_focus != kInvalidNodeId && has_node_tag(entry.saved_focus) &&
+      is_attached_to_root(entry.saved_focus) && !is_descendant_of(entry.saved_focus, ov_id)) {
+    set_focus_internal(entry.saved_focus, /*emit_op=*/true, /*report_errors=*/true);
+  } else if (!modal_overlays.empty()) {
+    NodeId lower_ov = modal_overlays.back().overlay_id;
+    std::vector<NodeId> focusables;
+    collect_focusable_descendants(lower_ov, focusables);
+    NodeId fallback = !focusables.empty() ? focusables.front() : lower_ov;
+    set_focus_internal(fallback, /*emit_op=*/true, /*report_errors=*/true);
+  } else {
+    set_focus_internal(kInvalidNodeId, /*emit_op=*/true, /*report_errors=*/true);
+  }
+}
+
+void JsRuntime::Impl::on_subtree_attached(NodeId child) {
+  if (!is_attached_to_root(child)) return;
+
+  // Activate any modal overlays inside this newly attached subtree.
+  std::vector<NodeId> stack;
+  stack.push_back(child);
+  while (!stack.empty()) {
+    NodeId cur = stack.back();
+    stack.pop_back();
+    if (!is_node_alive(cur)) continue;
+    if (is_overlay_modal(cur)) {
+      activate_modal_overlay(cur);
+    }
+    if (cur < node_children.size()) {
+      const auto& kids = node_children[cur];
+      for (size_t i = kids.size(); i-- > 0;) {
+        stack.push_back(kids[i]);
+      }
+    }
+  }
+
+  // If the top modal overlay only had provisional focus on itself, upgrade to first focusable child.
+  if (!modal_overlays.empty() && modal_overlays.back().provisional_focus) {
+    NodeId top_ov = modal_overlays.back().overlay_id;
+    if (child != top_ov && is_descendant_of(child, top_ov)) {
+      std::vector<NodeId> focusables;
+      collect_focusable_descendants(top_ov, focusables);
+      if (!focusables.empty()) {
+        modal_overlays.back().provisional_focus = false;
+        set_focus_internal(focusables.front(), /*emit_op=*/true, /*report_errors=*/true);
+      }
+    }
+  }
+}
+
+void JsRuntime::Impl::on_subtree_detached(NodeId child) {
+  if (modal_overlays.empty()) return;
+  // Deactivate from top of stack down so nested modals unwind cleanly.
+  std::vector<NodeId> to_deactivate;
+  for (size_t i = modal_overlays.size(); i-- > 0;) {
+    NodeId ov = modal_overlays[i].overlay_id;
+    if (ov == child || is_descendant_of(ov, child)) {
+      to_deactivate.push_back(ov);
+    }
+  }
+  for (NodeId ov : to_deactivate) {
+    deactivate_modal_overlay(ov);
+  }
+}
+
+void JsRuntime::Impl::check_provisional_modal_focus(NodeId id) {
+  if (modal_overlays.empty() || !modal_overlays.back().provisional_focus) return;
+  NodeId top_ov = modal_overlays.back().overlay_id;
+  if (id != top_ov && is_descendant_of(id, top_ov)) {
+    modal_overlays.back().provisional_focus = false;
+    set_focus_internal(id, /*emit_op=*/true, /*report_errors=*/true);
+  }
+}
+
+JsEvalResult JsRuntime::Impl::advance_tab_focus(NodeId target, bool backward, bool report_errors) {
+  NodeId scope_root = kInvalidNodeId;
+  if (!modal_overlays.empty()) {
+    scope_root = modal_overlays.back().overlay_id;
+  } else {
+    NodeId cur = target;
+    for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
+      if (has_node_tag(cur) && get_node_tag(cur) == Tag::Window) {
+        scope_root = cur;
+        break;
+      }
+      if (cur == kRootNodeId) break;
+      cur = get_node_parent(cur);
+    }
+    if (scope_root == kInvalidNodeId) {
+      scope_root = (primary_window_id != kInvalidNodeId && has_node_tag(primary_window_id))
+                       ? primary_window_id
+                       : kRootNodeId;
+    }
+  }
+
+  std::vector<NodeId> focusables;
+  collect_focusable_descendants(scope_root, focusables);
+  if (focusables.empty()) {
+    if (!modal_overlays.empty()) {
+      return set_focus_internal(scope_root, /*emit_op=*/true, report_errors);
+    }
+    return JsEvalResult{true, {}, false};
+  }
+
+  size_t next_idx = 0;
+  auto it = std::find(focusables.begin(), focusables.end(), focused_node);
+  if (it != focusables.end()) {
+    size_t idx = static_cast<size_t>(it - focusables.begin());
+    if (backward) {
+      next_idx = (idx == 0) ? (focusables.size() - 1) : (idx - 1);
+    } else {
+      next_idx = (idx + 1) % focusables.size();
+    }
+  } else {
+    next_idx = backward ? (focusables.size() - 1) : 0;
+  }
+
+  return set_focus_internal(focusables[next_idx], /*emit_op=*/true, report_errors);
+}
+
 JSValue JsRuntime::Impl::js_node_set_pointer_capture(JSContext* ctx,
                                                      JSValueConst this_val,
                                                      int argc,
@@ -362,6 +669,10 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
   JS_NewClass(rt, node_class_id, &node_def);
   JSValue node_proto = JS_NewObject(ctx);
   JS_DefinePropertyValueStr(
+      ctx, node_proto, "focus", JS_NewCFunction(ctx, &Impl::js_node_focus, "focus", 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx, node_proto, "blur", JS_NewCFunction(ctx, &Impl::js_node_blur, "blur", 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
       ctx,
       node_proto,
       "setPointerCapture",
@@ -451,11 +762,15 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
   JS_DefinePropertyValueStr(ctx, global, "console", console_obj, JS_PROP_C_W_E);
 
   init_web_globals(global);
+  init_websocket_global(global);
 
   JS_FreeValue(ctx, global);
 }
 
 JsRuntime::Impl::~Impl() {
+  modal_overlays.clear();
+  overlay_pre_open_focus.clear();
+  focused_node = kInvalidNodeId;
   if (mount_owner.has_value()) {
     graph.dispose_owner(*mount_owner);
     mount_owner.reset();
@@ -468,6 +783,7 @@ JsRuntime::Impl::~Impl() {
   context_defaults.clear();
   timers.clear();
   pending_promises.clear();
+  cleanup_websockets();
 
   for (auto& v : signal_values) {
     JS_FreeValue(ctx, v);
@@ -489,6 +805,7 @@ JsRuntime::Impl::~Impl() {
   close_handlers.clear();
   native_event_handlers.clear();
   key_down_handlers.clear();
+  key_up_handlers.clear();
   hover_in_handlers.clear();
   hover_out_handlers.clear();
   focus_handlers.clear();
@@ -684,15 +1001,40 @@ JsEvalResult JsRuntime::dispatch_hover_out(NodeId node_id) {
 }
 
 JsEvalResult JsRuntime::dispatch_focus(NodeId node_id) {
-  return dispatch_zero_arg_handler(
-      impl_->ctx, impl_->graph, impl_->focus_handlers, impl_->retained, node_id,
-      [this]() { return drain_jobs(); });
+  if (!impl_->modal_overlays.empty() && node_id != kInvalidNodeId) {
+    NodeId top_ov = impl_->modal_overlays.back().overlay_id;
+    if (!impl_->is_descendant_of(node_id, top_ov)) {
+      // Trap focus inside active modal overlay.
+      NodeId keep = (impl_->focused_node != kInvalidNodeId &&
+                     impl_->is_descendant_of(impl_->focused_node, top_ov))
+                        ? impl_->focused_node
+                        : kInvalidNodeId;
+      if (keep == kInvalidNodeId) {
+        std::vector<NodeId> focusables;
+        impl_->collect_focusable_descendants(top_ov, focusables);
+        keep = !focusables.empty() ? focusables.front() : top_ov;
+      }
+      if (keep == impl_->focused_node) {
+        impl_->ops.push_back(OpSetFocus{keep});
+        return drain_jobs();
+      }
+      auto res = impl_->set_focus_internal(keep, /*emit_op=*/true, /*report_errors=*/false);
+      if (!res.ok) return res;
+      return drain_jobs();
+    }
+  }
+  auto res = impl_->set_focus_internal(node_id, /*emit_op=*/false, /*report_errors=*/false);
+  if (!res.ok) return res;
+  return drain_jobs();
 }
 
 JsEvalResult JsRuntime::dispatch_blur(NodeId node_id) {
-  return dispatch_zero_arg_handler(
-      impl_->ctx, impl_->graph, impl_->blur_handlers, impl_->retained, node_id,
-      [this]() { return drain_jobs(); });
+  if (impl_->focused_node != node_id) {
+    return JsEvalResult{true, {}, false};
+  }
+  auto res = impl_->set_focus_internal(kInvalidNodeId, /*emit_op=*/false, /*report_errors=*/false);
+  if (!res.ok) return res;
+  return drain_jobs();
 }
 
 JsEvalResult JsRuntime::dispatch_change_text(NodeId node_id, std::string_view text) {
@@ -804,30 +1146,260 @@ JsEvalResult JsRuntime::dispatch_native_event(NodeId node_id, const NativeValue&
   return drain_jobs();
 }
 
-JsEvalResult JsRuntime::dispatch_key_down(NodeId node_id, const KeyEvent& key_event) {
-  auto it = impl_->key_down_handlers.find(node_id);
-  if (it == impl_->key_down_handlers.end()) return JsEvalResult{true, {}};
-  JSValueConst fn = impl_->get_retained(it->second);
-  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+namespace {
 
-  JSValue ev = JS_NewObject(impl_->ctx);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "key", JS_NewString(impl_->ctx, key_event.key.c_str()), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "ctrl", JS_NewBool(impl_->ctx, key_event.ctrl ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "shift", JS_NewBool(impl_->ctx, key_event.shift ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "alt", JS_NewBool(impl_->ctx, key_event.alt ? 1 : 0), JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      impl_->ctx, ev, "meta", JS_NewBool(impl_->ctx, key_event.meta ? 1 : 0), JS_PROP_C_W_E);
+bool is_printable_single_codepoint(std::string_view key) noexcept {
+  if (key.empty()) return false;
+  auto b0 = static_cast<unsigned char>(key[0]);
+  if (b0 < 0x80) {
+    return key.size() == 1 && b0 >= 0x20 && b0 != 0x7F;
+  }
+  size_t expected = 0;
+  if ((b0 & 0xE0) == 0xC0) expected = 2;
+  else if ((b0 & 0xF0) == 0xE0) expected = 3;
+  else if ((b0 & 0xF8) == 0xF0) expected = 4;
+  else return false;
+  if (key.size() != expected) return false;
+  for (size_t i = 1; i < expected; ++i) {
+    if ((static_cast<unsigned char>(key[i]) & 0xC0) != 0x80) return false;
+  }
+  return true;
+}
 
-  JSValue res = JS_UNDEFINED;
-  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
-  JS_FreeValue(impl_->ctx, ev);
-  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
-  JS_FreeValue(impl_->ctx, res);
-  return drain_jobs();
+void pop_last_utf8_codepoint(std::string& s) noexcept {
+  while (!s.empty()) {
+    auto b = static_cast<unsigned char>(s.back());
+    s.pop_back();
+    if ((b & 0xC0) != 0x80) break;
+  }
+}
+
+}  // namespace
+
+JsEvalResult JsRuntime::Impl::dispatch_key_event(NodeId node_id,
+                                                 const KeyEvent& key_event,
+                                                 bool is_down,
+                                                 bool apply_input_default,
+                                                 std::function<JsEvalResult()> drain_fn) {
+  NodeId target = node_id;
+  if (target == kInvalidNodeId) {
+    if (focused_node != kInvalidNodeId && has_node_tag(focused_node)) {
+      target = focused_node;
+    } else if (!modal_overlays.empty() && has_node_tag(modal_overlays.back().overlay_id)) {
+      target = modal_overlays.back().overlay_id;
+    } else if (primary_window_id != kInvalidNodeId && has_node_tag(primary_window_id)) {
+      target = primary_window_id;
+    } else {
+      target = kRootNodeId;
+    }
+  }
+
+  // Snapshot ancestor chain from target up to root (covering enclosing <Window>).
+  std::vector<NodeId> path;
+  {
+    NodeId cur = target;
+    while (cur != kInvalidNodeId && path.size() < 512) {
+      path.push_back(cur);
+      if (cur == kRootNodeId) break;
+      cur = get_node_parent(cur);
+    }
+  }
+
+  auto& handler_map = is_down ? key_down_handlers : key_up_handlers;
+
+  // State array [propagationStopped, defaultPrevented] avoids JS reference cycles & UAF.
+  JSValue state_arr = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, state_arr, 0, JS_FALSE);
+  JS_SetPropertyUint32(ctx, state_arr, 1, JS_FALSE);
+
+  JSValue target_js = wrap_node(target);
+  JSValue ev = JS_NewObject(ctx);
+  JS_DefinePropertyValueStr(
+      ctx, ev, "key", JS_NewStringLen(ctx, key_event.key.data(), key_event.key.size()), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "ctrl", JS_NewBool(ctx, key_event.ctrl ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "shift", JS_NewBool(ctx, key_event.shift ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "alt", JS_NewBool(ctx, key_event.alt ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "meta", JS_NewBool(ctx, key_event.meta ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "repeat", JS_NewBool(ctx, key_event.repeat ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "target", JS_DupValue(ctx, target_js), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "currentTarget", JS_DupValue(ctx, target_js), JS_PROP_C_W_E);
+
+  JSValue stop_fn = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        JS_SetPropertyUint32(c, d[0], 0, JS_TRUE);
+        return JS_UNDEFINED;
+      },
+      0,
+      0,
+      1,
+      &state_arr);
+  JSValue prevent_fn = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        JS_SetPropertyUint32(c, d[0], 1, JS_TRUE);
+        return JS_UNDEFINED;
+      },
+      0,
+      0,
+      1,
+      &state_arr);
+  JSValue dp_getter = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        return JS_GetPropertyUint32(c, d[0], 1);
+      },
+      0,
+      0,
+      1,
+      &state_arr);
+
+  JS_DefinePropertyValueStr(ctx, ev, "stopPropagation", stop_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "preventDefault", prevent_fn, JS_PROP_C_W_E);
+  JSAtom dp_atom = JS_NewAtom(ctx, "defaultPrevented");
+  JS_DefinePropertyGetSet(
+      ctx, ev, dp_atom, dp_getter, JS_UNDEFINED, JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+  JS_FreeAtom(ctx, dp_atom);
+
+  JSAtom cur_target_atom = JS_NewAtom(ctx, "currentTarget");
+  JsEvalResult out{true, {}, false};
+
+  for (NodeId cur : path) {
+    auto it = handler_map.find(cur);
+    if (it == handler_map.end()) continue;
+    uint32_t h = it->second;
+    JSValueConst fn = get_retained(h);
+    if (!JS_IsFunction(ctx, fn)) continue;
+
+    JSValue fn_dup = JS_DupValue(ctx, fn);
+    JSValue cur_js = (cur == target) ? JS_DupValue(ctx, target_js) : wrap_node(cur);
+    JS_SetProperty(ctx, ev, cur_target_atom, cur_js);
+
+    JSValue res = JS_UNDEFINED;
+    graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &ev); });
+    JS_FreeValue(ctx, fn_dup);
+
+    if (JS_IsException(res)) {
+      out.ok = false;
+      out.error = format_js_exception(ctx);
+      break;
+    }
+    JS_FreeValue(ctx, res);
+
+    JSValue stopped_v = JS_GetPropertyUint32(ctx, state_arr, 0);
+    bool stopped = JS_ToBool(ctx, stopped_v) > 0;
+    JS_FreeValue(ctx, stopped_v);
+    if (stopped) break;
+  }
+
+  JSValue dp_v = JS_GetPropertyUint32(ctx, state_arr, 1);
+  bool default_prevented = JS_ToBool(ctx, dp_v) > 0;
+  JS_FreeValue(ctx, dp_v);
+  out.default_prevented = default_prevented;
+
+  JS_FreeAtom(ctx, cur_target_atom);
+  JS_FreeValue(ctx, target_js);
+  JS_FreeValue(ctx, ev);
+  JS_FreeValue(ctx, state_arr);
+
+  if (!out.ok) return out;
+
+  // Default actions when not prevented
+  if (is_down && !default_prevented) {
+    if (key_event.key == "Tab" || key_event.key == "ISO_Left_Tab") {
+      bool backward = key_event.shift || key_event.key == "ISO_Left_Tab";
+      auto tab_res = advance_tab_focus(target, backward, /*report_errors=*/false);
+      if (!tab_res.ok) return tab_res;
+    } else if (key_event.key == "Escape" && !modal_overlays.empty()) {
+      NodeId top_ov = modal_overlays.back().overlay_id;
+      if (auto dit = dismiss_handlers.find(top_ov); dit != dismiss_handlers.end()) {
+        JSValueConst fn = get_retained(dit->second);
+        if (JS_IsFunction(ctx, fn)) {
+          JSValue fn_dup = JS_DupValue(ctx, fn);
+          JSValue res = JS_UNDEFINED;
+          graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 0, nullptr); });
+          JS_FreeValue(ctx, fn_dup);
+          if (JS_IsException(res)) {
+            out.ok = false;
+            out.error = format_js_exception(ctx);
+            return out;
+          }
+          JS_FreeValue(ctx, res);
+        }
+      }
+    } else if (apply_input_default && has_node_tag(target) && get_node_tag(target) == Tag::Input) {
+      auto& ip = input_props[target];
+      if (ip.editable) {
+        if ((key_event.key == "Enter" || key_event.key == "Return") && !key_event.ctrl &&
+            !key_event.shift && !key_event.alt && !key_event.meta) {
+          if (auto sit = submit_handlers.find(target); sit != submit_handlers.end()) {
+            JSValueConst fn = get_retained(sit->second);
+            if (JS_IsFunction(ctx, fn)) {
+              JSValue fn_dup = JS_DupValue(ctx, fn);
+              JSValue arg = JS_NewStringLen(ctx, ip.value.data(), ip.value.size());
+              JSValue res = JS_UNDEFINED;
+              graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &arg); });
+              JS_FreeValue(ctx, arg);
+              JS_FreeValue(ctx, fn_dup);
+              if (JS_IsException(res)) {
+                out.ok = false;
+                out.error = format_js_exception(ctx);
+                return out;
+              }
+              JS_FreeValue(ctx, res);
+            }
+          }
+        } else if (!key_event.ctrl && !key_event.alt && !key_event.meta) {
+          bool text_changed = false;
+          if ((key_event.key == "Backspace" || key_event.key == "BackSpace") && !ip.value.empty()) {
+            pop_last_utf8_codepoint(ip.value);
+            text_changed = true;
+          } else if (is_printable_single_codepoint(key_event.key)) {
+            ip.value += key_event.key;
+            text_changed = true;
+          }
+          if (text_changed) {
+            ops.push_back(OpSetInputProps{target, ip});
+            if (auto cit = change_text_handlers.find(target); cit != change_text_handlers.end()) {
+              JSValueConst fn = get_retained(cit->second);
+              if (JS_IsFunction(ctx, fn)) {
+                JSValue fn_dup = JS_DupValue(ctx, fn);
+                JSValue arg = JS_NewStringLen(ctx, ip.value.data(), ip.value.size());
+                JSValue res = JS_UNDEFINED;
+                graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &arg); });
+                JS_FreeValue(ctx, arg);
+                JS_FreeValue(ctx, fn_dup);
+                if (JS_IsException(res)) {
+                  out.ok = false;
+                  out.error = format_js_exception(ctx);
+                  return out;
+                }
+                JS_FreeValue(ctx, res);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  JsEvalResult drained = drain_fn();
+  if (!drained.ok) return drained;
+  return out;
+}
+
+JsEvalResult JsRuntime::dispatch_key_down(NodeId node_id,
+                                          const KeyEvent& key_event,
+                                          bool apply_input_default) {
+  return impl_->dispatch_key_event(
+      node_id, key_event, /*is_down=*/true, apply_input_default, [this]() { return drain_jobs(); });
+}
+
+JsEvalResult JsRuntime::dispatch_key_up(NodeId node_id, const KeyEvent& key_event) {
+  return impl_->dispatch_key_event(
+      node_id, key_event, /*is_down=*/false, /*apply_input_default=*/false, [this]() {
+        return drain_jobs();
+      });
 }
 
 JsEvalResult JsRuntime::dispatch_pointer_down(NodeId node_id, const PointerEvent& event) {
@@ -1096,6 +1668,12 @@ JsEvalResult JsRuntime::settle_fetch(uint64_t promise_id, const HttpResponse& re
   return drain_jobs();
 }
 
+JsEvalResult JsRuntime::dispatch_ws_event(const WsEvent& event) {
+  auto res = impl_->dispatch_ws_event_internal(event);
+  if (!res.ok) return res;
+  return drain_jobs();
+}
+
 JsEvalResult JsRuntime::drain_jobs() {
   JSContext* job_ctx = nullptr;
   for (;;) {
@@ -1126,6 +1704,10 @@ void JsRuntime::set_log_sink(LogSink sink) {
 
 uint32_t JsRuntime::allocated_node_count() const noexcept {
   return impl_->total_allocated_nodes;
+}
+
+NodeId JsRuntime::focused_node() const noexcept {
+  return impl_->focused_node;
 }
 
 }  // namespace cppsh

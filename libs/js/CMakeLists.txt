@@ -8,6 +8,7 @@ add_library(cppsh_js STATIC
   src/runtime.cpp
   src/web_api.cpp
   src/web_globals.cpp
+  src/websocket.cpp
 )
 
 add_library(cppsh::js ALIAS cppsh_js)

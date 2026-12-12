@@ -130,6 +130,9 @@ struct CppshViewData {
   GtkEventController* motion_ctrl = nullptr;
   GtkEventController* focus_ctrl = nullptr;
   GtkDropTarget* drop_target = nullptr;
+  bool has_direct_focus = false;
+  std::function<void(cppsh::NodeId)> surface_on_focus;
+  std::function<void(cppsh::NodeId)> surface_on_blur;
   std::optional<std::string> cursor_override;
   std::function<void(cppsh::Size)> on_resize;
   int last_alloc_w = -1;
@@ -802,6 +805,9 @@ static void on_click_released(GtkGestureClick* gesture,
   int w = gtk_widget_get_width(GTK_WIDGET(self));
   int h = gtk_widget_get_height(GTK_WIDGET(self));
   if (x >= 0.0 && y >= 0.0 && x <= static_cast<double>(w) && y <= static_cast<double>(h)) {
+    if (gtk_widget_get_focusable(GTK_WIDGET(self))) {
+      gtk_widget_grab_focus(GTK_WIDGET(self));
+    }
     gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
     self->data->callbacks.on_press(self->data->node_id);
   }
@@ -824,19 +830,55 @@ static void on_motion_leave(GtkEventControllerMotion*, gpointer user_data) {
   }
 }
 
-static void on_focus_enter(GtkEventControllerFocus*, gpointer user_data) {
+static void on_focus_enter(GtkEventControllerFocus* ctrl, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
-  if (!self->data) return;
-  if (self->data->event_mask.has(cppsh::EventMask::kFocus) && self->data->callbacks.on_focus) {
-    self->data->callbacks.on_focus(self->data->node_id);
+  auto* d = self->data;
+  if (!d) return;
+  bool is_direct = (d->kind == cppsh::ViewKind::Input)
+                       ? (d->input_widget && gtk_widget_has_focus(d->input_widget))
+                       : (gtk_event_controller_focus_is_focus(ctrl) != FALSE);
+  if (!is_direct) return;
+  d->has_direct_focus = true;
+  if (d->surface_on_focus) {
+    d->surface_on_focus(d->node_id);
+  } else if (d->event_mask.has(cppsh::EventMask::kFocus) && d->callbacks.on_focus) {
+    d->callbacks.on_focus(d->node_id);
   }
 }
 
 static void on_focus_leave(GtkEventControllerFocus*, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
-  if (!self->data) return;
-  if (self->data->event_mask.has(cppsh::EventMask::kBlur) && self->data->callbacks.on_blur) {
-    self->data->callbacks.on_blur(self->data->node_id);
+  auto* d = self->data;
+  if (!d || !d->has_direct_focus) return;
+  d->has_direct_focus = false;
+  if (d->surface_on_blur) {
+    d->surface_on_blur(d->node_id);
+  } else if (d->event_mask.has(cppsh::EventMask::kBlur) && d->callbacks.on_blur) {
+    d->callbacks.on_blur(d->node_id);
+  }
+}
+
+static void sync_focus_controller(CppshView* self) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  bool wants_focus = d->style.focusable || d->kind == cppsh::ViewKind::Input ||
+                     d->event_mask.has(cppsh::EventMask::kFocus) ||
+                     d->event_mask.has(cppsh::EventMask::kBlur);
+  if (d->kind != cppsh::ViewKind::Input) {
+    gtk_widget_set_focusable(GTK_WIDGET(self), wants_focus ? TRUE : FALSE);
+  }
+  if (wants_focus) {
+    if (!d->focus_ctrl) {
+      GtkEventController* fctrl = gtk_event_controller_focus_new();
+      g_signal_connect(fctrl, "enter", G_CALLBACK(on_focus_enter), self);
+      g_signal_connect(fctrl, "leave", G_CALLBACK(on_focus_leave), self);
+      gtk_widget_add_controller(GTK_WIDGET(self), fctrl);
+      d->focus_ctrl = fctrl;
+    }
+  } else if (d->focus_ctrl) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), d->focus_ctrl);
+    d->focus_ctrl = nullptr;
+    d->has_direct_focus = false;
   }
 }
 
@@ -1048,6 +1090,7 @@ CppshView* cppsh_view_new(NodeId id, ViewKind kind) {
     g_signal_connect(entry, "changed", G_CALLBACK(on_input_changed), self);
     g_signal_connect(entry, "activate", G_CALLBACK(on_input_activate), self);
     self->data->input_widget = entry;
+    sync_focus_controller(self);
   } else if (kind == ViewKind::Overlay) {
     GtkGesture* gesture = gtk_gesture_click_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_PRIMARY);
@@ -1080,9 +1123,7 @@ void cppsh_view_set_style(CppshView* self, ViewStyle style) {
         GTK_WIDGET(self),
         style.overflow == Overflow::Hidden ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
   }
-  if (style.focusable) {
-    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
-  }
+  sync_focus_controller(self);
   cppsh_view_sync_cursor(self);
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
@@ -1281,20 +1322,7 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
   }
 
   // Focus controller
-  bool wants_focus = mask.has(EventMask::kFocus) || mask.has(EventMask::kBlur);
-  if (wants_focus) {
-    gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
-    if (!d->focus_ctrl) {
-      GtkEventController* fctrl = gtk_event_controller_focus_new();
-      g_signal_connect(fctrl, "enter", G_CALLBACK(on_focus_enter), self);
-      g_signal_connect(fctrl, "leave", G_CALLBACK(on_focus_leave), self);
-      gtk_widget_add_controller(GTK_WIDGET(self), fctrl);
-      d->focus_ctrl = fctrl;
-    }
-  } else if (!wants_focus && d->focus_ctrl) {
-    gtk_widget_remove_controller(GTK_WIDGET(self), d->focus_ctrl);
-    d->focus_ctrl = nullptr;
-  }
+  sync_focus_controller(self);
 
   // OS File / URI drop target
   if (mask.has(EventMask::kFileDrop)) {
@@ -1310,6 +1338,25 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
     gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->drop_target));
     d->drop_target = nullptr;
   }
+}
+
+void cppsh_view_set_focus_callbacks(CppshView* self,
+                                    std::function<void(NodeId)> on_focus,
+                                    std::function<void(NodeId)> on_blur) {
+  if (!self || !self->data) return;
+  self->data->surface_on_focus = std::move(on_focus);
+  self->data->surface_on_blur = std::move(on_blur);
+}
+
+void cppsh_view_grab_focus(CppshView* self) {
+  if (!self || !self->data) return;
+  GtkWidget* target = (self->data->kind == ViewKind::Input && self->data->input_widget)
+                          ? self->data->input_widget
+                          : GTK_WIDGET(self);
+  if (!gtk_widget_get_focusable(target)) {
+    gtk_widget_set_focusable(target, TRUE);
+  }
+  gtk_widget_grab_focus(target);
 }
 
 void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> on_resize) {

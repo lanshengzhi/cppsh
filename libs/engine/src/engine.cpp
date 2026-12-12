@@ -1,5 +1,6 @@
 #include "cppsh/engine/engine.hpp"
 #include "http_curl.hpp"
+#include "ws_curl.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -183,12 +184,13 @@ class HttpWorkerPool {
 // ==================== HeadlessEngine ====================\n
 
 HeadlessEngine::HeadlessEngine(std::shared_ptr<TextEngine> text_engine, Size initial_viewport)
-    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr, {}}) {}
+    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr, {}, {}}) {}
 
 HeadlessEngine::HeadlessEngine(Options options)
     : core_(std::move(options.text_engine)),
       registry_(std::move(options.registry)),
       http_transport_(std::move(options.http_transport)),
+      ws_transport_(std::move(options.ws_transport)),
       desktop_services_(std::move(options.desktop_services)) {
   env_.window_size = options.initial_viewport;
   core_.set_viewport(options.initial_viewport);
@@ -318,6 +320,15 @@ JsHostServices HeadlessEngine::make_services() {
       js_->settle_promise(pid, res);
     }
   };
+  svc.ws_connect = [this](uint64_t ws_id, WsConnectRequest req) {
+    if (ws_transport_.connect) ws_transport_.connect(ws_id, std::move(req));
+  };
+  svc.ws_send = [this](uint64_t ws_id, WsFrame frame) {
+    if (ws_transport_.send) ws_transport_.send(ws_id, std::move(frame));
+  };
+  svc.ws_close = [this](uint64_t ws_id, uint16_t code, std::string reason) {
+    if (ws_transport_.close) ws_transport_.close(ws_id, code, std::move(reason));
+  };
   svc.storage.get = [this](std::string_view k) -> std::optional<std::string> {
     auto it = storage_.find(std::string(k));
     if (it == storage_.end()) return std::nullopt;
@@ -431,7 +442,18 @@ TurnResult HeadlessEngine::dispatch_native_event(NodeId node_id, const NativeVal
 
 TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key_event) {
   TurnResult res;
-  res.js = js_->dispatch_key_down(node_id, key_event);
+  res.js = js_->dispatch_key_down(node_id, key_event, /*apply_input_default=*/true);
+  res.default_prevented = res.js.default_prevented;
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_key_up(NodeId node_id, const KeyEvent& key_event) {
+  TurnResult res;
+  res.js = js_->dispatch_key_up(node_id, key_event);
+  res.default_prevented = res.js.default_prevented;
   auto ops = js_->take_ops();
   core_.apply(ops);
   res.batch = core_.commit();
@@ -595,6 +617,15 @@ TurnResult HeadlessEngine::advance_time(uint64_t ms) {
   return res;
 }
 
+TurnResult HeadlessEngine::dispatch_ws_event(const WsEvent& event) {
+  TurnResult res;
+  res.js = js_->dispatch_ws_event(event);
+  auto ops = js_->take_ops();
+  core_.apply(ops);
+  res.batch = core_.commit();
+  return res;
+}
+
 // ==================== Engine (dual-thread) ====================
 
 Engine::Engine(Config config)
@@ -656,6 +687,10 @@ void Engine::dispatch_native_event(NodeId node_id, NativeValue payload) {
 
 void Engine::dispatch_key_down(NodeId node_id, KeyEvent key_event) {
   inbox_->push(CmdKeyDown{node_id, std::move(key_event)});
+}
+
+void Engine::dispatch_key_up(NodeId node_id, KeyEvent key_event) {
+  inbox_->push(CmdKeyUp{node_id, std::move(key_event)});
 }
 
 void Engine::dispatch_hover_in(NodeId node_id) {
@@ -760,6 +795,9 @@ void Engine::thread_main() {
 
   FileStorage storage(config_.storage_path);
   HttpWorkerPool http_pool(4);
+  detail::WsCurlManager ws_manager([inbox = inbox_](uint64_t gen, WsEvent ev) {
+    inbox->push(CmdWsEvent{gen, std::move(ev)});
+  });
 
   uint64_t runtime_gen = 1;
   std::vector<LiveTimer> live_timers;
@@ -908,6 +946,15 @@ void Engine::thread_main() {
     svc.post_async_result = [inbox, gen](uint64_t pid, NativeAsyncResult res) {
       inbox->push(CmdSettlePromise{gen, pid, std::move(res)});
     };
+    svc.ws_connect = [&ws_manager, gen](uint64_t ws_id, WsConnectRequest req) {
+      ws_manager.connect(gen, ws_id, std::move(req));
+    };
+    svc.ws_send = [&ws_manager, gen](uint64_t ws_id, WsFrame frame) {
+      ws_manager.send(gen, ws_id, std::move(frame));
+    };
+    svc.ws_close = [&ws_manager, gen](uint64_t ws_id, uint16_t code, std::string reason) {
+      ws_manager.close(gen, ws_id, code, std::move(reason));
+    };
     svc.storage.get = [&storage](std::string_view k) { return storage.get(k); };
     svc.storage.set = [&storage](std::string_view k, std::string_view v) { storage.set(k, v); };
     svc.storage.remove = [&storage](std::string_view k) { storage.remove(k); };
@@ -980,9 +1027,11 @@ void Engine::thread_main() {
           next_js->set_env(env);
           auto r = next_js->eval_module(load->source, load->filename);
           if (!r.ok) {
+            ws_manager.cancel_generation(next_gen);
             live_timers = std::move(saved_timers);
             if (config_.on_error) config_.on_error(r.error);
           } else {
+            ws_manager.cancel_generation(runtime_gen);
             runtime_gen = next_gen;
             js = std::move(next_js);
             core.reset();
@@ -1012,7 +1061,11 @@ void Engine::thread_main() {
         report_eval(js->dispatch_native_event(nev->node_id, nev->payload), false);
         needs_commit = true;
       } else if (auto* kd = std::get_if<CmdKeyDown>(&cmd)) {
-        report_eval(js->dispatch_key_down(kd->node_id, kd->key_event), false);
+        report_eval(js->dispatch_key_down(kd->node_id, kd->key_event, /*apply_input_default=*/false),
+                    false);
+        needs_commit = true;
+      } else if (auto* ku = std::get_if<CmdKeyUp>(&cmd)) {
+        report_eval(js->dispatch_key_up(ku->node_id, ku->key_event), false);
         needs_commit = true;
       } else if (auto* hi = std::get_if<CmdHoverIn>(&cmd)) {
         report_eval(js->dispatch_hover_in(hi->node_id), false);
@@ -1076,6 +1129,11 @@ void Engine::thread_main() {
           report_eval(js->settle_fetch(sf->promise_id, sf->response), false);
           needs_commit = true;
         }
+      } else if (auto* we = std::get_if<CmdWsEvent>(&cmd)) {
+        if (we->generation == runtime_gen) {
+          report_eval(js->dispatch_ws_event(we->event), false);
+          needs_commit = true;
+        }
       }
     }
 
@@ -1112,7 +1170,8 @@ void Engine::thread_main() {
     }
   }
 
-  // Cancel & join all HTTP worker threads cleanly before returning!
+  // Cancel & join all background network threads cleanly before returning!
+  ws_manager.stop();
   http_pool.stop();
 }
 
