@@ -179,10 +179,13 @@ void decode_single_style_obj(JSContext* ctx,
     return;
   }
 
-  // Track edge shorthands so specificity (all -> horiz/vert -> top/right/bottom/left) matches CSS
+  // Track edge/corner shorthands so specificity (all -> horiz/vert -> side/corner) matches CSS
   // regardless of JS property iteration order.
   std::optional<float> pad_all, pad_h, pad_v, pad_t, pad_r, pad_b, pad_l;
   std::optional<float> mar_all, mar_h, mar_v, mar_t, mar_r, mar_b, mar_l;
+  std::optional<float> bw_all, bw_t, bw_r, bw_b, bw_l;
+  std::optional<Color> bc_all, bc_t, bc_r, bc_b, bc_l;
+  std::optional<float> br_all, br_tl, br_tr, br_br, br_bl;
 
   for (uint32_t i = 0; i < count; ++i) {
     JSAtom atom = props[i].atom;
@@ -355,18 +358,65 @@ void decode_single_style_obj(JSContext* ctx,
         break;
       case StyleKey::BackgroundColor:
         if (ScopedJsStr str(ctx, v); str) {
-          if (auto c = Color::parse(str.view())) s.view.background_color = *c;
+          if (auto c = Color::parse(str.view())) {
+            s.view.background_color = *c;
+            s.inline_background_color = *c;
+          }
         }
         break;
       case StyleKey::BorderRadius:
-        if (read_float(ctx, v, f)) s.view.border_radius = f;
+        if (read_float(ctx, v, f)) br_all = f;
+        break;
+      case StyleKey::BorderTopLeftRadius:
+        if (read_float(ctx, v, f)) br_tl = f;
+        break;
+      case StyleKey::BorderTopRightRadius:
+        if (read_float(ctx, v, f)) br_tr = f;
+        break;
+      case StyleKey::BorderBottomRightRadius:
+        if (read_float(ctx, v, f)) br_br = f;
+        break;
+      case StyleKey::BorderBottomLeftRadius:
+        if (read_float(ctx, v, f)) br_bl = f;
         break;
       case StyleKey::BorderWidth:
-        if (read_float(ctx, v, f)) s.view.border_width = f;
+        if (read_float(ctx, v, f)) bw_all = f;
+        break;
+      case StyleKey::BorderTopWidth:
+        if (read_float(ctx, v, f)) bw_t = f;
+        break;
+      case StyleKey::BorderRightWidth:
+        if (read_float(ctx, v, f)) bw_r = f;
+        break;
+      case StyleKey::BorderBottomWidth:
+        if (read_float(ctx, v, f)) bw_b = f;
+        break;
+      case StyleKey::BorderLeftWidth:
+        if (read_float(ctx, v, f)) bw_l = f;
         break;
       case StyleKey::BorderColor:
         if (ScopedJsStr str(ctx, v); str) {
-          if (auto c = Color::parse(str.view())) s.view.border_color = *c;
+          if (auto c = Color::parse(str.view())) bc_all = *c;
+        }
+        break;
+      case StyleKey::BorderTopColor:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) bc_t = *c;
+        }
+        break;
+      case StyleKey::BorderRightColor:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) bc_r = *c;
+        }
+        break;
+      case StyleKey::BorderBottomColor:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) bc_b = *c;
+        }
+        break;
+      case StyleKey::BorderLeftColor:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) bc_l = *c;
         }
         break;
       case StyleKey::Opacity:
@@ -466,6 +516,28 @@ void decode_single_style_obj(JSContext* ctx,
           else s.font_weight = FontWeight::Normal;
         }
         break;
+      case StyleKey::FontStyle:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "italic") s.font_style = FontStyle::Italic;
+          else if (sv == "normal") s.font_style = FontStyle::Normal;
+        }
+        break;
+      case StyleKey::TextDecorationLine:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "underline") s.text_decoration_line = TextDecorationLine::Underline;
+          else if (sv == "line-through") s.text_decoration_line = TextDecorationLine::LineThrough;
+          else if (sv == "underline line-through" || sv == "line-through underline") {
+            s.text_decoration_line = TextDecorationLine::UnderlineLineThrough;
+          } else if (sv == "none") {
+            s.text_decoration_line = TextDecorationLine::None;
+          }
+        }
+        break;
+      case StyleKey::LetterSpacing:
+        if (read_float(ctx, v, f)) s.letter_spacing = f;
+        break;
       case StyleKey::TextAlign:
         if (ScopedJsStr str(ctx, v); str) {
           auto sv = str.view();
@@ -503,6 +575,24 @@ void decode_single_style_obj(JSContext* ctx,
   if (mar_r) s.margin.right = *mar_r;
   if (mar_b) s.margin.bottom = *mar_b;
   if (mar_l) s.margin.left = *mar_l;
+
+  if (bw_all) s.view.border_widths = BorderWidths::all(*bw_all);
+  if (bw_t) s.view.border_widths.top = *bw_t;
+  if (bw_r) s.view.border_widths.right = *bw_r;
+  if (bw_b) s.view.border_widths.bottom = *bw_b;
+  if (bw_l) s.view.border_widths.left = *bw_l;
+
+  if (bc_all) s.view.border_colors = BorderColors::all(*bc_all);
+  if (bc_t) s.view.border_colors.top = *bc_t;
+  if (bc_r) s.view.border_colors.right = *bc_r;
+  if (bc_b) s.view.border_colors.bottom = *bc_b;
+  if (bc_l) s.view.border_colors.left = *bc_l;
+
+  if (br_all) s.view.border_radii = BorderRadii::all(*br_all);
+  if (br_tl) s.view.border_radii.top_left = *br_tl;
+  if (br_tr) s.view.border_radii.top_right = *br_tr;
+  if (br_br) s.view.border_radii.bottom_right = *br_br;
+  if (br_bl) s.view.border_radii.bottom_left = *br_bl;
 }
 
 void decode_style_recursive(JSContext* ctx,

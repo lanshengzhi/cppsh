@@ -20,6 +20,13 @@ struct ScrollConfig {
   constexpr bool operator==(const ScrollConfig&) const = default;
 };
 
+struct TextProps {
+  int32_t number_of_lines = 0;  // 0 => unlimited
+  EllipsizeMode ellipsize_mode = EllipsizeMode::Tail;
+
+  constexpr bool operator==(const TextProps&) const = default;
+};
+
 struct InputProps {
   std::string value;
   std::string placeholder;
@@ -79,6 +86,7 @@ struct KeyEvent {
   bool shift = false;
   bool alt = false;
   bool meta = false;
+  bool repeat = false;
 };
 
 struct PointerEvent {
@@ -148,6 +156,11 @@ struct OpSetStyle {
 struct OpSetText {
   NodeId id = kInvalidNodeId;
   std::string text;
+};
+
+struct OpSetTextProps {
+  NodeId id = kInvalidNodeId;
+  TextProps props;
 };
 
 struct OpSetEventMask {
@@ -220,11 +233,15 @@ struct OpSetPointerCapture {
   bool captured = true;
 };
 
+struct OpSetFocus {
+  NodeId id = kInvalidNodeId;  // kInvalidNodeId => blur / clear focus
+};
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
                         OpSetStyle,
                         OpSetText,
+                        OpSetTextProps,
                         OpSetEventMask,
                         OpSetScrollConfig,
                         OpSetInputProps,
@@ -238,6 +255,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetWindowTitle,
                         OpSetSlotOffset,
                         OpAnimation,
-                        OpSetPointerCapture>;
+                        OpSetPointerCapture,
+                        OpSetFocus>;
 
 }  // namespace cppsh
