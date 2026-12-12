@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cppsh/core/desktop.hpp"
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/ops.hpp"
 #include "cppsh/core/reactive.hpp"
@@ -87,6 +88,14 @@ struct JsHostServices {
   std::function<void(uint64_t promise_id, HttpRequest req)> start_fetch;
   std::function<void(uint64_t promise_id, std::string text)> clipboard_write;
   std::function<void(uint64_t promise_id)> clipboard_read;
+  std::function<void(uint64_t promise_id, ClipboardImage image)> clipboard_write_image;
+  std::function<void(uint64_t promise_id)> clipboard_read_image;
+  std::function<void(uint64_t promise_id, OpenFileDialogOptions options)> open_file_dialog;
+  std::function<void(uint64_t promise_id, OpenFolderDialogOptions options)> open_folder_dialog;
+  std::function<void(uint64_t promise_id, SaveFileDialogOptions options)> save_file_dialog;
+  std::function<void(uint64_t promise_id, std::string uri)> open_external;
+  std::function<void(uint64_t promise_id, NotificationOptions options)> notify;
+  std::function<void(uint64_t promise_id, WindowActionRequest req)> window_action;
   std::function<void(uint64_t promise_id, NativeAsyncResult result)> post_async_result;
   std::function<void(uint64_t ws_id, WsConnectRequest req)> ws_connect;
   std::function<void(uint64_t ws_id, WsFrame frame)> ws_send;
@@ -139,17 +148,23 @@ class JsRuntime {
   JsEvalResult dispatch_pointer_move(NodeId node_id, const PointerEvent& event);
   JsEvalResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);
   JsEvalResult dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event);
+  JsEvalResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
 
   [[nodiscard]] NodeId pointer_capture_target(int32_t pointer_id) const noexcept;
 
   // Async completions driven by Engine thread
   JsEvalResult fire_timer(uint32_t timer_id);
   JsEvalResult settle_promise(uint64_t promise_id, const NativeAsyncResult& result);
+  JsEvalResult settle_desktop_promise(uint64_t promise_id, const DesktopAsyncResult& result);
   JsEvalResult settle_fetch(uint64_t promise_id, const HttpResponse& response);
   JsEvalResult dispatch_ws_event(const WsEvent& event);
 
   JsEvalResult drain_jobs();
   std::vector<Op> take_ops();
+
+  // Dynamic-height <List> layout-height feedback (zero-cost O(1) guard when none exist).
+  [[nodiscard]] bool has_dynamic_lists() const noexcept;
+  bool sync_list_layouts(const std::function<std::optional<Bounds>(NodeId)>& get_frame);
 
   using LogSink = std::function<void(std::string_view level, std::string_view message)>;
   void set_log_sink(LogSink sink);

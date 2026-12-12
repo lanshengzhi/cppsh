@@ -22,6 +22,7 @@ enum class ViewKind : uint8_t {
   Overlay = 5,
   Window = 6,
   Native = 7,
+  Icon = 8,
 };
 
 struct MountCreateView {
@@ -119,6 +120,11 @@ struct MountSetImageProps {
   ImageProps props;
 };
 
+struct MountSetIconProps {
+  NodeId id = kInvalidNodeId;
+  IconProps props;
+};
+
 struct MountSetOverlayProps {
   NodeId id = kInvalidNodeId;
   OverlayProps props;
@@ -151,6 +157,12 @@ struct MountSetPointerCapture {
 struct MountSetFocus {
   NodeId id = kInvalidNodeId;  // kInvalidNodeId => clear focus
 };
+
+struct MountSetScrollOffset {
+  NodeId id = kInvalidNodeId;
+  Point offset;
+};
+
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -164,13 +176,15 @@ using MountItem = std::variant<MountCreateView,
                                MountSetInputProps,
                                MountSetInputState,
                                MountSetImageProps,
+                               MountSetIconProps,
                                MountSetOverlayProps,
                                MountSetWindowProps,
                                MountSetNativeProps,
                                MountSetWindowTitle,
                                MountAnimOp,
                                MountSetPointerCapture,
-                               MountSetFocus>;
+                               MountSetFocus,
+                               MountSetScrollOffset>;
 
 struct MountBatch {
   uint64_t commit_id = 0;

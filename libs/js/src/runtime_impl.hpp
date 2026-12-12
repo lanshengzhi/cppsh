@@ -88,6 +88,10 @@ inline bool parse_tag(std::string_view tag_name, Tag& out) noexcept {
     out = Tag::Native;
     return true;
   }
+  if (tag_name == "icon") {
+    out = Tag::Icon;
+    return true;
+  }
   return false;
 }
 
@@ -134,9 +138,102 @@ struct JsRuntime::Impl {
     bool disposed = false;
   };
 
+  struct HeightFenwick {
+    std::vector<double> heights;
+    std::vector<double> tree;
+    double total_height = 0.0;
+
+    [[nodiscard]] size_t size() const noexcept { return heights.size(); }
+    [[nodiscard]] double total() const noexcept { return total_height; }
+    [[nodiscard]] double at(size_t i) const noexcept { return heights[i]; }
+
+    void clear() {
+      heights.clear();
+      tree.clear();
+      total_height = 0.0;
+    }
+
+    void rebuild(std::vector<double> next_heights) {
+      heights = std::move(next_heights);
+      size_t n = heights.size();
+      tree.assign(n + 1, 0.0);
+      total_height = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        double h = std::max(0.0, heights[i]);
+        heights[i] = h;
+        total_height += h;
+        size_t idx = i + 1;
+        tree[idx] += h;
+        size_t parent = idx + (idx & (~idx + 1));
+        if (parent <= n) {
+          tree[parent] += tree[idx];
+        }
+      }
+    }
+
+    void push_back(double h) {
+      h = std::max(0.0, h);
+      size_t n = heights.size();
+      heights.push_back(h);
+      total_height += h;
+      size_t new_idx = n + 1;
+      if (tree.empty()) {
+        tree.push_back(0.0);
+      }
+      double sum = h;
+      size_t lsb = new_idx & (~new_idx + 1);
+      for (size_t step = 1; step < lsb; step <<= 1) {
+        sum += tree[new_idx - step];
+      }
+      tree.push_back(sum);
+    }
+
+    double update(size_t i, double new_h) {
+      new_h = std::max(0.0, new_h);
+      double delta = new_h - heights[i];
+      if (std::fabs(delta) <= 1e-6) return 0.0;
+      heights[i] = new_h;
+      total_height += delta;
+      size_t n = heights.size();
+      for (size_t idx = i + 1; idx <= n; idx += (idx & (~idx + 1))) {
+        tree[idx] += delta;
+      }
+      return delta;
+    }
+
+    [[nodiscard]] double prefix_sum(size_t count) const noexcept {
+      size_t n = heights.size();
+      size_t idx = std::min(count, n);
+      double sum = 0.0;
+      for (; idx > 0; idx -= (idx & (~idx + 1))) {
+        sum += tree[idx];
+      }
+      return sum;
+    }
+
+    // Largest pos in [0, n] with prefix_sum(pos) <= target_y (O(log N) binary lifting).
+    [[nodiscard]] size_t find_index_for_offset(double target_y) const noexcept {
+      size_t n = heights.size();
+      if (n == 0 || target_y <= 0.0) return 0;
+      size_t pos = 0;
+      double acc = 0.0;
+      size_t bit = 1;
+      while ((bit << 1) <= n) bit <<= 1;
+      for (; bit > 0; bit >>= 1) {
+        size_t next = pos + bit;
+        if (next <= n && acc + tree[next] <= target_y) {
+          pos = next;
+          acc += tree[next];
+        }
+      }
+      return pos;
+    }
+  };
+
   struct ListSlot {
     int64_t bound_index = -1;
     NodeId root_node_id = kInvalidNodeId;
+    float last_slot_top = -1.0f;
     EachRow row;
   };
 
@@ -145,8 +242,14 @@ struct JsRuntime::Impl {
     NodeId spacer_id = kInvalidNodeId;
     uint32_t data_accessor_handle = 0;
     uint32_t render_fn_handle = 0;
+    uint32_t key_fn_handle = 0;
+    uint32_t stick_to_bottom_accessor_handle = 0;
     std::optional<OwnerId> parent_owner;
     float item_height = 48.0f;
+    bool is_variable_height = false;
+    float estimated_item_height = 48.0f;
+    bool stick_to_bottom = false;
+    bool pinned_to_bottom = false;
     int overscan = 4;
     SignalId scroll_y_sig{};
     SignalId viewport_h_sig{};
@@ -156,6 +259,15 @@ struct JsRuntime::Impl {
     uint32_t last_total = UINT32_MAX;
     uint32_t last_data_handle = 0;
     bool disposed = false;
+
+    // Variable-height state (unused on fixed-itemHeight fast path)
+    HeightFenwick heights;
+    std::vector<uint8_t> measured_flags;
+    double current_scroll_y = 0.0;
+    double current_viewport_h = 640.0;
+    double last_spacer_height = -1.0;
+    bool need_emit_scroll_offset = false;
+    bool has_emitted_initial_scroll_offset = false;
   };
 
   struct ErrorBoundaryState {
@@ -252,12 +364,14 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, uint32_t> pointer_move_handlers;
   std::unordered_map<NodeId, uint32_t> pointer_up_handlers;
   std::unordered_map<NodeId, uint32_t> context_menu_handlers;
+  std::unordered_map<NodeId, uint32_t> file_drop_handlers;
   std::unordered_map<int32_t, NodeId> pointer_captures;
 
   std::unordered_map<NodeId, TextProps> text_props;
   std::unordered_map<NodeId, ScrollConfig> scroll_configs;
   std::unordered_map<NodeId, InputProps> input_props;
   std::unordered_map<NodeId, ImageProps> image_props;
+  std::unordered_map<NodeId, IconProps> icon_props;
   std::unordered_map<NodeId, OverlayProps> overlay_props;
   std::unordered_map<NodeId, WindowProps> window_props;
   std::unordered_map<NodeId, NativeProps> native_props;
@@ -275,6 +389,7 @@ struct JsRuntime::Impl {
   std::unordered_map<uint32_t, std::unique_ptr<EachState>> each_states;
   std::unordered_map<uint32_t, std::unique_ptr<CondState>> cond_states;
   std::unordered_map<uint32_t, std::unique_ptr<ListState>> list_states;
+  uint32_t dynamic_list_count = 0;
   std::unordered_map<uint32_t, std::unique_ptr<ErrorBoundaryState>> error_boundaries;
 
   std::vector<std::shared_ptr<const TemplateDef>> templates;
@@ -631,6 +746,10 @@ struct JsRuntime::Impl {
 
   // ---- Virtualized List (list.cpp) ----
   static JSValue js_list_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  void reconcile_variable_data(ListState* st, JSValueConst new_data, uint32_t new_total);
+  void reconcile_variable_list(ListState* st, JSValueConst data_val, uint32_t total, bool same_data);
+  bool sync_variable_list_layouts(const std::function<std::optional<Bounds>(NodeId)>& get_frame);
+  void handle_variable_list_scroll(ListState* st, const ScrollMetrics& metrics);
 
   // ---- Native Animated API (animated.cpp) ----
   static JSValue js_anim_value_set(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
@@ -656,6 +775,19 @@ struct JsRuntime::Impl {
   static JSValue js_native_sync_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static JSValue js_native_async_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static int init_mod_registry(JSContext* ctx, JSModuleDef* m);
+  // ---- Desktop OS bindings (desktop_js.cpp) ----
+  void settle_desktop_promise_internal(uint64_t promise_id, const DesktopAsyncResult& result);
+  JSValue dispatch_window_action_js(WindowAction action, int target_argc, JSValueConst* target_argv);
+  static JSValue js_clipboard_write_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_clipboard_read_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_open_file_dialog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_open_folder_dialog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_save_file_dialog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_open_external(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_notify(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_window_action_magic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+  static JSValue js_desktop_window_action(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
   // ---- Lightweight Web standard globals (web_globals.cpp) ----
   struct WebGlobalsState;
   struct WebGlobalsDeleter {

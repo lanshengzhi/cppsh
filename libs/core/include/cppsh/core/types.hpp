@@ -22,6 +22,7 @@ enum class Tag : uint8_t {
   Overlay = 5,
   Window = 6,
   Native = 7,
+  Icon = 8,
 };
 
 enum class ColorScheme : uint8_t {
@@ -137,6 +138,7 @@ struct EventMask {
   static constexpr uint32_t kPointerUp = 1u << 14;
   static constexpr uint32_t kContextMenu = 1u << 15;
   static constexpr uint32_t kKeyUp = 1u << 16;
+  static constexpr uint32_t kFileDrop = 1u << 17;
 
   constexpr bool operator==(const EventMask&) const = default;
 

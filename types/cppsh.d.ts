@@ -239,6 +239,13 @@ declare module "cppsh" {
     meta: boolean;
   }
 
+  export interface FileDropEvent {
+    paths: string[];
+    uris: string[];
+    x: number;
+    y: number;
+  }
+
   export interface CommonEvents {
     onPress?: () => void;
     onHoverIn?: () => void;
@@ -251,6 +258,7 @@ declare module "cppsh" {
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
     onContextMenu?: (event: ContextMenuEvent) => void;
+    onFileDrop?: (event: FileDropEvent) => void;
     ref?: ElementRef;
   }
 
@@ -307,6 +315,17 @@ declare module "cppsh" {
     style?: StyleProp;
     source: string | { uri: string };
     resizeMode?: "cover" | "contain" | "stretch" | "center";
+    tintColor?: string | null;
+  }
+
+  export interface IconProps extends CommonEvents {
+    style?: StyleProp;
+    source?: string | { uri: string };
+    svg?: string;
+    size?: number;
+    color?: string | null;
+    tintColor?: string | null;
+    resizeMode?: "contain" | "cover" | "stretch" | "center";
   }
 
   export interface OverlayProps extends CommonEvents {
@@ -325,16 +344,38 @@ declare module "cppsh" {
     onNativeEvent?: (event: Record<string, unknown>) => void;
   }
 
+  export interface ClipboardImage {
+    data: Uint8Array;
+    mimeType: string;
+    width: number;
+    height: number;
+  }
+
+  export type ClipboardImageInput =
+    | Uint8Array
+    | ArrayBuffer
+    | {
+        data: Uint8Array | ArrayBuffer;
+        mimeType?: string;
+        width?: number;
+        height?: number;
+      };
+
   export const Clipboard: {
     writeText(text: string): Promise<void>;
     readText(): Promise<string>;
+    writeImage(image: ClipboardImageInput): Promise<void>;
+    readImage(): Promise<ClipboardImage | null>;
   };
 
   export interface ListProps<T> {
     data: readonly T[];
-    itemHeight: number;
+    itemHeight?: number;
+    estimatedItemHeight?: number;
     overscan?: number;
     estimatedViewportHeight?: number;
+    stickToBottom?: boolean;
+    key?: (item: T, index: number) => string | number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
     onKeyDown?: (event: KeyEvent) => void;
@@ -352,13 +393,22 @@ declare module "cppsh" {
   export function Scroll(props: ScrollProps): JSX.Element;
   export function Input(props: InputProps): JSX.Element;
   export function Image(props: ImageProps): JSX.Element;
+  export function Icon(props: IconProps): JSX.Element;
   export function Overlay(props: OverlayProps): JSX.Element;
   export function Native(props: NativeProps): JSX.Element;
   export function List<T>(props: ListProps<T>): JSX.Element;
 }
 
 declare module "cppsh/desktop" {
-  import type { ContextMenuEvent, PointerEvent } from "cppsh";
+  import type {
+    ContextMenuEvent,
+    ElementHandle,
+    ElementRef,
+    FileDropEvent,
+    PointerEvent,
+  } from "cppsh";
+
+  export type { FileDropEvent };
 
   export interface KeyEvent {
     key: string;
@@ -374,11 +424,30 @@ declare module "cppsh/desktop" {
     stopPropagation(): void;
   }
 
+  export type TitlebarStyle = "default" | "custom" | "hidden";
+
+  export type WindowActionName =
+    | "maximize"
+    | "unmaximize"
+    | "minimize"
+    | "fullscreen"
+    | "unfullscreen"
+    | "requestAttention"
+    | "close";
+
   export interface WindowProps {
     id?: string;
     title?: string;
     width?: number;
     height?: number;
+    decorated?: boolean;
+    resizable?: boolean;
+    maximized?: boolean;
+    fullscreen?: boolean;
+    titlebarStyle?: TitlebarStyle;
+    customTitlebar?: boolean;
+    titlebarHeight?: number;
+    ref?: ElementRef;
     onClose?: () => void;
     onKeyDown?: (event: KeyEvent) => void;
     onKeyUp?: (event: KeyEvent) => void;
@@ -386,11 +455,64 @@ declare module "cppsh/desktop" {
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
     onContextMenu?: (event: ContextMenuEvent) => void;
-    ref?: import("cppsh").ElementRef;
+    onFileDrop?: (event: FileDropEvent) => void;
     children?: (() => JSX.Element) | JSX.Children;
   }
 
+  export interface FileDialogFilter {
+    name: string;
+    extensions?: string[];
+    mimeTypes?: string[];
+  }
+
+  export interface OpenFileDialogOptions {
+    title?: string;
+    defaultPath?: string;
+    acceptLabel?: string;
+    multiple?: boolean;
+    filters?: FileDialogFilter[];
+  }
+
+  export interface OpenFolderDialogOptions {
+    title?: string;
+    defaultPath?: string;
+    acceptLabel?: string;
+    multiple?: boolean;
+  }
+
+  export interface SaveFileDialogOptions {
+    title?: string;
+    defaultPath?: string;
+    defaultName?: string;
+    acceptLabel?: string;
+    filters?: FileDialogFilter[];
+  }
+
+  export type NotificationPriority = "low" | "normal" | "high" | "urgent";
+
+  export interface NotificationOptions {
+    id?: string;
+    title: string;
+    body?: string;
+    icon?: string;
+    priority?: NotificationPriority;
+  }
+
+  export type WindowTarget = string | ElementHandle;
+
   export function Window(props: WindowProps): JSX.Element;
+  export function openFileDialog(options?: OpenFileDialogOptions): Promise<string[] | null>;
+  export function openFolderDialog(options?: OpenFolderDialogOptions): Promise<string[] | null>;
+  export function saveFileDialog(options?: SaveFileDialogOptions): Promise<string | null>;
+  export function openExternal(uri: string): Promise<void>;
+  export function notify(options: NotificationOptions | string, body?: string): Promise<void>;
+  export function maximizeWindow(target?: WindowTarget): Promise<void>;
+  export function unmaximizeWindow(target?: WindowTarget): Promise<void>;
+  export function minimizeWindow(target?: WindowTarget): Promise<void>;
+  export function fullscreenWindow(target?: WindowTarget): Promise<void>;
+  export function unfullscreenWindow(target?: WindowTarget): Promise<void>;
+  export function requestAttention(target?: WindowTarget): Promise<void>;
+  export function windowAction(action: WindowActionName, target?: WindowTarget): Promise<void>;
 }
 
 interface FetchResponse {

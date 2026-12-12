@@ -4,6 +4,7 @@
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/mount.hpp"
 #include "cppsh/core/text.hpp"
+#include "cppsh/engine/desktop_services.hpp"
 #include "cppsh/js/runtime.hpp"
 
 #include <atomic>
@@ -50,6 +51,7 @@ class HeadlessEngine {
     Size initial_viewport{480.0f, 640.0f};
     HttpTransport http_transport;
     WsTransport ws_transport;
+    DesktopServices desktop_services;
   };
 
   explicit HeadlessEngine(std::shared_ptr<TextEngine> text_engine = nullptr,
@@ -85,6 +87,7 @@ class HeadlessEngine {
   TurnResult dispatch_input_scroll(NodeId node_id, Points dx, Points dy);
   TurnResult dispatch_ime_preedit(NodeId node_id, std::string_view preedit, uint32_t cursor_bytes);
   TurnResult dispatch_ime_commit(NodeId node_id, std::string_view text);
+  TurnResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
 
   MountBatch resize(Size size);
   MountBatch resize_window(NodeId window_id, Size size);
@@ -100,6 +103,9 @@ class HeadlessEngine {
   [[nodiscard]] JsRuntime& js() noexcept { return *js_; }
   [[nodiscard]] const std::string& clipboard_text() const noexcept { return clipboard_text_; }
   void set_clipboard_text(std::string text) { clipboard_text_ = std::move(text); }
+  [[nodiscard]] const std::optional<ClipboardImage>& clipboard_image() const noexcept {
+    return clipboard_image_;
+  }
   [[nodiscard]] NodeId focused_node() const noexcept {
     return js_ ? js_->focused_node() : kInvalidNodeId;
   }
@@ -118,8 +124,10 @@ class HeadlessEngine {
   std::shared_ptr<const NativeRegistry> registry_;
   HttpTransport http_transport_;
   WsTransport ws_transport_;
+  DesktopServices desktop_services_;
   EnvState env_{};
   std::string clipboard_text_;
+  std::optional<ClipboardImage> clipboard_image_;
   std::unordered_map<std::string, std::string> storage_;
   uint64_t now_ms_ = 0;
   std::vector<ScheduledTimer> timers_;
@@ -143,6 +151,7 @@ class Engine {
     std::shared_ptr<const NativeRegistry> registry;
     HttpTransport http_transport;
     ClipboardBackend clipboard;
+    DesktopServices desktop_services;
     std::string storage_path;  // Optional persistent KV storage file path
     MountSink on_mount;
     ErrorSink on_error;
@@ -183,6 +192,7 @@ class Engine {
   void dispatch_input_scroll(NodeId node_id, Points dx, Points dy);
   void dispatch_ime_preedit(NodeId node_id, std::string preedit, uint32_t cursor_bytes);
   void dispatch_ime_commit(NodeId node_id, std::string text);
+  void dispatch_file_drop(NodeId node_id, FileDropEvent event);
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
   void set_color_scheme(ColorScheme scheme);
@@ -286,6 +296,10 @@ class Engine {
     NodeId node_id = kInvalidNodeId;
     std::string text;
   };
+  struct CmdFileDrop {
+    NodeId node_id = kInvalidNodeId;
+    FileDropEvent event;
+  };
   struct CmdResize {
     NodeId window_id = kRootNodeId;
     Size size;
@@ -300,6 +314,11 @@ class Engine {
     uint64_t generation = 0;
     uint64_t promise_id = 0;
     NativeAsyncResult result;
+  };
+  struct CmdSettleDesktopPromise {
+    uint64_t generation = 0;
+    uint64_t promise_id = 0;
+    DesktopAsyncResult result;
   };
   struct CmdSettleFetch {
     uint64_t generation = 0;
@@ -334,10 +353,12 @@ class Engine {
                                CmdImePreedit,
                                CmdImeCommit,
                                CmdInputPaste,
+                               CmdFileDrop,
                                CmdResize,
                                CmdColorScheme,
                                CmdScaleFactor,
                                CmdSettlePromise,
+                               CmdSettleDesktopPromise,
                                CmdSettleFetch,
                                CmdWsEvent,
                                CmdStop>;

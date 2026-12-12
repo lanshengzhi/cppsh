@@ -2,6 +2,7 @@
 
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/types.hpp"
+#include "cppsh/engine/desktop_services.hpp"
 
 #include <gtk/gtk.h>
 
@@ -32,6 +33,7 @@ class CppshSurface {
     std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
     std::string watch_path;
     std::function<void(std::string)> on_title_change;
+    DesktopServices desktop_services;
   };
 
   explicit CppshSurface(Options options,

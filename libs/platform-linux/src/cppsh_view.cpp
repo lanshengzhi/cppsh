@@ -1,5 +1,7 @@
 #include "cppsh/platform/linux/cppsh_view.hpp"
+#include "cppsh/platform/linux/linux_desktop_services.hpp"
 #include "cppsh/platform/linux/pango_text.hpp"
+#include "cppsh/platform/linux/svg_raster.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -117,11 +119,16 @@ struct CppshViewData {
   bool caret_visible = true;
   cppsh::linux_platform::InputEventCallbacks input_callbacks;
 
-  // Image (async GTask decoding + shared texture cache)
+  // Image & Icon (async GTask raster/SVG decoding + shared HiDPI texture cache)
   cppsh::ImageProps image_props;
+  cppsh::IconProps icon_props;
   std::string loaded_image_source;
+  std::string loaded_texture_key;
   uint64_t image_load_gen = 0;
   GdkTexture* texture = nullptr;
+  float texture_scale = 1.0f;
+  float scale_factor = 1.0f;
+  bool has_explicit_scale = false;
 
   // Overlay
   cppsh::OverlayProps overlay_props;
@@ -136,6 +143,7 @@ struct CppshViewData {
   GtkEventController* pointer_ctrl = nullptr;
   GtkEventController* motion_ctrl = nullptr;
   GtkEventController* focus_ctrl = nullptr;
+  GtkDropTarget* drop_target = nullptr;
   bool has_direct_focus = false;
   std::function<void(cppsh::NodeId)> surface_on_focus;
   std::function<void(cppsh::NodeId)> surface_on_blur;
@@ -175,6 +183,8 @@ struct _CppshView {
 };
 
 G_DEFINE_TYPE(CppshView, cppsh_view, GTK_TYPE_WIDGET)
+
+static void cppsh_view_refresh_media(CppshView* self, bool source_changed);
 
 static void cppsh_view_build_text_nodes(CppshView* self) {
   auto* d = self->data;
@@ -334,6 +344,17 @@ static void cppsh_view_size_allocate(GtkWidget* widget, int width, int height, i
     }
   }
 
+  if (d->kind == cppsh::ViewKind::Image || d->kind == cppsh::ViewKind::Icon) {
+    bool alloc_changed =
+        (width != d->last_alloc_w || height != d->last_alloc_h) && width > 0 && height > 0;
+    d->last_alloc_w = width;
+    d->last_alloc_h = height;
+    if (alloc_changed && !d->loaded_image_source.empty() &&
+        cppsh::linux_platform::is_svg_source(d->loaded_image_source)) {
+      cppsh_view_refresh_media(self, /*source_changed=*/false);
+    }
+  }
+
   for (GtkWidget* child = gtk_widget_get_first_child(widget); child != nullptr;
        child = gtk_widget_get_next_sibling(child)) {
     if (!CPPSH_IS_VIEW(child)) continue;
@@ -427,12 +448,18 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
         snapshot, &rr, &sc, bs.offset_x, bs.offset_y, bs.spread_radius, bs.blur_radius);
   }
 
-  if (d->kind == cppsh::ViewKind::Image && d->texture && w > 0.0f && h > 0.0f) {
-    float tw = static_cast<float>(gdk_texture_get_width(d->texture));
-    float th = static_cast<float>(gdk_texture_get_height(d->texture));
+  if ((d->kind == cppsh::ViewKind::Image || d->kind == cppsh::ViewKind::Icon) && d->texture &&
+      w > 0.0f && h > 0.0f) {
+    float tex_scale = (d->texture_scale > 0.0f) ? d->texture_scale : 1.0f;
+    float tw = static_cast<float>(gdk_texture_get_width(d->texture)) / tex_scale;
+    float th = static_cast<float>(gdk_texture_get_height(d->texture)) / tex_scale;
+    cppsh::ResizeMode rmode = (d->kind == cppsh::ViewKind::Icon) ? d->icon_props.resize_mode
+                                                                 : d->image_props.resize_mode;
+    const std::optional<cppsh::Color>& tint =
+        (d->kind == cppsh::ViewKind::Icon) ? d->icon_props.tint_color : d->image_props.tint_color;
     graphene_rect_t dest = rect;
     if (tw > 0.0f && th > 0.0f) {
-      switch (d->image_props.resize_mode) {
+      switch (rmode) {
         case cppsh::ResizeMode::Stretch:
           break;
         case cppsh::ResizeMode::Contain: {
@@ -456,15 +483,30 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
       }
     }
 
+    auto draw_media = [&]() {
+      if (!tint.has_value()) {
+        gtk_snapshot_append_texture(snapshot, d->texture, &dest);
+      } else if (!tint->is_transparent()) {
+        GdkRGBA tint_rgba{tint->r, tint->g, tint->b, tint->a};
+        GskRenderNode* src_node = gsk_color_node_new(&tint_rgba, &dest);
+        GskRenderNode* mask_node = gsk_texture_node_new(d->texture, &dest);
+        GskRenderNode* masked = gsk_mask_node_new(src_node, mask_node, GSK_MASK_MODE_ALPHA);
+        gtk_snapshot_append_node(snapshot, masked);
+        gsk_render_node_unref(masked);
+        gsk_render_node_unref(mask_node);
+        gsk_render_node_unref(src_node);
+      }
+    };
+
     if (s.border_radii.any()) {
       GskRoundedRect rr;
       init_rounded_rect(&rr, &rect, s.border_radii);
       gtk_snapshot_push_rounded_clip(snapshot, &rr);
-      gtk_snapshot_append_texture(snapshot, d->texture, &dest);
+      draw_media();
       gtk_snapshot_pop(snapshot);
     } else {
       gtk_snapshot_push_clip(snapshot, &rect);
-      gtk_snapshot_append_texture(snapshot, d->texture, &dest);
+      draw_media();
       gtk_snapshot_pop(snapshot);
     }
   }
@@ -1012,6 +1054,54 @@ static void sync_focus_controller(CppshView* self) {
   }
 }
 
+static gboolean on_file_drop_received(GtkDropTarget*,
+                                      const GValue* value,
+                                      double x,
+                                      double y,
+                                      gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self || !self->data || !value) return FALSE;
+  if (!self->data->event_mask.has(cppsh::EventMask::kFileDrop) ||
+      !self->data->callbacks.on_file_drop) {
+    return FALSE;
+  }
+
+  cppsh::FileDropEvent ev;
+  ev.x = static_cast<cppsh::Points>(x);
+  ev.y = static_cast<cppsh::Points>(y);
+
+  if (G_VALUE_HOLDS(value, GDK_TYPE_FILE_LIST)) {
+    auto* file_list = static_cast<GdkFileList*>(g_value_get_boxed(value));
+    if (file_list) {
+      GSList* files = gdk_file_list_get_files(file_list);
+      for (GSList* l = files; l != nullptr; l = l->next) {
+        auto* f = G_FILE(l->data);
+        if (!f) continue;
+        if (char* p = g_file_get_path(f)) {
+          ev.paths.emplace_back(p);
+          g_free(p);
+        }
+        if (char* u = g_file_get_uri(f)) {
+          ev.uris.emplace_back(u);
+          g_free(u);
+        }
+      }
+      g_slist_free(files);
+    }
+  } else if (G_VALUE_HOLDS_STRING(value)) {
+    const char* s = g_value_get_string(value);
+    if (s) {
+      ev = cppsh::linux_platform::parse_uri_list_drop(s, ev.x, ev.y);
+    }
+  } else {
+    return FALSE;
+  }
+
+  if (ev.paths.empty() && ev.uris.empty()) return FALSE;
+  self->data->callbacks.on_file_drop(self->data->node_id, std::move(ev));
+  return TRUE;
+}
+
 static void on_overlay_backdrop_click(GtkGestureClick* /*gesture*/,
                                       int /*n_press*/,
                                       double x,
@@ -1249,13 +1339,35 @@ static gboolean on_input_pointer_drag_event(GtkEventControllerLegacy*,
   return FALSE;
 }
 
-// Async GTask image loader payload
+// Async GTask image/SVG loader payload
 struct AsyncImageJob {
   GWeakRef view_ref;
-  std::string path;
+  std::string source;
+  std::string cache_key;
+  bool is_svg = false;
+  float logical_w = 0.0f;
+  float logical_h = 0.0f;
+  float scale = 1.0f;
+  cppsh::ResizeMode resize_mode = cppsh::ResizeMode::Cover;
   uint64_t gen = 0;
 
-  AsyncImageJob(CppshView* v, std::string p, uint64_t g) : path(std::move(p)), gen(g) {
+  AsyncImageJob(CppshView* v,
+                std::string src,
+                std::string ckey,
+                bool svg,
+                float lw,
+                float lh,
+                float sc,
+                cppsh::ResizeMode rm,
+                uint64_t g)
+      : source(std::move(src)),
+        cache_key(std::move(ckey)),
+        is_svg(svg),
+        logical_w(lw),
+        logical_h(lh),
+        scale(sc),
+        resize_mode(rm),
+        gen(g) {
     g_weak_ref_init(&view_ref, v);
   }
   ~AsyncImageJob() { g_weak_ref_clear(&view_ref); }
@@ -1266,8 +1378,30 @@ static void async_image_worker(GTask* task,
                                gpointer task_data,
                                GCancellable* /*cancellable*/) {
   auto* job = static_cast<AsyncImageJob*>(task_data);
+  if (job->is_svg) {
+    std::string err_msg;
+    GdkTexture* tex = cppsh::linux_platform::rasterize_svg_to_texture(
+        job->source, job->logical_w, job->logical_h, job->scale, job->resize_mode, &err_msg);
+    if (!tex) {
+      g_task_return_new_error(
+          task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", err_msg.empty() ? "SVG rasterization failed" : err_msg.c_str());
+    } else {
+      g_task_return_pointer(task, tex, g_object_unref);
+    }
+    return;
+  }
+
   GError* err = nullptr;
-  GdkTexture* tex = gdk_texture_new_from_filename(job->path.c_str(), &err);
+  GdkTexture* tex = nullptr;
+  if (job->source.starts_with("file://")) {
+    char* filename = g_filename_from_uri(job->source.c_str(), nullptr, &err);
+    if (filename) {
+      tex = gdk_texture_new_from_filename(filename, &err);
+      g_free(filename);
+    }
+  } else {
+    tex = gdk_texture_new_from_filename(job->source.c_str(), &err);
+  }
   if (err) {
     g_task_return_error(task, err);
   } else {
@@ -1281,18 +1415,20 @@ static void async_image_finished(GObject* /*source*/, GAsyncResult* res, gpointe
   auto* tex = static_cast<GdkTexture*>(g_task_propagate_pointer(G_TASK(res), &err));
   if (err) {
     std::fprintf(stderr,
-                 "[cppsh-linux] failed to load image '%s': %s\n",
-                 job->path.c_str(),
+                 "[cppsh-linux] failed to load media '%s': %s\n",
+                 job->source.size() > 80 ? (job->source.substr(0, 80) + "...").c_str()
+                                         : job->source.c_str(),
                  err->message);
     g_error_free(err);
   } else if (tex) {
-    MainTextureCache::instance().put(job->path, tex);
+    MainTextureCache::instance().put(job->cache_key, tex);
     if (auto* obj = g_weak_ref_get(&job->view_ref)) {
       auto* self = CPPSH_VIEW(obj);
       if (self->data && self->data->image_load_gen == job->gen &&
-          self->data->loaded_image_source == job->path) {
+          self->data->loaded_texture_key == job->cache_key) {
         if (self->data->texture) g_object_unref(self->data->texture);
         self->data->texture = GDK_TEXTURE(g_object_ref(tex));
+        self->data->texture_scale = job->is_svg ? job->scale : 1.0f;
         gtk_widget_queue_draw(GTK_WIDGET(self));
       }
       g_object_unref(obj);
@@ -1300,6 +1436,103 @@ static void async_image_finished(GObject* /*source*/, GAsyncResult* res, gpointe
     g_object_unref(tex);
   }
   delete job;
+}
+
+static float cppsh_view_get_effective_scale(CppshView* self) noexcept {
+  if (!self || !self->data) return 1.0f;
+  auto* d = self->data;
+  if (d->has_explicit_scale && std::isfinite(d->scale_factor) && d->scale_factor > 0.0f) {
+    return d->scale_factor;
+  }
+  if (GtkNative* native = gtk_widget_get_native(GTK_WIDGET(self))) {
+    if (GdkSurface* surf = gtk_native_get_surface(native)) {
+      double frac = gdk_surface_get_scale(surf);
+      if (std::isfinite(frac) && frac > 0.0) {
+        return static_cast<float>(frac);
+      }
+    }
+  }
+  return static_cast<float>(std::max(1, gtk_widget_get_scale_factor(GTK_WIDGET(self))));
+}
+
+static void cppsh_view_refresh_media(CppshView* self, bool source_changed) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  if (d->kind != cppsh::ViewKind::Image && d->kind != cppsh::ViewKind::Icon) return;
+
+  const std::string& source =
+      (d->kind == cppsh::ViewKind::Icon) ? d->icon_props.source : d->image_props.source;
+  cppsh::ResizeMode rmode =
+      (d->kind == cppsh::ViewKind::Icon) ? d->icon_props.resize_mode : d->image_props.resize_mode;
+
+  if (source.empty()) {
+    ++d->image_load_gen;
+    if (d->texture) {
+      g_object_unref(d->texture);
+      d->texture = nullptr;
+    }
+    d->texture_scale = 1.0f;
+    d->loaded_image_source.clear();
+    d->loaded_texture_key.clear();
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+    return;
+  }
+
+  bool svg = cppsh::linux_platform::is_svg_source(source);
+  float scale = cppsh_view_get_effective_scale(self);
+  float lw = (d->frame.width > 0.0f)
+                 ? d->frame.width
+                 : static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
+  float lh = (d->frame.height > 0.0f)
+                 ? d->frame.height
+                 : static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  if (d->kind == cppsh::ViewKind::Icon) {
+    if (lw <= 0.0f && d->icon_props.size > 0.0f) lw = d->icon_props.size;
+    if (lh <= 0.0f && d->icon_props.size > 0.0f) lh = d->icon_props.size;
+  }
+
+  std::string cache_key = svg ? cppsh::linux_platform::make_svg_texture_cache_key(
+                                    source, lw, lh, scale, rmode)
+                              : (std::string("img:") + source);
+
+  if (!source_changed && cache_key == d->loaded_texture_key) {
+    return;
+  }
+
+  ++d->image_load_gen;
+  if (source_changed && d->texture) {
+    g_object_unref(d->texture);
+    d->texture = nullptr;
+    d->texture_scale = 1.0f;
+  }
+  d->loaded_image_source = source;
+  d->loaded_texture_key = cache_key;
+
+  // 1. Check main-thread texture cache first (O(1))
+  if (GdkTexture* cached = MainTextureCache::instance().get(cache_key)) {
+    if (d->texture) g_object_unref(d->texture);
+    d->texture = cached;
+    d->texture_scale = svg ? scale : 1.0f;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+    return;
+  }
+
+  // 2. Decode/rasterize off the main thread via GTK's GTask thread pool!
+  auto* job = new AsyncImageJob(
+      self, source, cache_key, svg, lw, lh, scale, rmode, d->image_load_gen);
+  GTask* task = g_task_new(nullptr, nullptr, async_image_finished, job);
+  g_task_set_task_data(task, job, nullptr);
+  g_task_run_in_thread(task, async_image_worker);
+  g_object_unref(task);
+}
+
+static void on_media_scale_notify(GObject* obj, GParamSpec*, gpointer) {
+  auto* self = CPPSH_VIEW(obj);
+  if (!self || !self->data) return;
+  if (!self->data->loaded_image_source.empty() &&
+      cppsh::linux_platform::is_svg_source(self->data->loaded_image_source)) {
+    cppsh_view_refresh_media(self, /*source_changed=*/false);
+  }
 }
 
 namespace cppsh::linux_platform {
@@ -1348,6 +1581,8 @@ CppshView* cppsh_view_new(NodeId id, ViewKind kind) {
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_PRIMARY);
     g_signal_connect(gesture, "released", G_CALLBACK(on_overlay_backdrop_click), self);
     gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(gesture));
+  } else if (kind == ViewKind::Image || kind == ViewKind::Icon) {
+    g_signal_connect(self, "notify::scale-factor", G_CALLBACK(on_media_scale_notify), nullptr);
   }
 
   return self;
@@ -1356,10 +1591,17 @@ CppshView* cppsh_view_new(NodeId id, ViewKind kind) {
 void cppsh_view_set_frame(CppshView* self, Bounds frame) {
   if (!self || !self->data) return;
   bool width_changed = std::fabs(self->data->frame.width - frame.width) > 0.01f;
+  bool height_changed = std::fabs(self->data->frame.height - frame.height) > 0.01f;
   self->data->frame = frame;
   if (width_changed && self->data->kind == ViewKind::Text && self->data->prepared_text &&
       !self->data->prepared_text->has_shaped_runs) {
     self->data->text_nodes_built = false;
+  }
+  if ((width_changed || height_changed) &&
+      (self->data->kind == ViewKind::Image || self->data->kind == ViewKind::Icon) &&
+      !self->data->loaded_image_source.empty() &&
+      is_svg_source(self->data->loaded_image_source)) {
+    cppsh_view_refresh_media(self, /*source_changed=*/false);
   }
   if (GtkWidget* parent = gtk_widget_get_parent(GTK_WIDGET(self))) {
     gtk_widget_queue_allocate(parent);
@@ -1406,6 +1648,20 @@ void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size) {
   self->data->scroll_content_size = content_size;
   float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
   float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  if (w <= 0.0f) w = self->data->frame.width;
+  if (h <= 0.0f) h = self->data->frame.height;
+  cppsh_view_clamp_scroll(self, w, h);
+  gtk_widget_queue_allocate(GTK_WIDGET(self));
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_set_scroll_offset(CppshView* self, Point offset) {
+  if (!self || !self->data || self->data->kind != ViewKind::Scroll) return;
+  self->data->scroll_offset = offset;
+  float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
+  float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  if (w <= 0.0f) w = self->data->frame.width;
+  if (h <= 0.0f) h = self->data->frame.height;
   cppsh_view_clamp_scroll(self, w, h);
   gtk_widget_queue_allocate(GTK_WIDGET(self));
   gtk_widget_queue_draw(GTK_WIDGET(self));
@@ -1523,30 +1779,31 @@ bool cppsh_view_filter_input_key(CppshView* self,
 void cppsh_view_set_image_props(CppshView* self, ImageProps props) {
   if (!self || !self->data) return;
   auto* d = self->data;
+  bool source_changed = (props.source != d->loaded_image_source);
   d->image_props = std::move(props);
-
-  if (d->image_props.source != d->loaded_image_source) {
-    ++d->image_load_gen;
-    if (d->texture) {
-      g_object_unref(d->texture);
-      d->texture = nullptr;
-    }
-    d->loaded_image_source = d->image_props.source;
-    if (!d->loaded_image_source.empty()) {
-      // 1. Check main-thread texture cache first (O(1))
-      if (GdkTexture* cached = MainTextureCache::instance().get(d->loaded_image_source)) {
-        d->texture = cached;
-      } else {
-        // 2. Decode off the main thread via GTK's GTask thread pool!
-        auto* job = new AsyncImageJob(self, d->loaded_image_source, d->image_load_gen);
-        GTask* task = g_task_new(nullptr, nullptr, async_image_finished, job);
-        g_task_set_task_data(task, job, nullptr);
-        g_task_run_in_thread(task, async_image_worker);
-        g_object_unref(task);
-      }
-    }
-  }
+  cppsh_view_refresh_media(self, source_changed);
   gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_set_icon_props(CppshView* self, IconProps props) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  bool source_changed = (props.source != d->loaded_image_source);
+  d->icon_props = std::move(props);
+  cppsh_view_refresh_media(self, source_changed);
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_set_scale_factor(CppshView* self, float scale_factor) {
+  if (!self || !self->data || !std::isfinite(scale_factor) || scale_factor <= 0.0f) return;
+  auto* d = self->data;
+  bool changed = !d->has_explicit_scale || std::fabs(d->scale_factor - scale_factor) > 0.001f;
+  d->scale_factor = scale_factor;
+  d->has_explicit_scale = true;
+  if (changed && (d->kind == ViewKind::Image || d->kind == ViewKind::Icon) &&
+      !d->loaded_image_source.empty() && is_svg_source(d->loaded_image_source)) {
+    cppsh_view_refresh_media(self, /*source_changed=*/false);
+  }
 }
 
 void cppsh_view_set_overlay_props(CppshView* self, OverlayProps props) {
@@ -1648,6 +1905,21 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
 
   // Focus controller
   sync_focus_controller(self);
+
+  // OS File / URI drop target
+  if (mask.has(EventMask::kFileDrop)) {
+    if (!d->drop_target) {
+      GtkDropTarget* dt = gtk_drop_target_new(G_TYPE_INVALID, GDK_ACTION_COPY);
+      GType gtypes[2] = {GDK_TYPE_FILE_LIST, G_TYPE_STRING};
+      gtk_drop_target_set_gtypes(dt, gtypes, 2);
+      g_signal_connect(dt, "drop", G_CALLBACK(on_file_drop_received), self);
+      gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(dt));
+      d->drop_target = dt;
+    }
+  } else if (d->drop_target) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->drop_target));
+    d->drop_target = nullptr;
+  }
 }
 
 void cppsh_view_set_focus_callbacks(CppshView* self,

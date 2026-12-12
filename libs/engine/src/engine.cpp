@@ -179,18 +179,49 @@ class HttpWorkerPool {
   std::atomic<bool> cancel_flag_{false};
 };
 
+// Settles any dynamic-height <List> layout feedback into the same atomic MountBatch.
+// Zero-cost O(1) branch when no dynamic lists exist.
+void settle_dynamic_lists(Core& core, JsRuntime& js, MountBatch& batch) {
+  if (!js.has_dynamic_lists()) return;
+  constexpr int kMaxSettlePasses = 4;
+  auto get_frame = [&core](NodeId id) { return core.node_frame(id); };
+  for (int pass = 0; pass < kMaxSettlePasses; ++pass) {
+    if (!js.sync_list_layouts(get_frame)) break;
+    auto follow_ops = js.take_ops();
+    if (follow_ops.empty()) break;
+    core.apply(follow_ops);
+    MountBatch next_batch = core.commit();
+    if (!next_batch.empty()) {
+      batch.commit_id = next_batch.commit_id;
+      batch.items.reserve(batch.items.size() + next_batch.items.size());
+      for (auto& item : next_batch.items) {
+        batch.items.push_back(std::move(item));
+      }
+    }
+  }
+}
+
+MountBatch commit_and_settle(Core& core, JsRuntime& js) {
+  auto ops = js.take_ops();
+  core.apply(ops);
+  MountBatch batch = core.commit();
+  settle_dynamic_lists(core, js, batch);
+  return batch;
+}
+
 }  // namespace
 
 // ==================== HeadlessEngine ====================\n
 
 HeadlessEngine::HeadlessEngine(std::shared_ptr<TextEngine> text_engine, Size initial_viewport)
-    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr, {}}) {}
+    : HeadlessEngine(Options{std::move(text_engine), nullptr, initial_viewport, nullptr, {}, {}}) {}
 
 HeadlessEngine::HeadlessEngine(Options options)
     : core_(std::move(options.text_engine)),
       registry_(std::move(options.registry)),
       http_transport_(std::move(options.http_transport)),
-      ws_transport_(std::move(options.ws_transport)) {
+      ws_transport_(std::move(options.ws_transport)),
+      desktop_services_(std::move(options.desktop_services)) {
   env_.window_size = options.initial_viewport;
   core_.set_viewport(options.initial_viewport);
   js_ = std::make_unique<JsRuntime>(registry_, make_services());
@@ -212,14 +243,106 @@ JsHostServices HeadlessEngine::make_services() {
     }
   };
   svc.clipboard_write = [this](uint64_t pid, std::string text) {
-    clipboard_text_ = std::move(text);
-    if (js_) {
-      js_->settle_promise(pid, NativeAsyncResult::resolve(NativeValue(nullptr)));
+    if (desktop_services_.clipboard_write_text) {
+      desktop_services_.clipboard_write_text(std::move(text), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else {
+      clipboard_text_ = std::move(text);
+      if (js_) {
+        js_->settle_promise(pid, NativeAsyncResult::resolve(NativeValue(nullptr)));
+      }
     }
   };
   svc.clipboard_read = [this](uint64_t pid) {
-    if (js_) {
+    if (desktop_services_.clipboard_read_text) {
+      desktop_services_.clipboard_read_text([this, pid](DesktopStringResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
       js_->settle_promise(pid, NativeAsyncResult::resolve(NativeValue(clipboard_text_)));
+    }
+  };
+  svc.clipboard_write_image = [this](uint64_t pid, ClipboardImage img) {
+    if (desktop_services_.clipboard_write_image) {
+      desktop_services_.clipboard_write_image(std::move(img), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else {
+      clipboard_image_ = std::move(img);
+      if (js_) js_->settle_desktop_promise(pid, DesktopVoidResult::success());
+    }
+  };
+  svc.clipboard_read_image = [this](uint64_t pid) {
+    if (desktop_services_.clipboard_read_image) {
+      desktop_services_.clipboard_read_image([this, pid](DesktopImageResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      if (clipboard_image_.has_value()) {
+        js_->settle_desktop_promise(pid, DesktopImageResult::ok_image(*clipboard_image_));
+      } else {
+        js_->settle_desktop_promise(pid, DesktopImageResult::empty());
+      }
+    }
+  };
+  svc.open_file_dialog = [this](uint64_t pid, OpenFileDialogOptions opts) {
+    if (desktop_services_.open_file_dialog) {
+      desktop_services_.open_file_dialog(std::move(opts), [this, pid](DesktopPathsResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopPathsResult::fail("openFileDialog desktop service unavailable"));
+    }
+  };
+  svc.open_folder_dialog = [this](uint64_t pid, OpenFolderDialogOptions opts) {
+    if (desktop_services_.open_folder_dialog) {
+      desktop_services_.open_folder_dialog(std::move(opts), [this, pid](DesktopPathsResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopPathsResult::fail("openFolderDialog desktop service unavailable"));
+    }
+  };
+  svc.save_file_dialog = [this](uint64_t pid, SaveFileDialogOptions opts) {
+    if (desktop_services_.save_file_dialog) {
+      desktop_services_.save_file_dialog(std::move(opts), [this, pid](DesktopPathResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopPathResult::fail("saveFileDialog desktop service unavailable"));
+    }
+  };
+  svc.open_external = [this](uint64_t pid, std::string uri) {
+    if (desktop_services_.open_external) {
+      desktop_services_.open_external(std::move(uri), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopVoidResult::fail("openExternal desktop service unavailable"));
+    }
+  };
+  svc.notify = [this](uint64_t pid, NotificationOptions opts) {
+    if (desktop_services_.notify) {
+      desktop_services_.notify(std::move(opts), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(pid, DesktopVoidResult::fail("notify desktop service unavailable"));
+    }
+  };
+  svc.window_action = [this](uint64_t pid, WindowActionRequest req) {
+    if (desktop_services_.window_action) {
+      desktop_services_.window_action(std::move(req), [this, pid](DesktopVoidResult res) {
+        if (js_) js_->settle_desktop_promise(pid, std::move(res));
+      });
+    } else if (js_) {
+      js_->settle_desktop_promise(
+          pid, DesktopVoidResult::fail("windowAction desktop service unavailable"));
     }
   };
   svc.post_async_result = [this](uint64_t pid, NativeAsyncResult res) {
@@ -262,9 +385,7 @@ TurnResult HeadlessEngine::load_module(std::string_view source, std::string_view
   TurnResult res;
   res.js = js_->eval_module(source, filename);
   if (!res.js.ok) return res;
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -284,69 +405,56 @@ TurnResult HeadlessEngine::reload_module(std::string_view source, std::string_vi
   core_.reset();
   core_.apply(ops);
   res.batch = core_.commit();
+  settle_dynamic_lists(core_, *js_, res.batch);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_press(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_press(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_change_text(NodeId node_id, std::string_view text) {
   TurnResult res;
   res.js = js_->dispatch_change_text(node_id, text);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_submit(NodeId node_id, std::string_view text) {
   TurnResult res;
   res.js = js_->dispatch_submit(node_id, text);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   TurnResult res;
   res.js = js_->dispatch_scroll(node_id, metrics);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_dismiss(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_dismiss(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_close(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_close(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_native_event(NodeId node_id, const NativeValue& payload) {
   TurnResult res;
   res.js = js_->dispatch_native_event(node_id, payload);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -376,20 +484,16 @@ TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key
         js_->sync_input_value(target, txt);
         auto r = js_->dispatch_change_text(target, txt);
         if (!r.ok) res.js = std::move(r);
-        auto ops = js_->take_ops();
-        core_.apply(ops);
       }
       if (res.js.ok && edit.submitted) {
         std::string txt = core_.input_text(target).value_or("");
         auto r = js_->dispatch_submit(target, txt);
         if (!r.ok) res.js = std::move(r);
-        auto ops = js_->take_ops();
-        core_.apply(ops);
       }
     }
   }
 
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -397,27 +501,21 @@ TurnResult HeadlessEngine::dispatch_key_up(NodeId node_id, const KeyEvent& key_e
   TurnResult res;
   res.js = js_->dispatch_key_up(node_id, key_event);
   res.default_prevented = res.js.default_prevented;
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_hover_in(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_hover_in(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_hover_out(NodeId node_id) {
   TurnResult res;
   res.js = js_->dispatch_hover_out(node_id);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -427,7 +525,7 @@ TurnResult HeadlessEngine::dispatch_focus(NodeId node_id) {
   auto ops = js_->take_ops();
   core_.apply(ops);
   core_.set_focused_node(js_->focused_node());
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -437,7 +535,7 @@ TurnResult HeadlessEngine::dispatch_blur(NodeId node_id) {
   auto ops = js_->take_ops();
   core_.apply(ops);
   core_.set_focused_node(js_->focused_node());
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -458,7 +556,7 @@ TurnResult HeadlessEngine::dispatch_pointer_down(NodeId node_id,
     }
     core_.handle_input_pointer_down(node_id, event.x, event.y, event.shift, click_count);
   }
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -474,7 +572,7 @@ TurnResult HeadlessEngine::dispatch_pointer_move(NodeId node_id, const PointerEv
   if (core_.is_input_node(target)) {
     core_.handle_input_pointer_move(target, adjusted.x, adjusted.y);
   }
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -490,16 +588,21 @@ TurnResult HeadlessEngine::dispatch_pointer_up(NodeId node_id, const PointerEven
   if (core_.is_input_node(target)) {
     core_.handle_input_pointer_up(target);
   }
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event) {
   TurnResult res;
   res.js = js_->dispatch_context_menu(node_id, event);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_file_drop(NodeId node_id, const FileDropEvent& event) {
+  TurnResult res;
+  res.js = js_->dispatch_file_drop(node_id, event);
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -529,11 +632,9 @@ TurnResult HeadlessEngine::dispatch_ime_commit(NodeId node_id, std::string_view 
       std::string txt = core_.input_text(target).value_or("");
       js_->sync_input_value(target, txt);
       res.js = js_->dispatch_change_text(target, txt);
-      auto ops = js_->take_ops();
-      core_.apply(ops);
     }
   }
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -543,13 +644,17 @@ MountBatch HeadlessEngine::resize(Size size) {
   auto ops = js_->take_ops();
   core_.apply(ops);
   core_.set_viewport(size);
-  return core_.commit();
+  MountBatch batch = core_.commit();
+  settle_dynamic_lists(core_, *js_, batch);
+  return batch;
 }
 
 MountBatch HeadlessEngine::resize_window(NodeId window_id, Size size) {
   if (window_id == kRootNodeId) return resize(size);
   core_.set_window_size(window_id, size);
-  return core_.commit();
+  MountBatch batch = core_.commit();
+  settle_dynamic_lists(core_, *js_, batch);
+  return batch;
 }
 
 TurnResult HeadlessEngine::set_color_scheme(ColorScheme scheme) {
@@ -557,9 +662,7 @@ TurnResult HeadlessEngine::set_color_scheme(ColorScheme scheme) {
   env_.color_scheme = scheme;
   js_->set_env(env_);
   res.js = js_->drain_jobs();
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -569,9 +672,7 @@ TurnResult HeadlessEngine::set_scale_factor(float scale) {
   core_.set_scale_factor(scale);
   js_->set_env(env_);
   res.js = js_->drain_jobs();
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -605,18 +706,14 @@ TurnResult HeadlessEngine::advance_time(uint64_t ms) {
   }
 
   now_ms_ = target;
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_ws_event(const WsEvent& event) {
   TurnResult res;
   res.js = js_->dispatch_ws_event(event);
-  auto ops = js_->take_ops();
-  core_.apply(ops);
-  res.batch = core_.commit();
+  res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
@@ -743,6 +840,9 @@ void Engine::dispatch_ime_commit(NodeId node_id, std::string text) {
   inbox_->push(CmdImeCommit{node_id, std::move(text)});
 }
 
+void Engine::dispatch_file_drop(NodeId node_id, FileDropEvent event) {
+  inbox_->push(CmdFileDrop{node_id, std::move(event)});
+}
 void Engine::resize(Size size) {
   resize_window(kRootNodeId, size);
 }
@@ -804,10 +904,12 @@ void Engine::thread_main() {
   uint64_t runtime_gen = 1;
   std::vector<LiveTimer> live_timers;
   std::string fallback_clipboard;
+  std::optional<ClipboardImage> fallback_clipboard_image;
 
   auto inbox = inbox_;
   auto transport = config_.http_transport;
   auto clipboard = config_.clipboard;
+  auto desktop = config_.desktop_services;
 
   auto make_services = [&](uint64_t gen) -> JsHostServices {
     JsHostServices svc;
@@ -831,9 +933,13 @@ void Engine::thread_main() {
         }
       });
     };
-    svc.clipboard_write = [inbox, clipboard, &fallback_clipboard, gen](uint64_t pid,
-                                                                       std::string text) {
-      if (clipboard.write_text) {
+    svc.clipboard_write = [inbox, clipboard, desktop, &fallback_clipboard, gen](uint64_t pid,
+                                                                                std::string text) {
+      if (desktop.clipboard_write_text) {
+        desktop.clipboard_write_text(std::move(text), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else if (clipboard.write_text) {
         clipboard.write_text(std::move(text), [inbox, gen, pid](NativeAsyncResult res) {
           inbox->push(CmdSettlePromise{gen, pid, std::move(res)});
         });
@@ -842,14 +948,101 @@ void Engine::thread_main() {
         inbox->push(CmdSettlePromise{gen, pid, NativeAsyncResult::resolve(NativeValue(nullptr))});
       }
     };
-    svc.clipboard_read = [inbox, clipboard, &fallback_clipboard, gen](uint64_t pid) {
-      if (clipboard.read_text) {
+    svc.clipboard_read = [inbox, clipboard, desktop, &fallback_clipboard, gen](uint64_t pid) {
+      if (desktop.clipboard_read_text) {
+        desktop.clipboard_read_text([inbox, gen, pid](DesktopStringResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else if (clipboard.read_text) {
         clipboard.read_text([inbox, gen, pid](NativeAsyncResult res) {
           inbox->push(CmdSettlePromise{gen, pid, std::move(res)});
         });
       } else {
         inbox->push(
             CmdSettlePromise{gen, pid, NativeAsyncResult::resolve(NativeValue(fallback_clipboard))});
+      }
+    };
+    svc.clipboard_write_image = [inbox, desktop, &fallback_clipboard_image, gen](
+                                    uint64_t pid, ClipboardImage img) {
+      if (desktop.clipboard_write_image) {
+        desktop.clipboard_write_image(std::move(img), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        fallback_clipboard_image = std::move(img);
+        inbox->push(CmdSettleDesktopPromise{gen, pid, DesktopVoidResult::success()});
+      }
+    };
+    svc.clipboard_read_image = [inbox, desktop, &fallback_clipboard_image, gen](uint64_t pid) {
+      if (desktop.clipboard_read_image) {
+        desktop.clipboard_read_image([inbox, gen, pid](DesktopImageResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else if (fallback_clipboard_image.has_value()) {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopImageResult::ok_image(*fallback_clipboard_image)});
+      } else {
+        inbox->push(CmdSettleDesktopPromise{gen, pid, DesktopImageResult::empty()});
+      }
+    };
+    svc.open_file_dialog = [inbox, desktop, gen](uint64_t pid, OpenFileDialogOptions opts) {
+      if (desktop.open_file_dialog) {
+        desktop.open_file_dialog(std::move(opts), [inbox, gen, pid](DesktopPathsResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopPathsResult::fail("openFileDialog desktop service unavailable")});
+      }
+    };
+    svc.open_folder_dialog = [inbox, desktop, gen](uint64_t pid, OpenFolderDialogOptions opts) {
+      if (desktop.open_folder_dialog) {
+        desktop.open_folder_dialog(std::move(opts), [inbox, gen, pid](DesktopPathsResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopPathsResult::fail("openFolderDialog desktop service unavailable")});
+      }
+    };
+    svc.save_file_dialog = [inbox, desktop, gen](uint64_t pid, SaveFileDialogOptions opts) {
+      if (desktop.save_file_dialog) {
+        desktop.save_file_dialog(std::move(opts), [inbox, gen, pid](DesktopPathResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopPathResult::fail("saveFileDialog desktop service unavailable")});
+      }
+    };
+    svc.open_external = [inbox, desktop, gen](uint64_t pid, std::string uri) {
+      if (desktop.open_external) {
+        desktop.open_external(std::move(uri), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopVoidResult::fail("openExternal desktop service unavailable")});
+      }
+    };
+    svc.notify = [inbox, desktop, gen](uint64_t pid, NotificationOptions opts) {
+      if (desktop.notify) {
+        desktop.notify(std::move(opts), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopVoidResult::fail("notify desktop service unavailable")});
+      }
+    };
+    svc.window_action = [inbox, desktop, gen](uint64_t pid, WindowActionRequest req) {
+      if (desktop.window_action) {
+        desktop.window_action(std::move(req), [inbox, gen, pid](DesktopVoidResult res) {
+          inbox->push(CmdSettleDesktopPromise{gen, pid, std::move(res)});
+        });
+      } else {
+        inbox->push(CmdSettleDesktopPromise{
+            gen, pid, DesktopVoidResult::fail("windowAction desktop service unavailable")});
       }
     };
     svc.post_async_result = [inbox, gen](uint64_t pid, NativeAsyncResult res) {
@@ -887,9 +1080,7 @@ void Engine::thread_main() {
   };
 
   auto flush_commit = [&]() {
-    auto ops = js->take_ops();
-    core.apply(ops);
-    auto batch = core.commit();
+    auto batch = commit_and_settle(core, *js);
     if (!batch.empty() && config_.on_mount) {
       config_.on_mount(std::move(batch));
     }
@@ -985,14 +1176,23 @@ void Engine::thread_main() {
           if (core.is_input_node(target)) {
             InputEditResult edit = core.handle_input_key_down(target, kd->key_event);
             if (edit.clipboard_write.has_value()) {
-              if (clipboard.write_text) {
+              if (desktop.clipboard_write_text) {
+                desktop.clipboard_write_text(*edit.clipboard_write, {});
+              } else if (clipboard.write_text) {
                 clipboard.write_text(*edit.clipboard_write, {});
               } else {
                 fallback_clipboard = *edit.clipboard_write;
               }
             }
             if (edit.request_paste) {
-              if (clipboard.read_text) {
+              if (desktop.clipboard_read_text) {
+                uint64_t cur_gen = runtime_gen;
+                desktop.clipboard_read_text([inbox, cur_gen, target](DesktopStringResult r) {
+                  if (r.ok) {
+                    inbox->push(CmdInputPaste{cur_gen, target, std::move(r.value)});
+                  }
+                });
+              } else if (clipboard.read_text) {
                 uint64_t cur_gen = runtime_gen;
                 clipboard.read_text([inbox, cur_gen, target](NativeAsyncResult r) {
                   if (r.ok && r.value.is_string()) {
@@ -1102,6 +1302,9 @@ void Engine::thread_main() {
           }
           needs_commit = true;
         }
+      } else if (auto* fd = std::get_if<CmdFileDrop>(&cmd)) {
+        report_eval(js->dispatch_file_drop(fd->node_id, fd->event), false);
+        needs_commit = true;
       } else if (auto* rsz = std::get_if<CmdResize>(&cmd)) {
         if (rsz->window_id == kRootNodeId) {
           env.window_size = rsz->size;
@@ -1123,6 +1326,11 @@ void Engine::thread_main() {
       } else if (auto* sp = std::get_if<CmdSettlePromise>(&cmd)) {
         if (sp->generation == runtime_gen) {
           report_eval(js->settle_promise(sp->promise_id, sp->result), false);
+          needs_commit = true;
+        }
+      } else if (auto* sdp = std::get_if<CmdSettleDesktopPromise>(&cmd)) {
+        if (sdp->generation == runtime_gen) {
+          report_eval(js->settle_desktop_promise(sdp->promise_id, sdp->result), false);
           needs_commit = true;
         }
       } else if (auto* sf = std::get_if<CmdSettleFetch>(&cmd)) {

@@ -53,6 +53,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   release_handler(pointer_move_handlers, id);
   release_handler(pointer_up_handlers, id);
   release_handler(context_menu_handlers, id);
+  release_handler(file_drop_handlers, id);
   for (auto it = pointer_captures.begin(); it != pointer_captures.end();) {
     if (it->second == id) {
       ops.push_back(OpSetPointerCapture{id, it->first, false});
@@ -66,6 +67,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   scroll_configs.erase(id);
   input_props.erase(id);
   image_props.erase(id);
+  icon_props.erase(id);
   overlay_props.erase(id);
   window_props.erase(id);
   native_props.erase(id);
@@ -310,6 +312,28 @@ void JsRuntime::Impl::insert_dynamic_child(NodeId parent_id, JSValueConst access
 
 std::string JsRuntime::Impl::resolve_asset_path(const std::string& raw) const {
   if (raw.empty()) return {};
+  std::string_view sv(raw);
+  while (!sv.empty() &&
+         (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\r' || sv.front() == '\n')) {
+    sv.remove_prefix(1);
+  }
+  auto starts_with_ci = [](std::string_view s, std::string_view prefix) noexcept {
+    if (s.size() < prefix.size()) return false;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+      unsigned char a = static_cast<unsigned char>(s[i]);
+      unsigned char b = static_cast<unsigned char>(prefix[i]);
+      if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b - 'A' + 'a');
+      if (a != b) return false;
+    }
+    return true;
+  };
+  // Preserve inline SVG markup and URI schemes as-is (never join against base_dir)
+  if (starts_with_ci(sv, "<svg") || starts_with_ci(sv, "<?xml") ||
+      starts_with_ci(sv, "data:") || starts_with_ci(sv, "file:") ||
+      starts_with_ci(sv, "http://") || starts_with_ci(sv, "https://")) {
+    return raw;
+  }
   std::filesystem::path p(raw);
   if (p.is_absolute() || base_dir.empty()) {
     return raw;
@@ -430,6 +454,10 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
   }
   if (key == "onContextMenu") {
     set_event_handler(context_menu_handlers, id, EventMask::kContextMenu, val);
+    return;
+  }
+  if (key == "onFileDrop") {
+    set_event_handler(file_drop_handlers, id, EventMask::kFileDrop, val);
     return;
   }
 
@@ -565,8 +593,67 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
       else if (m == "stretch") img.resize_mode = ResizeMode::Stretch;
       else if (m == "center") img.resize_mode = ResizeMode::Center;
       changed = true;
+    } else if (key == "tintColor") {
+      if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        if (img.tint_color.has_value()) {
+          img.tint_color.reset();
+          changed = true;
+        }
+      } else if (JS_IsString(val)) {
+        if (auto c = Color::parse(js_to_std_string(ctx, val))) {
+          img.tint_color = *c;
+          changed = true;
+        }
+      }
     }
     if (changed) ops.push_back(OpSetImageProps{id, img});
+    return;
+  }
+
+  if (tag == Tag::Icon) {
+    auto& ic = icon_props[id];
+    bool changed = false;
+    if (key == "source") {
+      std::string raw;
+      if (JS_IsString(val)) {
+        raw = js_to_std_string(ctx, val);
+      } else if (JS_IsObject(val) && !JS_IsNull(val)) {
+        JSValue uri = JS_GetProperty(ctx, val, atoms.uri);
+        if (JS_IsString(uri)) raw = js_to_std_string(ctx, uri);
+        JS_FreeValue(ctx, uri);
+      }
+      ic.source = resolve_asset_path(raw);
+      changed = true;
+    } else if (key == "svg") {
+      ic.source = (JS_IsNull(val) || JS_IsUndefined(val)) ? "" : js_to_std_string(ctx, val);
+      changed = true;
+    } else if (key == "size" && JS_IsNumber(val)) {
+      double sz = 0.0;
+      if (JS_ToFloat64(ctx, &sz, val) == 0 && std::isfinite(sz) && sz > 0.0) {
+        ic.size = static_cast<Points>(sz);
+        changed = true;
+      }
+    } else if (key == "resizeMode" && JS_IsString(val)) {
+      std::string m = js_to_std_string(ctx, val);
+      if (m == "cover") ic.resize_mode = ResizeMode::Cover;
+      else if (m == "contain") ic.resize_mode = ResizeMode::Contain;
+      else if (m == "stretch") ic.resize_mode = ResizeMode::Stretch;
+      else if (m == "center") ic.resize_mode = ResizeMode::Center;
+      changed = true;
+    } else if (key == "color" || key == "tintColor") {
+      if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        if (ic.tint_color.has_value()) {
+          ic.tint_color.reset();
+          changed = true;
+        }
+      } else if (JS_IsString(val)) {
+        if (auto c = Color::parse(js_to_std_string(ctx, val))) {
+          ic.tint_color = *c;
+          changed = true;
+        }
+      }
+    }
+    if (changed) ops.push_back(OpSetIconProps{id, ic});
     return;
   }
 
@@ -618,6 +705,32 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
       double h = 0;
       JS_ToFloat64(ctx, &h, val);
       wp.height = static_cast<float>(h);
+      changed = true;
+    } else if (key == "decorated") {
+      wp.decorated = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "resizable") {
+      wp.resizable = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "maximized") {
+      wp.maximized = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "fullscreen") {
+      wp.fullscreen = JS_ToBool(ctx, val) > 0;
+      changed = true;
+    } else if (key == "customTitlebar") {
+      wp.titlebar_style = (JS_ToBool(ctx, val) > 0) ? TitlebarStyle::Custom : TitlebarStyle::Default;
+      changed = true;
+    } else if (key == "titlebarStyle" && JS_IsString(val)) {
+      std::string s = js_to_std_string(ctx, val);
+      if (s == "custom") wp.titlebar_style = TitlebarStyle::Custom;
+      else if (s == "hidden") wp.titlebar_style = TitlebarStyle::Hidden;
+      else wp.titlebar_style = TitlebarStyle::Default;
+      changed = true;
+    } else if (key == "titlebarHeight" && JS_IsNumber(val)) {
+      double h = 0;
+      JS_ToFloat64(ctx, &h, val);
+      wp.titlebar_height = std::max(0.0f, static_cast<float>(h));
       changed = true;
     }
     if (changed) ops.push_back(OpSetWindowProps{id, wp});

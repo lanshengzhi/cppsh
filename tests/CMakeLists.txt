@@ -9,6 +9,9 @@ add_executable(cppsh_tests
   test_rich_text_borders.cpp
   test_keyboard_focus.cpp
   test_websocket.cpp
+  test_variable_list.cpp
+  test_svg_icons.cpp
+  test_desktop_services.cpp
   test_multiline_input.cpp
 )
 

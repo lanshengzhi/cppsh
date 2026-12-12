@@ -35,6 +35,7 @@ struct ViewEventCallbacks {
   std::function<void(NodeId, PointerEvent)> on_pointer_move;
   std::function<void(NodeId, PointerEvent)> on_pointer_up;
   std::function<void(NodeId, ContextMenuEvent)> on_context_menu;
+  std::function<void(NodeId, FileDropEvent)> on_file_drop;
 };
 
 struct InputEventCallbacks {
@@ -54,6 +55,7 @@ void cppsh_view_set_anim_transform(CppshView* self, AnimTransform transform);
 void cppsh_view_set_text_layout(CppshView* self, std::shared_ptr<const PreparedText> layout);
 void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
+void cppsh_view_set_scroll_offset(CppshView* self, Point offset);
 void cppsh_view_set_input_props(CppshView* self, InputProps props);
 void cppsh_view_set_input_state(CppshView* self, InputRenderState state);
 void cppsh_view_set_input_callbacks(CppshView* self, InputEventCallbacks callbacks);
@@ -66,6 +68,8 @@ bool cppsh_view_filter_input_key(CppshView* self,
                                  GdkModifierType mods,
                                  std::string& out_committed_text);
 void cppsh_view_set_image_props(CppshView* self, ImageProps props);
+void cppsh_view_set_icon_props(CppshView* self, IconProps props);
+void cppsh_view_set_scale_factor(CppshView* self, float scale_factor);
 void cppsh_view_set_overlay_props(CppshView* self, OverlayProps props);
 void cppsh_view_attach_native_widget(
     CppshView* self,
