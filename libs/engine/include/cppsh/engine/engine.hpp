@@ -29,6 +29,12 @@ struct TurnResult {
 
 using HttpTransport = std::function<HttpResponse(const HttpRequest&)>;
 
+struct WsTransport {
+  std::function<void(uint64_t ws_id, WsConnectRequest req)> connect;
+  std::function<void(uint64_t ws_id, WsFrame frame)> send;
+  std::function<void(uint64_t ws_id, uint16_t code, std::string reason)> close;
+};
+
 struct ClipboardBackend {
   std::function<void(std::string text, std::function<void(NativeAsyncResult)> done)> write_text;
   std::function<void(std::function<void(NativeAsyncResult)> done)> read_text;
@@ -42,6 +48,7 @@ class HeadlessEngine {
     std::shared_ptr<const NativeRegistry> registry;
     Size initial_viewport{480.0f, 640.0f};
     HttpTransport http_transport;
+    WsTransport ws_transport;
   };
 
   explicit HeadlessEngine(std::shared_ptr<TextEngine> text_engine = nullptr,
@@ -75,6 +82,7 @@ class HeadlessEngine {
 
   // Advances virtual clock by `ms` milliseconds and fires all due timers in order.
   TurnResult advance_time(uint64_t ms);
+  TurnResult dispatch_ws_event(const WsEvent& event);
 
   [[nodiscard]] Core& core() noexcept { return core_; }
   [[nodiscard]] const Core& core() const noexcept { return core_; }
@@ -94,6 +102,7 @@ class HeadlessEngine {
   Core core_;
   std::shared_ptr<const NativeRegistry> registry_;
   HttpTransport http_transport_;
+  WsTransport ws_transport_;
   EnvState env_{};
   std::string clipboard_text_;
   std::unordered_map<std::string, std::string> storage_;
@@ -248,6 +257,10 @@ class Engine {
     uint64_t promise_id = 0;
     HttpResponse response;
   };
+  struct CmdWsEvent {
+    uint64_t generation = 0;
+    WsEvent event;
+  };
   struct CmdStop {};
 
   using Command = std::variant<CmdLoad,
@@ -272,6 +285,7 @@ class Engine {
                                CmdScaleFactor,
                                CmdSettlePromise,
                                CmdSettleFetch,
+                               CmdWsEvent,
                                CmdStop>;
 
   struct SharedInbox {
