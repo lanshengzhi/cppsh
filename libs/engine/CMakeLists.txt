@@ -1,5 +1,6 @@
 add_library(cppsh_engine STATIC
   src/http_curl.cpp
+  src/ws_curl.cpp
   src/engine.cpp
 )
 

@@ -406,6 +406,88 @@ declare function fetch(
   url: string,
   init?: { method?: string; headers?: Record<string, string>; body?: string }
 ): Promise<FetchResponse>;
+
+interface WebSocketOptions {
+  unixSocketPath?: string;
+  protocols?: string | string[];
+  headers?: Record<string, string>;
+}
+
+interface WebSocketEvent {
+  type: "open";
+  target: WebSocket;
+}
+
+interface WebSocketMessageEvent {
+  type: "message";
+  data: string | ArrayBuffer | Uint8Array;
+  target: WebSocket;
+}
+
+interface WebSocketErrorEvent {
+  type: "error";
+  message: string;
+  target: WebSocket;
+}
+
+interface WebSocketCloseEvent {
+  type: "close";
+  code: number;
+  reason: string;
+  wasClean: boolean;
+  target: WebSocket;
+}
+
+type WebSocketBinaryType = "arraybuffer" | "uint8array";
+
+interface WebSocketEventMap {
+  open: WebSocketEvent;
+  message: WebSocketMessageEvent;
+  error: WebSocketErrorEvent;
+  close: WebSocketCloseEvent;
+}
+
+declare class WebSocket {
+  static readonly CONNECTING: 0;
+  static readonly OPEN: 1;
+  static readonly CLOSING: 2;
+  static readonly CLOSED: 3;
+
+  readonly CONNECTING: 0;
+  readonly OPEN: 1;
+  readonly CLOSING: 2;
+  readonly CLOSED: 3;
+
+  readonly url: string;
+  readonly readyState: 0 | 1 | 2 | 3;
+  readonly protocol: string;
+  readonly extensions: string;
+  readonly bufferedAmount: number;
+  binaryType: WebSocketBinaryType;
+
+  onopen: ((event: WebSocketEvent) => void) | null;
+  onmessage: ((event: WebSocketMessageEvent) => void) | null;
+  onerror: ((event: WebSocketErrorEvent) => void) | null;
+  onclose: ((event: WebSocketCloseEvent) => void) | null;
+
+  constructor(
+    url: string,
+    protocolsOrOptions?: string | string[] | WebSocketOptions,
+    options?: WebSocketOptions
+  );
+
+  send(data: string | ArrayBuffer | ArrayBufferView): void;
+  close(code?: number, reason?: string): void;
+
+  addEventListener<K extends keyof WebSocketEventMap>(
+    type: K,
+    listener: (event: WebSocketEventMap[K]) => void
+  ): void;
+  removeEventListener<K extends keyof WebSocketEventMap>(
+    type: K,
+    listener: (event: WebSocketEventMap[K]) => void
+  ): void;
+}
 declare function setTimeout(fn: () => void, ms?: number): number;
 declare function clearTimeout(id: number): void;
 declare function setInterval(fn: () => void, ms?: number): number;
