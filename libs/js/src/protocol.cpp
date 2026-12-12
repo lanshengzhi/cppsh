@@ -414,6 +414,20 @@ void decode_single_style_obj(JSContext* ctx,
       case StyleKey::Focusable:
         s.view.focusable = JS_ToBool(ctx, v) > 0;
         break;
+      case StyleKey::Cursor:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "auto") s.view.cursor = Cursor::Auto;
+          else if (sv == "default") s.view.cursor = Cursor::Default;
+          else if (sv == "pointer") s.view.cursor = Cursor::Pointer;
+          else if (sv == "text") s.view.cursor = Cursor::Text;
+          else if (sv == "col-resize") s.view.cursor = Cursor::ColResize;
+          else if (sv == "row-resize") s.view.cursor = Cursor::RowResize;
+          else if (sv == "grab") s.view.cursor = Cursor::Grab;
+          else if (sv == "grabbing") s.view.cursor = Cursor::Grabbing;
+          else if (sv == "not-allowed") s.view.cursor = Cursor::NotAllowed;
+        }
+        break;
       case StyleKey::Transform:
         if (out_anim && JS_IsObject(v)) {
           auto check = [&](JSAtom a, AnimProp p) {

@@ -220,6 +220,11 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, uint32_t> hover_out_handlers;
   std::unordered_map<NodeId, uint32_t> focus_handlers;
   std::unordered_map<NodeId, uint32_t> blur_handlers;
+  std::unordered_map<NodeId, uint32_t> pointer_down_handlers;
+  std::unordered_map<NodeId, uint32_t> pointer_move_handlers;
+  std::unordered_map<NodeId, uint32_t> pointer_up_handlers;
+  std::unordered_map<NodeId, uint32_t> context_menu_handlers;
+  std::unordered_map<int32_t, NodeId> pointer_captures;
 
   std::unordered_map<NodeId, ScrollConfig> scroll_configs;
   std::unordered_map<NodeId, InputProps> input_props;
@@ -425,11 +430,44 @@ struct JsRuntime::Impl {
     return signal_values[id.index];
   }
 
+  void set_pointer_capture(NodeId id, int32_t pointer_id) {
+    if (id == kInvalidNodeId || (id != kRootNodeId && !has_node_tag(id))) return;
+    auto it = pointer_captures.find(pointer_id);
+    if (it != pointer_captures.end()) {
+      if (it->second == id) return;
+      ops.push_back(OpSetPointerCapture{it->second, pointer_id, false});
+    }
+    pointer_captures[pointer_id] = id;
+    ops.push_back(OpSetPointerCapture{id, pointer_id, true});
+  }
+
+  void release_pointer_capture(NodeId id, int32_t pointer_id) {
+    auto it = pointer_captures.find(pointer_id);
+    if (it != pointer_captures.end() && it->second == id) {
+      pointer_captures.erase(it);
+      ops.push_back(OpSetPointerCapture{id, pointer_id, false});
+    }
+  }
+
+  [[nodiscard]] bool has_pointer_capture(NodeId id, int32_t pointer_id) const noexcept {
+    auto it = pointer_captures.find(pointer_id);
+    return it != pointer_captures.end() && it->second == id;
+  }
+
+  [[nodiscard]] NodeId pointer_capture_target(int32_t pointer_id) const noexcept {
+    auto it = pointer_captures.find(pointer_id);
+    return (it != pointer_captures.end()) ? it->second : kInvalidNodeId;
+  }
+
   // ---- Lifecycle & GC (runtime.cpp) ----
   Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices svc);
   ~Impl();
   static void gc_root_mark(JSRuntime* rt, JSValueConst val, JS_MarkFunc* mark_func);
   static void node_finalizer(JSRuntime* rt, JSValue val);
+  static JSValue js_node_set_pointer_capture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_release_pointer_capture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_has_pointer_capture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  JSValue make_pointer_event_js(NodeId target_id, const PointerEvent& event);
   static int init_mod_cppsh(JSContext* ctx, JSModuleDef* m);
   static int init_mod_rt(JSContext* ctx, JSModuleDef* m);
   static int init_mod_desktop(JSContext* ctx, JSModuleDef* m);

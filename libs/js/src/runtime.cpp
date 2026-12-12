@@ -16,6 +16,118 @@ void JsRuntime::Impl::gc_root_mark(JSRuntime* rt, JSValueConst /*val*/, JS_MarkF
 
 void JsRuntime::Impl::node_finalizer(JSRuntime* /*rt*/, JSValue /*val*/) {}
 
+JSValue JsRuntime::Impl::js_node_set_pointer_capture(JSContext* ctx,
+                                                     JSValueConst this_val,
+                                                     int argc,
+                                                     JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  NodeId id = self ? self->unwrap_node(this_val) : kInvalidNodeId;
+  if (id == kInvalidNodeId) return JS_UNDEFINED;
+  int32_t pointer_id = 1;
+  if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    JS_ToInt32(ctx, &pointer_id, argv[0]);
+  }
+  self->set_pointer_capture(id, pointer_id);
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_node_release_pointer_capture(JSContext* ctx,
+                                                         JSValueConst this_val,
+                                                         int argc,
+                                                         JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  NodeId id = self ? self->unwrap_node(this_val) : kInvalidNodeId;
+  if (id == kInvalidNodeId) return JS_UNDEFINED;
+  int32_t pointer_id = 1;
+  if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    JS_ToInt32(ctx, &pointer_id, argv[0]);
+  }
+  self->release_pointer_capture(id, pointer_id);
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_node_has_pointer_capture(JSContext* ctx,
+                                                     JSValueConst this_val,
+                                                     int argc,
+                                                     JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  NodeId id = self ? self->unwrap_node(this_val) : kInvalidNodeId;
+  if (id == kInvalidNodeId) return JS_FALSE;
+  int32_t pointer_id = 1;
+  if (argc >= 1 && !JS_IsUndefined(argv[0]) && !JS_IsNull(argv[0])) {
+    JS_ToInt32(ctx, &pointer_id, argv[0]);
+  }
+  return JS_NewBool(ctx, self->has_pointer_capture(id, pointer_id) ? 1 : 0);
+}
+
+JSValue JsRuntime::Impl::make_pointer_event_js(NodeId target_id, const PointerEvent& event) {
+  JSValue ev = JS_NewObject(ctx);
+  JS_DefinePropertyValueStr(ctx, ev, "x", JS_NewFloat64(ctx, event.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "y", JS_NewFloat64(ctx, event.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "clientX", JS_NewFloat64(ctx, event.client_x), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "clientY", JS_NewFloat64(ctx, event.client_y), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "button", JS_NewInt32(ctx, event.button), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "buttons", JS_NewUint32(ctx, event.buttons), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "pointerId", JS_NewInt32(ctx, event.pointer_id), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "ctrl", JS_NewBool(ctx, event.ctrl ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "shift", JS_NewBool(ctx, event.shift ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "alt", JS_NewBool(ctx, event.alt ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "meta", JS_NewBool(ctx, event.meta ? 1 : 0), JS_PROP_C_W_E);
+
+  JSValue data[2] = {JS_NewUint32(ctx, target_id), JS_NewInt32(ctx, event.pointer_id)};
+  JSValue set_fn = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        auto* self = from_ctx(c);
+        uint32_t nid = 0;
+        int32_t pid = 1;
+        JS_ToUint32(c, &nid, d[0]);
+        JS_ToInt32(c, &pid, d[1]);
+        if (self) self->set_pointer_capture(static_cast<NodeId>(nid), pid);
+        return JS_UNDEFINED;
+      },
+      0,
+      0,
+      2,
+      data);
+  JSValue rel_fn = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        auto* self = from_ctx(c);
+        uint32_t nid = 0;
+        int32_t pid = 1;
+        JS_ToUint32(c, &nid, d[0]);
+        JS_ToInt32(c, &pid, d[1]);
+        if (self) self->release_pointer_capture(static_cast<NodeId>(nid), pid);
+        return JS_UNDEFINED;
+      },
+      0,
+      0,
+      2,
+      data);
+  JSValue has_fn = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        auto* self = from_ctx(c);
+        uint32_t nid = 0;
+        int32_t pid = 1;
+        JS_ToUint32(c, &nid, d[0]);
+        JS_ToInt32(c, &pid, d[1]);
+        return JS_NewBool(c, (self && self->has_pointer_capture(static_cast<NodeId>(nid), pid)) ? 1 : 0);
+      },
+      0,
+      0,
+      2,
+      data);
+  JS_FreeValue(ctx, data[0]);
+  JS_FreeValue(ctx, data[1]);
+
+  JS_DefinePropertyValueStr(ctx, ev, "setPointerCapture", set_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "releasePointerCapture", rel_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, ev, "hasPointerCapture", has_fn, JS_PROP_C_W_E);
+  return ev;
+}
+
 // ---- Built-in ES Module initializers ----
 int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
   auto* self = from_ctx(ctx);
@@ -233,6 +345,26 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
   node_def.class_name = "CppshNode";
   node_def.finalizer = &Impl::node_finalizer;
   JS_NewClass(rt, node_class_id, &node_def);
+  JSValue node_proto = JS_NewObject(ctx);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "setPointerCapture",
+      JS_NewCFunction(ctx, &Impl::js_node_set_pointer_capture, "setPointerCapture", 1),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "releasePointerCapture",
+      JS_NewCFunction(ctx, &Impl::js_node_release_pointer_capture, "releasePointerCapture", 1),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "hasPointerCapture",
+      JS_NewCFunction(ctx, &Impl::js_node_has_pointer_capture, "hasPointerCapture", 1),
+      JS_PROP_C_W_E);
+  JS_SetClassProto(ctx, node_class_id, node_proto);
 
   JS_NewClassID(rt, &gc_root_class_id);
   JSClassDef gc_def{};
@@ -344,6 +476,11 @@ JsRuntime::Impl::~Impl() {
   hover_out_handlers.clear();
   focus_handlers.clear();
   blur_handlers.clear();
+  pointer_down_handlers.clear();
+  pointer_move_handlers.clear();
+  pointer_up_handlers.clear();
+  context_menu_handlers.clear();
+  pointer_captures.clear();
 
   JSValue global = JS_GetGlobalObject(ctx);
   JSAtom root_atom = JS_NewAtom(ctx, kGcRootProp);
@@ -666,6 +803,109 @@ JsEvalResult JsRuntime::dispatch_key_down(NodeId node_id, const KeyEvent& key_ev
       impl_->ctx, ev, "alt", JS_NewBool(impl_->ctx, key_event.alt ? 1 : 0), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(
       impl_->ctx, ev, "meta", JS_NewBool(impl_->ctx, key_event.meta ? 1 : 0), JS_PROP_C_W_E);
+
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(impl_->ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_pointer_down(NodeId node_id, const PointerEvent& event) {
+  auto it = impl_->pointer_down_handlers.find(node_id);
+  if (it == impl_->pointer_down_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue ev = impl_->make_pointer_event_js(node_id, event);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(impl_->ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_pointer_move(NodeId node_id, const PointerEvent& event) {
+  NodeId cap_id = impl_->pointer_capture_target(event.pointer_id);
+  NodeId target_id = (cap_id != kInvalidNodeId) ? cap_id : node_id;
+  if (target_id == kInvalidNodeId) return JsEvalResult{true, {}};
+
+  auto it = impl_->pointer_move_handlers.find(target_id);
+  if (it == impl_->pointer_move_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue ev = impl_->make_pointer_event_js(target_id, event);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(impl_->ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_pointer_up(NodeId node_id, const PointerEvent& event) {
+  NodeId cap_id = impl_->pointer_capture_target(event.pointer_id);
+  NodeId target_id = (cap_id != kInvalidNodeId) ? cap_id : node_id;
+
+  JsEvalResult eval_res{true, {}};
+  if (target_id != kInvalidNodeId) {
+    auto it = impl_->pointer_up_handlers.find(target_id);
+    if (it != impl_->pointer_up_handlers.end()) {
+      JSValueConst fn = impl_->get_retained(it->second);
+      if (JS_IsFunction(impl_->ctx, fn)) {
+        JSValue ev = impl_->make_pointer_event_js(target_id, event);
+        JSValue res = JS_UNDEFINED;
+        impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
+        JS_FreeValue(impl_->ctx, ev);
+        if (JS_IsException(res)) {
+          eval_res = JsEvalResult{false, format_js_exception(impl_->ctx)};
+        } else {
+          JS_FreeValue(impl_->ctx, res);
+          eval_res = drain_jobs();
+        }
+      }
+    }
+  }
+
+  // W3C Pointer Events implicit release after pointerup (even if no onPointerUp handler ran).
+  if (auto cit = impl_->pointer_captures.find(event.pointer_id);
+      cit != impl_->pointer_captures.end()) {
+    NodeId released_id = cit->second;
+    impl_->pointer_captures.erase(cit);
+    impl_->ops.push_back(OpSetPointerCapture{released_id, event.pointer_id, false});
+  }
+
+  return eval_res;
+}
+
+NodeId JsRuntime::pointer_capture_target(int32_t pointer_id) const noexcept {
+  return impl_->pointer_capture_target(pointer_id);
+}
+
+JsEvalResult JsRuntime::dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event) {
+  auto it = impl_->context_menu_handlers.find(node_id);
+  if (it == impl_->context_menu_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue ev = JS_NewObject(impl_->ctx);
+  JS_DefinePropertyValueStr(impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, event.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, event.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "clientX", JS_NewFloat64(impl_->ctx, event.client_x), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "clientY", JS_NewFloat64(impl_->ctx, event.client_y), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "ctrl", JS_NewBool(impl_->ctx, event.ctrl ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "shift", JS_NewBool(impl_->ctx, event.shift ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "alt", JS_NewBool(impl_->ctx, event.alt ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      impl_->ctx, ev, "meta", JS_NewBool(impl_->ctx, event.meta ? 1 : 0), JS_PROP_C_W_E);
 
   JSValue res = JS_UNDEFINED;
   impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
