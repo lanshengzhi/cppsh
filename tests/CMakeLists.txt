@@ -8,6 +8,7 @@ add_executable(cppsh_tests
   test_web_globals.cpp
   test_rich_text_borders.cpp
   test_keyboard_focus.cpp
+  test_websocket.cpp
 )
 
 target_link_libraries(cppsh_tests

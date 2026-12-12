@@ -178,6 +178,21 @@ struct JsRuntime::Impl {
     uint32_t reject_handle = 0;
   };
 
+  struct WebSocketState {
+    uint64_t id = 0;
+    std::string url;
+    std::string protocol;
+    std::string extensions;
+    uint8_t ready_state = 0;  // 0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED
+    bool binary_as_uint8array = false;
+    uint32_t self_handle = 0;
+    uint32_t onopen_handle = 0;
+    uint32_t onmessage_handle = 0;
+    uint32_t onerror_handle = 0;
+    uint32_t onclose_handle = 0;
+    std::vector<uint32_t> listeners[4];  // 0=open, 1=message, 2=error, 3=close
+  };
+
   struct ClonedBlock {
     NodeId base_id = kInvalidNodeId;
     uint32_t count = 0;
@@ -187,6 +202,7 @@ struct JsRuntime::Impl {
   JSRuntime* rt = nullptr;
   JSContext* ctx = nullptr;
   JSClassID node_class_id = 0;
+  JSClassID ws_class_id = 0;
   JSClassID gc_root_class_id = 0;
   JSValue gc_root = JS_UNDEFINED;
   detail::AtomTable atoms;
@@ -279,6 +295,8 @@ struct JsRuntime::Impl {
   std::unordered_map<uint32_t, TimerEntry> timers;
   uint64_t next_promise_id = 1;
   std::unordered_map<uint64_t, PendingPromise> pending_promises;
+  uint64_t next_ws_id = 1;
+  std::unordered_map<uint64_t, std::unique_ptr<WebSocketState>> websockets;
 
   std::unordered_map<JSModuleDef*, const NativeModuleSpec*> module_specs;
 
@@ -637,7 +655,6 @@ struct JsRuntime::Impl {
   static JSValue js_native_sync_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static JSValue js_native_async_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static int init_mod_registry(JSContext* ctx, JSModuleDef* m);
-
   // ---- Lightweight Web standard globals (web_globals.cpp) ----
   struct WebGlobalsState;
   struct WebGlobalsDeleter {
@@ -651,6 +668,13 @@ struct JsRuntime::Impl {
   JSValue abort_signal_reason(JSValueConst val) const;
   uint64_t attach_abort_callback(JSValueConst val, std::function<void()> cb);
   void detach_abort_callback(JSValueConst val, uint64_t id);
+
+  // ---- WebSocket global (websocket.cpp) ----
+  struct WsOps;
+  void init_websocket_global(JSValue global);
+  void cleanup_websockets();
+  JsEvalResult dispatch_ws_event_internal(const WsEvent& event);
+  static void ws_finalizer(JSRuntime* rt, JSValue val);
 };
 
 }  // namespace cppsh

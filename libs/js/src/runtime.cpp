@@ -749,6 +749,7 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
   JS_DefinePropertyValueStr(ctx, global, "console", console_obj, JS_PROP_C_W_E);
 
   init_web_globals(global);
+  init_websocket_global(global);
 
   JS_FreeValue(ctx, global);
 }
@@ -769,6 +770,7 @@ JsRuntime::Impl::~Impl() {
   context_defaults.clear();
   timers.clear();
   pending_promises.clear();
+  cleanup_websockets();
 
   for (auto& v : signal_values) {
     JS_FreeValue(ctx, v);
@@ -1609,6 +1611,12 @@ JsEvalResult JsRuntime::settle_fetch(uint64_t promise_id, const HttpResponse& re
 
   impl_->release(res_h);
   impl_->release(rej_h);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_ws_event(const WsEvent& event) {
+  auto res = impl_->dispatch_ws_event_internal(event);
+  if (!res.ok) return res;
   return drain_jobs();
 }
 
