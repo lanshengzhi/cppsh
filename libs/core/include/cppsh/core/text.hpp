@@ -22,11 +22,16 @@ struct TextSpan {
 struct AttributedText {
   std::vector<TextSpan> spans;
   TextAlign align = TextAlign::Left;
+  int32_t number_of_lines = 0;  // 0 => unlimited
+  EllipsizeMode ellipsize_mode = EllipsizeMode::Tail;
 
   bool operator==(const AttributedText&) const = default;
 
   [[nodiscard]] bool metrics_equal(const AttributedText& other) const noexcept {
-    if (align != other.align || spans.size() != other.spans.size()) return false;
+    if (align != other.align || number_of_lines != other.number_of_lines ||
+        ellipsize_mode != other.ellipsize_mode || spans.size() != other.spans.size()) {
+      return false;
+    }
     for (size_t i = 0; i < spans.size(); ++i) {
       if (spans[i].text != other.spans[i].text ||
           !spans[i].style.metrics_equal(other.spans[i].style)) {
@@ -73,8 +78,18 @@ struct GlyphRun {
   std::string font_desc;  // PangoFontDescription string (resolved via main-thread font cache)
   Points x = 0.0f;        // Baseline origin X in points
   Points y = 0.0f;        // Baseline origin Y in points
+  Points width = 0.0f;    // Advance width of this run in points
+  Points line_y = 0.0f;   // Top of line logical rect in points
+  Points line_height = 0.0f;
+  Points underline_y = 0.0f;
+  Points underline_thickness = 1.0f;
+  Points strikethrough_y = 0.0f;
+  Points strikethrough_thickness = 1.0f;
   Color color = Color::black();
+  Color background_color = Color::transparent();
+  TextDecorationLine decoration = TextDecorationLine::None;
   uint32_t span_index = 0;
+  bool has_visible_glyphs = true;
   std::vector<GlyphInfo> glyphs;
 
   bool operator==(const GlyphRun&) const = default;
@@ -86,6 +101,8 @@ struct PreparedText {
   Points wrap_width = 0.0f;  // 0 means unconstrained / single-line natural width
   Size measured_size;
   std::vector<GlyphRun> runs;
+  uint32_t line_count = 0;
+  bool is_truncated = false;
   bool has_shaped_runs = false;
 
   bool operator==(const PreparedText&) const = default;
@@ -110,7 +127,8 @@ class TextEngine {
     return prepared;
   }
 
-  // Fast path: produce a recolored PreparedText without re-shaping glyphs when only colors changed.
+  // Fast path: produce a recolored/re-decorated PreparedText without re-shaping glyphs when only
+  // visual text properties (color, inline backgroundColor, textDecorationLine) changed.
   [[nodiscard]] virtual std::shared_ptr<const PreparedText> recolor(
       const std::shared_ptr<const PreparedText>& prev,
       const AttributedText& text) {
@@ -120,7 +138,10 @@ class TextEngine {
     if (next->has_shaped_runs) {
       for (auto& run : next->runs) {
         if (run.span_index < text.spans.size()) {
-          run.color = text.spans[run.span_index].style.color;
+          const auto& st = text.spans[run.span_index].style;
+          run.color = st.color;
+          run.background_color = st.background_color;
+          run.decoration = st.text_decoration_line;
         }
       }
     }
@@ -153,15 +174,20 @@ class FallbackTextEngine final : public TextEngine {
       for (unsigned char c : span.text) {
         if ((c & 0xC0) != 0x80) ++chars;
       }
-      total_width += static_cast<Points>(chars) * span.style.font_size * 0.6f;
+      total_width += static_cast<Points>(chars) * (span.style.font_size * 0.6f + span.style.letter_spacing);
     }
 
     Points line_h = explicit_lh.value_or(std::ceil(max_font * 1.25f));
+    float lines = 1.0f;
+    Points out_w = std::ceil(total_width);
     if (max_width > 0.0f && std::isfinite(max_width) && total_width > max_width) {
-      float lines = std::ceil(total_width / max_width);
-      return Size{max_width, lines * line_h};
+      lines = std::ceil(total_width / max_width);
+      out_w = max_width;
     }
-    return Size{std::ceil(total_width), line_h};
+    if (text.number_of_lines > 0) {
+      lines = std::min(lines, static_cast<float>(text.number_of_lines));
+    }
+    return Size{out_w, lines * line_h};
   }
 };
 

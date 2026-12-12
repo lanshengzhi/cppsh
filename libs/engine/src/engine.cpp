@@ -353,7 +353,16 @@ TurnResult HeadlessEngine::dispatch_native_event(NodeId node_id, const NativeVal
 
 TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key_event) {
   TurnResult res;
-  res.js = js_->dispatch_key_down(node_id, key_event);
+  res.js = js_->dispatch_key_down(node_id, key_event, /*apply_input_default=*/true);
+  res.default_prevented = res.js.default_prevented;
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_key_up(NodeId node_id, const KeyEvent& key_event) {
+  TurnResult res;
+  res.js = js_->dispatch_key_up(node_id, key_event);
+  res.default_prevented = res.js.default_prevented;
   res.batch = commit_and_settle(core_, *js_);
   return res;
 }
@@ -549,6 +558,10 @@ void Engine::dispatch_native_event(NodeId node_id, NativeValue payload) {
 
 void Engine::dispatch_key_down(NodeId node_id, KeyEvent key_event) {
   inbox_->push(CmdKeyDown{node_id, std::move(key_event)});
+}
+
+void Engine::dispatch_key_up(NodeId node_id, KeyEvent key_event) {
+  inbox_->push(CmdKeyUp{node_id, std::move(key_event)});
 }
 
 void Engine::dispatch_hover_in(NodeId node_id) {
@@ -806,7 +819,11 @@ void Engine::thread_main() {
         report_eval(js->dispatch_native_event(nev->node_id, nev->payload), false);
         needs_commit = true;
       } else if (auto* kd = std::get_if<CmdKeyDown>(&cmd)) {
-        report_eval(js->dispatch_key_down(kd->node_id, kd->key_event), false);
+        report_eval(js->dispatch_key_down(kd->node_id, kd->key_event, /*apply_input_default=*/false),
+                    false);
+        needs_commit = true;
+      } else if (auto* ku = std::get_if<CmdKeyUp>(&cmd)) {
+        report_eval(js->dispatch_key_up(ku->node_id, ku->key_event), false);
         needs_commit = true;
       } else if (auto* hi = std::get_if<CmdHoverIn>(&cmd)) {
         report_eval(js->dispatch_hover_in(hi->node_id), false);

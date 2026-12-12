@@ -60,12 +60,15 @@ class PangoTextEngine final : public TextEngine {
     AttributedText text;
     Size size;
     std::vector<GlyphRun> runs;
+    uint32_t line_count = 0;
+    bool is_truncated = false;
   };
 
   struct FontDescKey {
     std::string family;
     int32_t size_pu = 0;
     FontWeight weight = FontWeight::Normal;
+    FontStyle style = FontStyle::Normal;
 
     bool operator==(const FontDescKey&) const = default;
   };
@@ -75,8 +78,16 @@ class PangoTextEngine final : public TextEngine {
       size_t h = std::hash<std::string>{}(k.family);
       h ^= static_cast<size_t>(k.size_pu) * 0x9e3779b97f4a7c15ULL;
       h ^= static_cast<size_t>(k.weight) << 1;
+      h ^= static_cast<size_t>(k.style) << 17;
       return h;
     }
+  };
+
+  struct FontMetricsInfo {
+    Points underline_offset = 2.0f;
+    Points underline_thickness = 1.0f;
+    Points strikethrough_offset = -5.0f;
+    Points strikethrough_thickness = 1.0f;
   };
 
   static constexpr size_t kLayoutRingSize = 64;
@@ -93,7 +104,11 @@ class PangoTextEngine final : public TextEngine {
   PangoFontDescription* get_font_desc(const TextStyle& style);
   void configure_fast(PangoLayout* layout, const AttributedText& text, Points max_width);
   const std::string& describe_font_cached(PangoFont* font);
-  std::vector<GlyphRun> extract_glyph_runs(PangoLayout* layout, const AttributedText& text);
+  const FontMetricsInfo& get_font_metrics_cached(PangoFont* font);
+  std::vector<GlyphRun> extract_glyph_runs(PangoLayout* layout,
+                                           const AttributedText& text,
+                                           uint32_t& out_line_count,
+                                           bool& out_truncated);
 
   PangoFontMap* font_map_ = nullptr;
   PangoContext* context_ = nullptr;
@@ -105,6 +120,7 @@ class PangoTextEngine final : public TextEngine {
   std::unordered_map<MeasureKey, MeasureEntry, MeasureKeyHash> measure_cache_;
   std::unordered_map<MeasureKey, ShapedEntry, MeasureKeyHash> shaped_cache_;
   std::unordered_map<PangoFont*, std::string> font_desc_cache_;
+  std::unordered_map<PangoFont*, FontMetricsInfo> font_metrics_cache_;
 };
 
 }  // namespace cppsh::linux_platform

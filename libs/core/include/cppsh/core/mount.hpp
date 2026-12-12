@@ -113,6 +113,10 @@ struct MountSetPointerCapture {
   bool captured = true;
 };
 
+struct MountSetFocus {
+  NodeId id = kInvalidNodeId;  // kInvalidNodeId => clear focus
+};
+
 struct MountSetScrollOffset {
   NodeId id = kInvalidNodeId;
   Point offset;
@@ -136,6 +140,7 @@ using MountItem = std::variant<MountCreateView,
                                MountSetWindowTitle,
                                MountAnimOp,
                                MountSetPointerCapture,
+                               MountSetFocus,
                                MountSetScrollOffset>;
 
 struct MountBatch {
