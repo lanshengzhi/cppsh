@@ -57,6 +57,7 @@ struct InputProps {
   TextAlign text_align = TextAlign::Left;
   std::string font_family;
   Edges padding;
+  bool has_on_paste = false;
 
   bool operator==(const InputProps&) const = default;
 };
@@ -98,6 +99,9 @@ struct WindowProps {
   std::string title = "cppsh";
   Points width = 420.0f;
   Points height = 520.0f;
+  std::optional<Points> x;
+  std::optional<Points> y;
+  bool has_on_bounds_change = false;
   bool is_primary = false;
   bool decorated = true;
   bool resizable = true;

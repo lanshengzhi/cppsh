@@ -144,6 +144,11 @@ struct AtomTable {
   JSAtom hasPointerCapture = JS_ATOM_NULL;
   JSAtom paths = JS_ATOM_NULL;
   JSAtom uris = JS_ATOM_NULL;
+  JSAtom hasText = JS_ATOM_NULL;
+  JSAtom hasImage = JS_ATOM_NULL;
+  JSAtom textLength = JS_ATOM_NULL;
+  JSAtom maximized = JS_ATOM_NULL;
+  JSAtom fullscreen = JS_ATOM_NULL;
 
   void init(JSContext* ctx) {
     struct Entry {
@@ -297,6 +302,11 @@ struct AtomTable {
     hasPointerCapture = intern("hasPointerCapture");
     paths = intern("paths");
     uris = intern("uris");
+    hasText = intern("hasText");
+    hasImage = intern("hasImage");
+    textLength = intern("textLength");
+    maximized = intern("maximized");
+    fullscreen = intern("fullscreen");
   }
 
   void destroy(JSContext* ctx) {

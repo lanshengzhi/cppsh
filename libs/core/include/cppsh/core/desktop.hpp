@@ -97,6 +97,14 @@ struct NotificationOptions {
   bool operator==(const NotificationOptions&) const = default;
 };
 
+// Lightweight clipboard MIME/format availability probe (avoids decoding image payloads).
+struct ClipboardFormats {
+  bool has_text = false;
+  bool has_image = false;
+
+  constexpr bool operator==(const ClipboardFormats&) const = default;
+};
+
 struct ClipboardImage {
   std::vector<uint8_t> bytes;
   std::string mime_type = "image/png";

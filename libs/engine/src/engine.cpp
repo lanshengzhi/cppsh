@@ -483,20 +483,42 @@ TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key
         clipboard_text_ = *edit.clipboard_write;
       }
       if (edit.request_paste) {
+        bool has_on_paste = core_.input_has_on_paste(target);
+        ClipboardFormats fmt;
+        bool probed = false;
+        if (has_on_paste && desktop_services_.clipboard_probe) {
+          desktop_services_.clipboard_probe([&](ClipboardFormats f) {
+            fmt = f;
+            probed = true;
+          });
+        }
         std::string paste_text;
         bool has_paste_text = false;
-        if (desktop_services_.clipboard_read_text) {
-          desktop_services_.clipboard_read_text([&](DesktopStringResult r) {
-            if (r.ok) {
-              paste_text = std::move(r.value);
-              has_paste_text = true;
-            }
-          });
-        } else {
-          paste_text = clipboard_text_;
-          has_paste_text = true;
+        if (!has_on_paste || !probed || fmt.has_text) {
+          if (desktop_services_.clipboard_read_text) {
+            desktop_services_.clipboard_read_text([&](DesktopStringResult r) {
+              if (r.ok) {
+                paste_text = std::move(r.value);
+                has_paste_text = true;
+              }
+            });
+          } else {
+            paste_text = clipboard_text_;
+            has_paste_text = true;
+          }
         }
-        if (has_paste_text) {
+        bool prevent_default = false;
+        if (has_on_paste) {
+          PasteEvent pev;
+          pev.has_text = has_paste_text && !paste_text.empty();
+          pev.has_image = probed ? fmt.has_image : clipboard_image_.has_value();
+          pev.text_length = static_cast<uint32_t>(paste_text.size());
+          auto pr = js_->dispatch_paste(target, pev);
+          if (!pr.ok) res.js = pr;
+          prevent_default = !pr.ok || pr.default_prevented;
+          if (pr.default_prevented) res.default_prevented = true;
+        }
+        if (!prevent_default && has_paste_text && !paste_text.empty()) {
           InputEditResult pasted = core_.handle_input_paste(target, paste_text);
           if (pasted.text_changed) edit.text_changed = true;
         }
@@ -667,6 +689,23 @@ MountBatch HeadlessEngine::clear_selection() {
 TurnResult HeadlessEngine::dispatch_file_drop(NodeId node_id, const FileDropEvent& event) {
   TurnResult res;
   res.js = js_->dispatch_file_drop(node_id, event);
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_window_bounds_change(NodeId window_id,
+                                                         const WindowBounds& bounds) {
+  TurnResult res;
+  res.js = js_->dispatch_window_bounds_change(window_id, bounds);
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::emit_host_event(std::string module,
+                                           std::string event,
+                                           NativeValue payload) {
+  TurnResult res;
+  res.js = js_->dispatch_host_event(module, event, payload);
   res.batch = commit_and_settle(core_, *js_);
   return res;
 }
@@ -909,6 +948,26 @@ void Engine::clear_selection() {
 }
 void Engine::dispatch_file_drop(NodeId node_id, FileDropEvent event) {
   inbox_->push(CmdFileDrop{node_id, std::move(event)});
+}
+
+void Engine::dispatch_window_bounds_change(NodeId window_id, WindowBounds bounds) {
+  {
+    std::lock_guard lock(inbox_->mu);
+    if (inbox_->stopped) return;
+    if (!inbox_->queue.empty()) {
+      if (auto* prev = std::get_if<CmdWindowBounds>(&inbox_->queue.back());
+          prev && prev->window_id == window_id) {
+        prev->bounds = bounds;
+        return;
+      }
+    }
+    inbox_->queue.push_back(CmdWindowBounds{window_id, bounds});
+  }
+  inbox_->cv.notify_one();
+}
+
+void Engine::emit_host_event(std::string module, std::string event, NativeValue payload) {
+  inbox_->push(CmdHostEvent{std::move(module), std::move(event), std::move(payload)});
 }
 void Engine::resize(Size size) {
   resize_window(kRootNodeId, size);
@@ -1324,23 +1383,55 @@ void Engine::thread_main() {
               }
             }
             if (edit.request_paste) {
-              if (desktop.clipboard_read_text) {
-                uint64_t cur_gen = runtime_gen;
+              uint64_t cur_gen = runtime_gen;
+              bool has_on_paste = core.input_has_on_paste(target);
+              if (has_on_paste && desktop.clipboard_probe) {
+                desktop.clipboard_probe([inbox, desktop, cur_gen, target](ClipboardFormats fmt) mutable {
+                  if (fmt.has_text && desktop.clipboard_read_text) {
+                    desktop.clipboard_read_text(
+                        [inbox, cur_gen, target, fmt](DesktopStringResult r) mutable {
+                          if (r.ok) {
+                            inbox->push(CmdInputPaste{
+                                cur_gen, target, std::move(r.value), !r.value.empty(), fmt.has_image});
+                          } else {
+                            inbox->push(CmdInputPaste{cur_gen, target, {}, false, fmt.has_image});
+                          }
+                        });
+                  } else {
+                    inbox->push(CmdInputPaste{cur_gen, target, {}, false, fmt.has_image});
+                  }
+                });
+              } else if (desktop.clipboard_read_text) {
                 desktop.clipboard_read_text([inbox, cur_gen, target](DesktopStringResult r) {
                   if (r.ok) {
-                    inbox->push(CmdInputPaste{cur_gen, target, std::move(r.value)});
+                    bool non_empty = !r.value.empty();
+                    inbox->push(
+                        CmdInputPaste{cur_gen, target, std::move(r.value), non_empty, false});
                   }
                 });
               } else if (clipboard.read_text) {
-                uint64_t cur_gen = runtime_gen;
                 clipboard.read_text([inbox, cur_gen, target](NativeAsyncResult r) {
                   if (r.ok && r.value.is_string()) {
-                    inbox->push(CmdInputPaste{cur_gen, target, r.value.as_string()});
+                    bool non_empty = !r.value.as_string().empty();
+                    inbox->push(
+                        CmdInputPaste{cur_gen, target, r.value.as_string(), non_empty, false});
                   }
                 });
               } else {
-                InputEditResult pasted = core.handle_input_paste(target, fallback_clipboard);
-                if (pasted.text_changed) edit.text_changed = true;
+                bool prevent_default = false;
+                if (has_on_paste) {
+                  PasteEvent pev;
+                  pev.has_text = !fallback_clipboard.empty();
+                  pev.has_image = fallback_clipboard_image.has_value();
+                  pev.text_length = static_cast<uint32_t>(fallback_clipboard.size());
+                  auto pr = js->dispatch_paste(target, pev);
+                  report_eval(pr, false);
+                  prevent_default = !pr.ok || pr.default_prevented;
+                }
+                if (!prevent_default && !fallback_clipboard.empty()) {
+                  InputEditResult pasted = core.handle_input_paste(target, fallback_clipboard);
+                  if (pasted.text_changed) edit.text_changed = true;
+                }
               }
             }
             if (edit.text_changed) {
@@ -1489,14 +1580,32 @@ void Engine::thread_main() {
         needs_commit = true;
       } else if (auto* pa = std::get_if<CmdInputPaste>(&cmd)) {
         if (pa->generation == runtime_gen && core.is_input_node(pa->node_id)) {
-          InputEditResult edit = core.handle_input_paste(pa->node_id, pa->text);
-          if (edit.text_changed) {
-            std::string txt = core.input_text(pa->node_id).value_or("");
-            js->sync_input_value(pa->node_id, txt);
-            report_eval(js->dispatch_change_text(pa->node_id, txt), false);
+          bool prevent_default = false;
+          if (core.input_has_on_paste(pa->node_id)) {
+            PasteEvent pev;
+            pev.has_text = pa->has_text;
+            pev.has_image = pa->has_image;
+            pev.text_length = static_cast<uint32_t>(pa->text.size());
+            auto pr = js->dispatch_paste(pa->node_id, pev);
+            report_eval(pr, false);
+            prevent_default = !pr.ok || pr.default_prevented;
+          }
+          if (!prevent_default && pa->has_text && !pa->text.empty()) {
+            InputEditResult edit = core.handle_input_paste(pa->node_id, pa->text);
+            if (edit.text_changed) {
+              std::string txt = core.input_text(pa->node_id).value_or("");
+              js->sync_input_value(pa->node_id, txt);
+              report_eval(js->dispatch_change_text(pa->node_id, txt), false);
+            }
           }
           needs_commit = true;
         }
+      } else if (auto* wb = std::get_if<CmdWindowBounds>(&cmd)) {
+        report_eval(js->dispatch_window_bounds_change(wb->window_id, wb->bounds), false);
+        needs_commit = true;
+      } else if (auto* he = std::get_if<CmdHostEvent>(&cmd)) {
+        report_eval(js->dispatch_host_event(he->module, he->event, he->payload), false);
+        needs_commit = true;
       } else if (std::holds_alternative<CmdClearSelection>(cmd)) {
         core.clear_selection();
         needs_commit = true;

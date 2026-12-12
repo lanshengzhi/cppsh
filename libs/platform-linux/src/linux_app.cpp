@@ -4,6 +4,10 @@
 #include "cppsh/platform/linux/linux_desktop_services.hpp"
 #include "cppsh/platform/linux/pango_text.hpp"
 
+#ifdef CPPSH_HAVE_X11
+#include <gdk/x11/gdkx.h>
+#endif
+
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -205,6 +209,19 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   std::unordered_map<NodeId, GtkWidget*> views;
   std::unordered_map<NodeId, GtkWindow*> secondary_windows;
   std::unordered_map<NodeId, std::string> window_ids;
+
+  struct WindowWatch {
+    GWeakRef win_ref{};
+    bool has_win_ref = false;
+    gulong notify_ids[4] = {0, 0, 0, 0};
+    gulong realize_id = 0;
+    guint debounce_id = 0;
+    WindowProps applied_props{};
+    bool has_applied_props = false;
+    WindowBounds last_bounds{};
+    bool has_last_bounds = false;
+  };
+  std::unordered_map<NodeId, WindowWatch> window_watches;
   std::shared_ptr<SurfaceRenderCache> render_cache = std::make_shared<SurfaceRenderCache>();
   Animator animator;
   guint anim_tick_id = 0;
@@ -575,6 +592,169 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     engine->reload_module(std::move(*src), options.watch_path);
   }
 
+  static void apply_window_position(GtkWindow* win, float x, float y) {
+#ifdef CPPSH_HAVE_X11
+    // Best-effort positioning on X11 only; Wayland compositors own global placement.
+    if (!win) return;
+    GdkDisplay* dpy = gtk_widget_get_display(GTK_WIDGET(win));
+    if (!dpy || !GDK_IS_X11_DISPLAY(dpy)) return;
+    GtkNative* native = gtk_widget_get_native(GTK_WIDGET(win));
+    if (!native) return;
+    GdkSurface* surf = gtk_native_get_surface(native);
+    if (!surf || !GDK_IS_X11_SURFACE(surf)) return;
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    Display* xdpy = GDK_DISPLAY_XDISPLAY(dpy);
+    Window xid = GDK_SURFACE_XID(surf);
+    XMoveWindow(xdpy, xid, static_cast<int>(std::lround(x)), static_cast<int>(std::lround(y)));
+    XFlush(xdpy);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+#else
+    (void)win;
+    (void)x;
+    (void)y;
+#endif
+  }
+
+  void apply_window_props(NodeId id, GtkWindow* win, const WindowProps& wp) {
+    if (!win) return;
+    auto& w = window_watches[id];
+    bool size_changed = !w.has_applied_props || w.applied_props.width != wp.width ||
+                        w.applied_props.height != wp.height;
+    if (size_changed && !gtk_window_is_maximized(win) && !gtk_window_is_fullscreen(win)) {
+      gtk_window_set_default_size(
+          win,
+          std::max(120, static_cast<int>(std::lround(wp.width))),
+          std::max(80, static_cast<int>(std::lround(wp.height))));
+    }
+    bool pos_changed =
+        !w.has_applied_props || w.applied_props.x != wp.x || w.applied_props.y != wp.y;
+    w.applied_props = wp;
+    w.has_applied_props = true;
+    if (pos_changed && wp.x.has_value() && wp.y.has_value()) {
+      apply_window_position(win, *wp.x, *wp.y);
+    }
+    apply_gtk_window_props(win, wp);
+  }
+
+  void watch_window(NodeId id, GtkWindow* win) {
+    if (!win || window_watches.contains(id)) return;
+    auto& w = window_watches[id];
+    g_weak_ref_init(&w.win_ref, win);
+    w.has_win_ref = true;
+    std::weak_ptr<State> weak_self = weak_from_this();
+    static constexpr const char* kSignals[] = {
+        "notify::default-width",
+        "notify::default-height",
+        "notify::maximized",
+        "notify::fullscreen",
+    };
+    for (size_t i = 0; i < std::size(kSignals); ++i) {
+      w.notify_ids[i] = g_signal_connect_data(
+          win,
+          kSignals[i],
+          G_CALLBACK(+[](GObject*, GParamSpec*, gpointer data) {
+            auto* b = static_cast<WeakBox*>(data);
+            if (auto s = b->state.lock(); s && s->alive.load()) {
+              s->schedule_bounds_notify(b->id);
+            }
+          }),
+          new WeakBox{weak_self, id},
+          &State::delete_weak_box,
+          static_cast<GConnectFlags>(0));
+    }
+    w.realize_id = g_signal_connect_data(
+        win,
+        "realize",
+        G_CALLBACK(+[](GtkWidget* widget, gpointer data) {
+          auto* b = static_cast<WeakBox*>(data);
+          auto s = b->state.lock();
+          if (!s || !s->alive.load()) return;
+          auto it = s->window_watches.find(b->id);
+          if (it == s->window_watches.end() || !it->second.has_applied_props) return;
+          const auto& wp = it->second.applied_props;
+          if (wp.x.has_value() && wp.y.has_value()) {
+            apply_window_position(GTK_WINDOW(widget), *wp.x, *wp.y);
+          }
+        }),
+        new WeakBox{weak_self, id},
+        &State::delete_weak_box,
+        static_cast<GConnectFlags>(0));
+  }
+
+  void unwatch_window(NodeId id) {
+    auto it = window_watches.find(id);
+    if (it == window_watches.end()) return;
+    auto& w = it->second;
+    if (w.debounce_id != 0) {
+      g_source_remove(w.debounce_id);
+      w.debounce_id = 0;
+    }
+    if (w.has_win_ref) {
+      if (auto* obj = g_weak_ref_get(&w.win_ref)) {
+        if (GTK_IS_WINDOW(obj)) {
+          for (gulong hid : w.notify_ids) {
+            if (hid != 0 && g_signal_handler_is_connected(obj, hid)) {
+              g_signal_handler_disconnect(obj, hid);
+            }
+          }
+          if (w.realize_id != 0 && g_signal_handler_is_connected(obj, w.realize_id)) {
+            g_signal_handler_disconnect(obj, w.realize_id);
+          }
+        }
+        g_object_unref(obj);
+      }
+      g_weak_ref_clear(&w.win_ref);
+      w.has_win_ref = false;
+    }
+    window_watches.erase(it);
+  }
+
+  static gboolean on_bounds_debounce(gpointer user_data) {
+    auto* box = static_cast<WeakBox*>(user_data);
+    auto s = box ? box->state.lock() : nullptr;
+    if (!s || !s->alive.load()) return G_SOURCE_REMOVE;
+    auto it = s->window_watches.find(box->id);
+    if (it == s->window_watches.end()) return G_SOURCE_REMOVE;
+    it->second.debounce_id = 0;
+    if (!it->second.applied_props.has_on_bounds_change || !s->engine) {
+      return G_SOURCE_REMOVE;
+    }
+    if (!it->second.has_win_ref) return G_SOURCE_REMOVE;
+    auto* obj = g_weak_ref_get(&it->second.win_ref);
+    if (!obj) return G_SOURCE_REMOVE;
+    auto* win = GTK_WINDOW(obj);
+    gint width = 0, height = 0;
+    gtk_window_get_default_size(win, &width, &height);
+    WindowBounds b{static_cast<Points>(width),
+                   static_cast<Points>(height),
+                   gtk_window_is_maximized(win) != FALSE,
+                   gtk_window_is_fullscreen(win) != FALSE};
+    g_object_unref(obj);
+    if (!it->second.has_last_bounds || !(it->second.last_bounds == b)) {
+      it->second.last_bounds = b;
+      it->second.has_last_bounds = true;
+      s->engine->dispatch_window_bounds_change(box->id, b);
+    }
+    return G_SOURCE_REMOVE;
+  }
+
+  void schedule_bounds_notify(NodeId id) {
+    if (!alive.load()) return;
+    auto it = window_watches.find(id);
+    if (it == window_watches.end() || !it->second.applied_props.has_on_bounds_change) {
+      return;
+    }
+    if (it->second.debounce_id != 0) {
+      g_source_remove(it->second.debounce_id);
+    }
+    it->second.debounce_id = g_timeout_add_full(
+        G_PRIORITY_DEFAULT,
+        150,
+        &State::on_bounds_debounce,
+        new WeakBox{weak_from_this(), id},
+        &State::destroy_weak_box);
+  }
+
   void remove_from_overlay_if_present(NodeId id, GtkWidget* w) {
     auto it = std::find(active_overlays.begin(), active_overlays.end(), id);
     if (it != active_overlays.end()) {
@@ -685,11 +865,12 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
 
       secondary_windows[id] = GTK_WINDOW(win);
       window_ids[id] = wp.id;
-      apply_gtk_window_props(GTK_WINDOW(win), wp);
+      watch_window(id, GTK_WINDOW(win));
+      apply_window_props(id, GTK_WINDOW(win), wp);
       gtk_window_present(GTK_WINDOW(win));
     } else {
       window_ids[id] = wp.id;
-      apply_gtk_window_props(wit->second, wp);
+      apply_window_props(id, wit->second, wp);
     }
   }
 
@@ -821,6 +1002,7 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
           gtk_widget_queue_allocate(p);
         }
       } else if (const auto* dst = std::get_if<MountDestroyView>(&item)) {
+        unwatch_window(dst->id);
         if (auto wit = secondary_windows.find(dst->id); wit != secondary_windows.end()) {
           GtkWindow* sw = wit->second;
           secondary_windows.erase(wit);
@@ -913,7 +1095,8 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         if (wp->props.is_primary) {
           primary_window_node = wp->id;
           if (primary_window) {
-            apply_gtk_window_props(primary_window, wp->props);
+            watch_window(wp->id, primary_window);
+            apply_window_props(wp->id, primary_window, wp->props);
           }
           if (!wp->props.title.empty() && options.on_title_change) {
             options.on_title_change(wp->props.title);
@@ -1133,6 +1316,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     active_selection_nodes.clear();
 
     animator.clear();
+    while (!window_watches.empty()) {
+      unwatch_window(window_watches.begin()->first);
+    }
     if (reload_debounce_id != 0) {
       g_source_remove(reload_debounce_id);
       reload_debounce_id = 0;
@@ -1494,6 +1680,9 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   cfg.desktop_services.clipboard_read_image = custom_desktop.clipboard_read_image
                                                   ? custom_desktop.clipboard_read_image
                                                   : std::move(linux_desktop.clipboard_read_image);
+  cfg.desktop_services.clipboard_probe = custom_desktop.clipboard_probe
+                                             ? custom_desktop.clipboard_probe
+                                             : std::move(linux_desktop.clipboard_probe);
   cfg.desktop_services.open_file_dialog = custom_desktop.open_file_dialog
                                               ? custom_desktop.open_file_dialog
                                               : std::move(linux_desktop.open_file_dialog);
@@ -1588,6 +1777,10 @@ void CppshSurface::reload_from_disk() {
 
 void CppshSurface::shutdown() {
   if (state_) state_->shutdown();
+}
+
+Engine* CppshSurface::engine() const noexcept {
+  return state_ ? state_->engine.get() : nullptr;
 }
 
 // ==================== Standalone LinuxApp runner ====================

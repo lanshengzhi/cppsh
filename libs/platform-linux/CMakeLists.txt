@@ -20,3 +20,11 @@ target_link_libraries(cppsh_platform_linux
     PkgConfig::RSVG
     cppsh_project_options
 )
+
+# Optional X11 backend support for best-effort initial <Window x/y> positioning.
+# Wayland intentionally ignores global window coordinates (compositor-owned placement).
+pkg_check_modules(X11 IMPORTED_TARGET x11)
+if(X11_FOUND)
+  target_compile_definitions(cppsh_platform_linux PRIVATE CPPSH_HAVE_X11=1)
+  target_link_libraries(cppsh_platform_linux PRIVATE PkgConfig::X11)
+endif()

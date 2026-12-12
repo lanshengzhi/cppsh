@@ -16,6 +16,8 @@ struct DesktopServices {
   std::function<void(ClipboardImage image, std::function<void(DesktopVoidResult)> done)>
       clipboard_write_image;
   std::function<void(std::function<void(DesktopImageResult)> done)> clipboard_read_image;
+  // Optional lightweight clipboard format probe (checks text/image availability without decoding).
+  std::function<void(std::function<void(ClipboardFormats)> done)> clipboard_probe;
 
   std::function<void(OpenFileDialogOptions options, std::function<void(DesktopPathsResult)> done)>
       open_file_dialog;

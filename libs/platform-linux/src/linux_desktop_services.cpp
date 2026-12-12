@@ -286,6 +286,37 @@ DesktopServices make_linux_desktop_services(LinuxDesktopHost host) {
         });
   };
 
+  // ---- Clipboard format probe (synchronous GdkContentFormats check on main thread) ----
+  svc.clipboard_probe = [shared_host](std::function<void(ClipboardFormats)> done) {
+    invoke_on_main_if_alive(
+        shared_host,
+        [done = std::move(done)](const std::shared_ptr<LinuxDesktopHost>&) mutable {
+          ClipboardFormats out;
+          if (GdkDisplay* dpy = gdk_display_get_default()) {
+            if (GdkClipboard* cb = gdk_display_get_clipboard(dpy)) {
+              GdkContentFormats* formats = gdk_clipboard_get_formats(cb);
+              if (formats) {
+                out.has_text =
+                    gdk_content_formats_contain_mime_type(formats, "text/plain") ||
+                    gdk_content_formats_contain_mime_type(formats, "text/plain;charset=utf-8") ||
+                    gdk_content_formats_contain_mime_type(formats, "UTF8_STRING") ||
+                    gdk_content_formats_contain_mime_type(formats, "STRING") ||
+                    gdk_content_formats_contain_mime_type(formats, "TEXT");
+                gsize n_mimes = 0;
+                const char* const* mimes = gdk_content_formats_get_mime_types(formats, &n_mimes);
+                for (gsize i = 0; i < n_mimes; ++i) {
+                  if (g_str_has_prefix(mimes[i], "image/")) {
+                    out.has_image = true;
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (done) done(out);
+        });
+  };
+
   // ---- Clipboard image (off-thread GTask encode/decode; main-thread GdkClipboard access only) ----
   svc.clipboard_write_image = [shared_host](ClipboardImage img,
                                             std::function<void(DesktopVoidResult)> done) {

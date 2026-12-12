@@ -16,6 +16,8 @@ add_executable(cppsh_tests
   test_multiline_input.cpp
   test_text_selection.cpp
   test_multi_engine_isolation.cpp
+  test_host_events.cpp
+  test_input_paste_window.cpp
 )
 
 target_link_libraries(cppsh_tests

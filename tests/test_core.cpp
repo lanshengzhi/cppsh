@@ -186,6 +186,69 @@ TEST_CASE("Core: Scroll measures content unconstrained while viewport stays boun
   CHECK(core.node_exists(kRootNodeId));
 }
 
+TEST_CASE("Core: Scroll hugs its content when auto height is capped by maxHeight") {
+  Core core;
+  core.set_viewport(Size{300.0f, 600.0f});
+
+  Style root_style;
+  root_style.flex = 1.0f;
+  root_style.flex_direction = FlexDirection::Column;
+
+  Style card_style;
+  card_style.width = Dimension::points(260.0f);
+  card_style.flex_direction = FlexDirection::Column;
+
+  Style scroll_style;
+  scroll_style.max_height = Dimension::points(100.0f);
+
+  Style row_style;
+  row_style.height = Dimension::points(40.0f);
+
+  core.apply({
+      OpCreateElement{2, Tag::View},
+      OpSetStyle{2, root_style},
+      OpCreateElement{3, Tag::View},
+      OpSetStyle{3, card_style},
+      OpCreateElement{4, Tag::Scroll},
+      OpSetStyle{4, scroll_style},
+      OpInsertChild{3, 4, kInvalidNodeId},
+      OpInsertChild{2, 3, kInvalidNodeId},
+      OpInsertChild{kRootNodeId, 2, kInvalidNodeId},
+  });
+  for (NodeId i = 0; i < 5; ++i) {
+    NodeId row = static_cast<NodeId>(10 + i);
+    core.apply({OpCreateElement{row, Tag::View}, OpSetStyle{row, row_style},
+                OpInsertChild{4, row, kInvalidNodeId}});
+  }
+
+  core.commit();
+  REQUIRE(core.node_frame(4).has_value());
+  CHECK(core.node_frame(4)->height == doctest::Approx(100.0f));  // 5*40=200 clamped
+  CHECK(core.node_scroll_content_size(4)->height == doctest::Approx(200.0f));
+
+  // Shrink content below the clamp -> the scroll hugs it again.
+  Style small_row;
+  small_row.height = Dimension::points(10.0f);
+  core.apply({OpSetStyle{10, small_row}, OpSetStyle{11, small_row}, OpSetStyle{12, small_row},
+              OpSetStyle{13, small_row}, OpSetStyle{14, small_row}});
+  core.commit();
+  CHECK(core.node_frame(4)->height == doctest::Approx(50.0f));
+  CHECK(core.node_scroll_content_size(4)->height == doctest::Approx(50.0f));
+
+  // Grow back past the clamp.
+  core.apply({OpSetStyle{10, row_style}, OpSetStyle{11, row_style}, OpSetStyle{12, row_style},
+              OpSetStyle{13, row_style}, OpSetStyle{14, row_style}});
+  core.commit();
+  CHECK(core.node_frame(4)->height == doctest::Approx(100.0f));
+
+  // A plain (unclamped) auto-height scroll still needs explicit height/flex: it stays 0.
+  Style no_clamp = scroll_style;
+  no_clamp.max_height = Dimension{};
+  core.apply({OpSetStyle{4, no_clamp}});
+  core.commit();
+  CHECK(core.node_frame(4)->height == doctest::Approx(0.0f));
+}
+
 TEST_CASE("Core: position absolute, zIndex ordering, and zero-layout color recolor") {
   auto pango = std::make_shared<linux_platform::PangoTextEngine>();
   Core core(pango);

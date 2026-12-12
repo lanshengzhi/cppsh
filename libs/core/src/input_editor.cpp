@@ -432,6 +432,16 @@ InputEditResult InputEditor::handle_key_down(const KeyEvent& ev,
   InputEditResult res;
   const bool primary_mod = ev.ctrl || ev.meta;
 
+  // Shift+Insert is the standard secondary paste shortcut on Linux / Windows.
+  if (ev.shift && !primary_mod && !ev.alt &&
+      (ev.key == "Insert" || ev.key == "KP_Insert")) {
+    if (props.editable) {
+      res.request_paste = true;
+    }
+    res.handled = true;
+    return res;
+  }
+
   // 1. Shortcuts (Ctrl/Cmd + A / C / X / V / Z / Y)
   if (primary_mod && !ev.alt && ev.key.size() == 1) {
     char ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ev.key[0])));

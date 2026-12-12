@@ -11,6 +11,10 @@
 #include <string>
 #include <unordered_map>
 
+namespace cppsh {
+class Engine;
+}
+
 namespace cppsh::linux_platform {
 
 // Result returned by a host-registered native GTK widget factory.
@@ -52,6 +56,9 @@ class CppshSurface {
   void reload_module(std::string source, std::string filename = "app.js");
   void reload_from_disk();
   void shutdown();
+
+  // Access the underlying dual-thread Engine (e.g. for host modules to emit_host_event).
+  [[nodiscard]] Engine* engine() const noexcept;
 
  private:
   struct State;

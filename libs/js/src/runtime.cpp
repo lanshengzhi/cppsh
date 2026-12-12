@@ -722,6 +722,9 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
       for (const auto& [fn_name, _] : spec->async_fns) {
         JS_AddModuleExport(ctx, m, fn_name.c_str());
       }
+      if (!spec->sync_fns.contains("on") && !spec->async_fns.contains("on")) {
+        JS_AddModuleExport(ctx, m, "on");
+      }
       return m;
     }
   }
@@ -867,6 +870,7 @@ JsRuntime::Impl::~Impl() {
   context_defaults.clear();
   timers.clear();
   pending_promises.clear();
+  host_subscriptions.clear();
   pending_copy_texts.clear();
   cleanup_websockets();
 
@@ -889,6 +893,8 @@ JsRuntime::Impl::~Impl() {
   dismiss_handlers.clear();
   close_handlers.clear();
   native_event_handlers.clear();
+  paste_handlers.clear();
+  bounds_change_handlers.clear();
   key_down_handlers.clear();
   key_up_handlers.clear();
   hover_in_handlers.clear();
@@ -1219,6 +1225,148 @@ JsEvalResult JsRuntime::dispatch_native_event(NodeId node_id, const NativeValue&
   JS_FreeValue(impl_->ctx, arg);
   if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
   JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_paste(NodeId node_id, const PasteEvent& event) {
+  auto it = impl_->paste_handlers.find(node_id);
+  if (it == impl_->paste_handlers.end()) return JsEvalResult{true, {}, false};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}, false};
+
+  JSContext* ctx = impl_->ctx;
+  // Single-slot state array [defaultPrevented] avoids JS reference cycles & UAF.
+  JSValue state_arr = JS_NewArray(ctx);
+  JS_SetPropertyUint32(ctx, state_arr, 0, JS_FALSE);
+
+  JSValue ev = JS_NewObject(ctx);
+  JS_DefinePropertyValue(
+      ctx, ev, impl_->atoms.hasText, JS_NewBool(ctx, event.has_text ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, ev, impl_->atoms.hasImage, JS_NewBool(ctx, event.has_image ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, ev, impl_->atoms.textLength, JS_NewUint32(ctx, event.text_length), JS_PROP_C_W_E);
+
+  JSValue prevent_fn = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        JS_SetPropertyUint32(c, d[0], 0, JS_TRUE);
+        return JS_UNDEFINED;
+      },
+      0,
+      0,
+      1,
+      &state_arr);
+  JSValue dp_getter = JS_NewCFunctionData(
+      ctx,
+      [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
+        return JS_GetPropertyUint32(c, d[0], 0);
+      },
+      0,
+      0,
+      1,
+      &state_arr);
+
+  JS_DefinePropertyValue(ctx, ev, impl_->atoms.preventDefault, prevent_fn, JS_PROP_C_W_E);
+  JS_DefinePropertyGetSet(ctx,
+                          ev,
+                          impl_->atoms.defaultPrevented,
+                          dp_getter,
+                          JS_UNDEFINED,
+                          JS_PROP_CONFIGURABLE | JS_PROP_ENUMERABLE);
+
+  JSValue fn_dup = JS_DupValue(ctx, fn);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(ctx, fn_dup);
+
+  JsEvalResult out{true, {}, false};
+  if (JS_IsException(res)) {
+    out.ok = false;
+    out.error = format_js_exception(ctx);
+  } else {
+    JS_FreeValue(ctx, res);
+    JSValue dp_v = JS_GetPropertyUint32(ctx, state_arr, 0);
+    out.default_prevented = JS_ToBool(ctx, dp_v) > 0;
+    JS_FreeValue(ctx, dp_v);
+  }
+  JS_FreeValue(ctx, ev);
+  JS_FreeValue(ctx, state_arr);
+
+  if (!out.ok) return out;
+  JsEvalResult drained = drain_jobs();
+  if (!drained.ok) {
+    drained.default_prevented = out.default_prevented;
+    return drained;
+  }
+  return out;
+}
+
+JsEvalResult JsRuntime::dispatch_window_bounds_change(NodeId node_id, const WindowBounds& bounds) {
+  auto it = impl_->bounds_change_handlers.find(node_id);
+  if (it == impl_->bounds_change_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSContext* ctx = impl_->ctx;
+  JSValue ev = JS_NewObject(ctx);
+  JS_DefinePropertyValue(
+      ctx, ev, impl_->atoms.width, JS_NewFloat64(ctx, bounds.width), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, ev, impl_->atoms.height, JS_NewFloat64(ctx, bounds.height), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, ev, impl_->atoms.maximized, JS_NewBool(ctx, bounds.maximized ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, ev, impl_->atoms.fullscreen, JS_NewBool(ctx, bounds.fullscreen ? 1 : 0), JS_PROP_C_W_E);
+
+  JSValue fn_dup = JS_DupValue(ctx, fn);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(ctx, fn_dup);
+  JS_FreeValue(ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(ctx)};
+  JS_FreeValue(ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_host_event(std::string_view module,
+                                            std::string_view event,
+                                            const NativeValue& payload) {
+  if (impl_->host_subscriptions.empty()) return JsEvalResult{true, {}};
+  JSContext* ctx = impl_->ctx;
+
+  // Snapshot matching listeners so callbacks can safely subscribe/unsubscribe mid-dispatch.
+  std::vector<std::pair<uint64_t, JSValue>> targets;
+  for (const auto& [sub_id, sub] : impl_->host_subscriptions) {
+    if (sub.module == module && sub.event == event && sub.fn_handle != 0) {
+      JSValueConst fn = impl_->get_retained(sub.fn_handle);
+      if (JS_IsFunction(ctx, fn)) {
+        targets.emplace_back(sub_id, JS_DupValue(ctx, fn));
+      }
+    }
+  }
+  if (targets.empty()) return JsEvalResult{true, {}};
+
+  JSValue arg = detail::native_value_to_js(ctx, payload);
+  JsEvalResult out{true, {}};
+  for (const auto& [sub_id, fn] : targets) {
+    // Skip listeners unsubscribed by an earlier listener during this dispatch.
+    if (impl_->host_subscriptions.find(sub_id) == impl_->host_subscriptions.end()) continue;
+    JSValue res = JS_UNDEFINED;
+    impl_->graph.batch([&]() { res = JS_Call(ctx, fn, JS_UNDEFINED, 1, &arg); });
+    if (JS_IsException(res)) {
+      out.ok = false;
+      out.error = format_js_exception(ctx);
+      break;
+    }
+    JS_FreeValue(ctx, res);
+  }
+  for (const auto& [_, fn] : targets) {
+    JS_FreeValue(ctx, fn);
+  }
+  JS_FreeValue(ctx, arg);
+
+  if (!out.ok) return out;
   return drain_jobs();
 }
 
@@ -1713,6 +1861,10 @@ void JsRuntime::set_log_sink(LogSink sink) {
 
 uint32_t JsRuntime::allocated_node_count() const noexcept {
   return impl_->total_allocated_nodes;
+}
+
+size_t JsRuntime::active_host_subscription_count() const noexcept {
+  return impl_->host_subscriptions.size();
 }
 
 NodeId JsRuntime::focused_node() const noexcept {

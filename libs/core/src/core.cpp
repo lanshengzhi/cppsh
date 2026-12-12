@@ -662,6 +662,17 @@ void Core::sync_yoga_style(Node& node) {
     apply_dimension(
         yg, eff_max_h, YGNodeStyleSetMaxHeight, YGNodeStyleSetMaxHeightPercent, nullptr);
 
+    // Block-style <Scroll maxHeight={N}> should hug its content up to N instead of
+    // collapsing to 0 (Yoga sees a Scroll as a leaf because its content container is
+    // laid out detached). Core::commit() resolves the actual height from content.
+    const bool wants_intrinsic_scroll =
+        node.tag == Tag::Scroll && s.height.unit == Dimension::Unit::Undefined &&
+        s.max_height.unit == Dimension::Unit::Points;
+    if (wants_intrinsic_scroll != node.intrinsic_scroll) {
+      node.intrinsic_scroll = wants_intrinsic_scroll;
+      if (wants_intrinsic_scroll) intrinsic_scrolls_.push_back(node.id);
+    }
+
     apply_edges(yg, s.margin, YGNodeStyleSetMargin);
   }
 
@@ -1870,9 +1881,37 @@ MountBatch Core::commit() {
   bool did_layout = false;
   if (layout_dirty_) {
     if (Node* root = get_node(kRootNodeId); root && root->yg_node) {
-      YGNodeCalculateLayout(root->yg_node, viewport_.width, viewport_.height, YGDirectionLTR);
-      if (has_detached_roots_) {
-        layout_detached_subtrees_recursive(kRootNodeId, viewport_);
+      // Resolve intrinsic <Scroll maxHeight> heights: lay out, read content height,
+      // clamp to maxHeight, apply as the scroll's explicit height, repeat if shifted.
+      constexpr int kMaxIntrinsicScrollPasses = 3;
+      for (int pass = 0; pass < kMaxIntrinsicScrollPasses; ++pass) {
+        YGNodeCalculateLayout(root->yg_node, viewport_.width, viewport_.height, YGDirectionLTR);
+        if (has_detached_roots_) {
+          layout_detached_subtrees_recursive(kRootNodeId, viewport_);
+        }
+        if (intrinsic_scrolls_.empty()) break;
+        bool adjusted = false;
+        for (NodeId sid : intrinsic_scrolls_) {
+          Node* n = get_node(sid);
+          if (!n || !n->intrinsic_scroll || !n->yg_node || !n->content_yg_node) continue;
+          if (const auto* sx = get_extra<ScrollExtra>(*n); sx && sx->config.horizontal) continue;
+          const Dimension max_h = n->style.max_height;
+          if (max_h.unit != Dimension::Unit::Points) continue;
+          const Points content_h = YGNodeLayoutGetHeight(n->content_yg_node);
+          const Points target = std::min(content_h, max_h.value);
+          if (std::fabs(YGNodeLayoutGetHeight(n->yg_node) - target) > 0.5f) {
+            YGNodeStyleSetHeight(n->yg_node, target);
+            n->subtree_dirty = true;  // re-measure content against the settled width
+            adjusted = true;
+          }
+        }
+        if (!adjusted) break;
+      }
+      if (!intrinsic_scrolls_.empty()) {
+        std::erase_if(intrinsic_scrolls_, [this](NodeId id) {
+          const Node* n = get_node(id);
+          return !n || !n->intrinsic_scroll;
+        });
       }
     }
     layout_dirty_ = false;
@@ -2633,6 +2672,13 @@ void Core::set_focused_node(NodeId id) {
       }
     }
   }
+}
+
+bool Core::input_has_on_paste(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return false;
+  const auto* ix = get_extra<InputExtra>(*node);
+  return ix ? ix->props.has_on_paste : false;
 }
 
 InputEditResult Core::handle_input_key_down(NodeId id, const KeyEvent& ev) {

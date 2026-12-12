@@ -294,6 +294,12 @@ struct JsRuntime::Impl {
     uint32_t reject_handle = 0;
   };
 
+  struct HostSubscription {
+    std::string module;
+    std::string event;
+    uint32_t fn_handle = 0;
+  };
+
   struct WebSocketState {
     uint64_t id = 0;
     std::string url;
@@ -358,6 +364,8 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, uint32_t> dismiss_handlers;
   std::unordered_map<NodeId, uint32_t> close_handlers;
   std::unordered_map<NodeId, uint32_t> native_event_handlers;
+  std::unordered_map<NodeId, uint32_t> paste_handlers;
+  std::unordered_map<NodeId, uint32_t> bounds_change_handlers;
   std::unordered_map<NodeId, uint32_t> key_down_handlers;
   std::unordered_map<NodeId, uint32_t> key_up_handlers;
   std::unordered_map<NodeId, uint32_t> hover_in_handlers;
@@ -415,6 +423,8 @@ struct JsRuntime::Impl {
   std::unordered_map<uint32_t, TimerEntry> timers;
   uint64_t next_promise_id = 1;
   std::unordered_map<uint64_t, PendingPromise> pending_promises;
+  uint64_t next_host_sub_id = 1;
+  std::unordered_map<uint64_t, HostSubscription> host_subscriptions;
   std::unordered_map<uint64_t, std::string> pending_copy_texts;
   uint64_t next_ws_id = 1;
   std::unordered_map<uint64_t, std::unique_ptr<WebSocketState>> websockets;
@@ -785,6 +795,9 @@ struct JsRuntime::Impl {
   void settle_promise_internal(uint64_t promise_id, const NativeAsyncResult& result);
   static JSValue js_native_sync_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static JSValue js_native_async_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_native_on(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  static JSValue js_native_unsub(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
+  void remove_host_subscription(uint64_t sub_id);
   static int init_mod_registry(JSContext* ctx, JSModuleDef* m);
   // ---- Desktop OS bindings (desktop_js.cpp) ----
   void settle_desktop_promise_internal(uint64_t promise_id, const DesktopAsyncResult& result);

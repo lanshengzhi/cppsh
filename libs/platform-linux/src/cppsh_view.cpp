@@ -1709,6 +1709,8 @@ bool cppsh_view_filter_input_key(CppshView* self,
     case GDK_KEY_BackSpace:
     case GDK_KEY_Delete:
     case GDK_KEY_KP_Delete:
+    case GDK_KEY_Insert:
+    case GDK_KEY_KP_Insert:
     case GDK_KEY_Home:
     case GDK_KEY_KP_Home:
     case GDK_KEY_End:

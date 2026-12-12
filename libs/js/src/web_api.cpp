@@ -305,11 +305,74 @@ JSValue JsRuntime::Impl::js_native_async_call(JSContext* ctx,
   return promise;
 }
 
+void JsRuntime::Impl::remove_host_subscription(uint64_t sub_id) {
+  auto it = host_subscriptions.find(sub_id);
+  if (it == host_subscriptions.end()) return;
+  uint32_t fn_handle = it->second.fn_handle;
+  host_subscriptions.erase(it);
+  release(fn_handle);
+}
+
+JSValue JsRuntime::Impl::js_native_unsub(JSContext* ctx,
+                                         JSValueConst /*this_val*/,
+                                         int /*argc*/,
+                                         JSValueConst* /*argv*/,
+                                         int /*magic*/,
+                                         JSValue* data) {
+  auto* self = from_ctx(ctx);
+  if (!self) return JS_UNDEFINED;
+  uint32_t lo = 0, hi = 0;
+  JS_ToUint32(ctx, &lo, data[0]);
+  JS_ToUint32(ctx, &hi, data[1]);
+  uint64_t sub_id = (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+  self->remove_host_subscription(sub_id);
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_native_on(JSContext* ctx,
+                                      JSValueConst /*this_val*/,
+                                      int argc,
+                                      JSValueConst* argv,
+                                      int /*magic*/,
+                                      JSValue* data) {
+  auto* self = from_ctx(ctx);
+  if (!self) return JS_UNDEFINED;
+  if (argc < 2 || !JS_IsString(argv[0]) || !JS_IsFunction(ctx, argv[1])) {
+    return JS_ThrowTypeError(ctx, "on(event, listener) expects an event name and a function");
+  }
+  std::string module = js_to_std_string(ctx, data[0]);
+  std::string event = js_to_std_string(ctx, argv[0]);
+
+  uint64_t sub_id = self->next_host_sub_id++;
+  uint32_t fn_handle = self->retain(argv[1]);
+  self->host_subscriptions.emplace(
+      sub_id, HostSubscription{std::move(module), std::move(event), fn_handle});
+
+  // Release the listener automatically when the owning reactive scope disposes.
+  self->graph.on_cleanup([self, sub_id]() { self->remove_host_subscription(sub_id); });
+
+  JSValue id_data[2] = {
+      JS_NewUint32(ctx, static_cast<uint32_t>(sub_id & 0xFFFFFFFFu)),
+      JS_NewUint32(ctx, static_cast<uint32_t>((sub_id >> 32) & 0xFFFFFFFFu)),
+  };
+  JSValue unsub = JS_NewCFunctionData(ctx, &Impl::js_native_unsub, 0, 0, 2, id_data);
+  JS_FreeValue(ctx, id_data[0]);
+  JS_FreeValue(ctx, id_data[1]);
+  return unsub;
+}
+
 int JsRuntime::Impl::init_mod_registry(JSContext* ctx, JSModuleDef* m) {
   auto* self = from_ctx(ctx);
   auto it = self->module_specs.find(m);
   if (it == self->module_specs.end() || !it->second) return -1;
   const NativeModuleSpec& spec = *it->second;
+
+  if (!spec.sync_fns.contains("on") && !spec.async_fns.contains("on")) {
+    JSValue mod_name = JS_NewString(ctx, spec.specifier.c_str());
+    JSValue on_fn = JS_NewCFunctionData(ctx, &Impl::js_native_on, 2, 0, 1, &mod_name);
+    JS_FreeValue(ctx, mod_name);
+    JS_SetModuleExport(ctx, m, "on", on_fn);
+  }
 
   for (const auto& [name, fn] : spec.sync_fns) {
     uintptr_t ptr = reinterpret_cast<uintptr_t>(&fn);

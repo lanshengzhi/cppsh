@@ -17,7 +17,17 @@ const HOST_PRIMITIVES: Record<string, string> = {
   Selectable: "selectable",
 };
 
-const DEFAULT_EXTERNALS = ["cppsh", "cppsh/desktop", "cppsh:rt", "nsh", "nsh/desktop", "nsh:rt"];
+const DEFAULT_EXTERNALS = [
+  "cppsh",
+  "cppsh/desktop",
+  "cppsh:rt",
+  "nsh",
+  "nsh/desktop",
+  "nsh:rt",
+  "host/pike",
+  "host/git",
+  "host/fs",
+];
 
 // Babel/React JSX text whitespace normalization (matches nsh-bundler's jsx.rs)
 function cleanJsxText(raw: string): string {
@@ -109,6 +119,8 @@ function isPureStaticLiteral(node: ts.Expression): boolean {
   return false;
 }
 
+// All `onXxx` handlers (onPress, onKeyDown, onPaste, onBoundsChange, ...) are event callbacks:
+// pass them directly via prop()/component props rather than wrapping them in reactive getters.
 function isEventProp(name: string): boolean {
   return name.length > 2 && name.startsWith("on") && name[2] === name[2].toUpperCase();
 }

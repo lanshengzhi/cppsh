@@ -88,6 +88,8 @@ class HeadlessEngine {
   TurnResult dispatch_ime_preedit(NodeId node_id, std::string_view preedit, uint32_t cursor_bytes);
   TurnResult dispatch_ime_commit(NodeId node_id, std::string_view text);
   TurnResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
+  TurnResult dispatch_window_bounds_change(NodeId window_id, const WindowBounds& bounds);
+  TurnResult emit_host_event(std::string module, std::string event, NativeValue payload);
   MountBatch clear_selection();
 
   MountBatch resize(Size size);
@@ -194,6 +196,9 @@ class Engine {
   void dispatch_ime_preedit(NodeId node_id, std::string preedit, uint32_t cursor_bytes);
   void dispatch_ime_commit(NodeId node_id, std::string text);
   void dispatch_file_drop(NodeId node_id, FileDropEvent event);
+  void dispatch_window_bounds_change(NodeId window_id, WindowBounds bounds);
+  // Thread-safe host -> JS event push (safe to call from any background IO thread).
+  void emit_host_event(std::string module, std::string event, NativeValue payload);
   void clear_selection();
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
@@ -297,10 +302,21 @@ class Engine {
     uint64_t generation = 0;
     NodeId node_id = kInvalidNodeId;
     std::string text;
+    bool has_text = true;
+    bool has_image = false;
   };
   struct CmdFileDrop {
     NodeId node_id = kInvalidNodeId;
     FileDropEvent event;
+  };
+  struct CmdWindowBounds {
+    NodeId window_id = kInvalidNodeId;
+    WindowBounds bounds;
+  };
+  struct CmdHostEvent {
+    std::string module;
+    std::string event;
+    NativeValue payload;
   };
   struct CmdClearSelection {};
   struct CmdResize {
@@ -372,6 +388,8 @@ class Engine {
                                CmdImeCommit,
                                CmdInputPaste,
                                CmdFileDrop,
+                               CmdWindowBounds,
+                               CmdHostEvent,
                                CmdClearSelection,
                                CmdResize,
                                CmdColorScheme,

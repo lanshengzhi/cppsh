@@ -67,6 +67,7 @@ class Core {
 
   // Custom-drawn <Input> editing & caret geometry (Engine thread)
   [[nodiscard]] bool is_input_node(NodeId id) const noexcept;
+  [[nodiscard]] bool input_has_on_paste(NodeId id) const noexcept;
   void set_focused_node(NodeId id);
   InputEditResult handle_input_key_down(NodeId id, const KeyEvent& ev);
   InputEditResult handle_input_paste(NodeId id, std::string_view text);
@@ -215,6 +216,8 @@ class Core {
     bool subtree_dirty : 1 = false;
     bool in_dirty_nodes : 1 = false;
     bool in_dirty_texts : 1 = false;
+    // <Scroll> with auto height + a points maxHeight sizes to its content (clamped).
+    bool intrinsic_scroll : 1 = false;
   };
 
   struct PendingRemoval {
@@ -349,6 +352,7 @@ class Core {
   std::vector<std::optional<Node>> slots_;
   std::vector<NodeId> dirty_nodes_;
   std::vector<NodeId> dirty_texts_;
+  std::vector<NodeId> intrinsic_scrolls_;
   std::vector<PendingRemoval> pending_removals_;
   std::vector<NodeId> pending_destroys_;
 

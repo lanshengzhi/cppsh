@@ -146,6 +146,11 @@ class JsRuntime {
   JsEvalResult dispatch_dismiss(NodeId node_id);
   JsEvalResult dispatch_close(NodeId node_id);
   JsEvalResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
+  JsEvalResult dispatch_paste(NodeId node_id, const PasteEvent& event);
+  JsEvalResult dispatch_window_bounds_change(NodeId node_id, const WindowBounds& bounds);
+  JsEvalResult dispatch_host_event(std::string_view module,
+                                   std::string_view event,
+                                   const NativeValue& payload);
   JsEvalResult dispatch_key_down(NodeId node_id,
                                  const KeyEvent& key_event,
                                  bool apply_input_default = true);
@@ -184,6 +189,7 @@ class JsRuntime {
   void set_log_sink(LogSink sink);
 
   [[nodiscard]] uint32_t allocated_node_count() const noexcept;
+  [[nodiscard]] size_t active_host_subscription_count() const noexcept;
   [[nodiscard]] NodeId focused_node() const noexcept;
   void sync_input_value(NodeId id, std::string_view value);
 

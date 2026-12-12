@@ -307,6 +307,15 @@ declare module "cppsh" {
     children?: JSX.Children;
   }
 
+  export interface PasteEvent {
+    hasText: boolean;
+    hasImage: boolean;
+    /** UTF-8 byte length of the clipboard text payload. */
+    textLength: number;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+  }
+
   export interface InputProps extends CommonEvents {
     style?: StyleProp;
     value?: string;
@@ -321,6 +330,7 @@ declare module "cppsh" {
     caretColor?: string;
     onChangeText?: (text: string) => void;
     onSubmit?: (text: string) => void;
+    onPaste?: (event: PasteEvent) => void;
   }
 
   export interface ImageProps extends CommonEvents {
@@ -430,6 +440,13 @@ declare module "cppsh/desktop" {
 
   export type { FileDropEvent, KeyEvent };
 
+  export interface WindowBounds {
+    width: number;
+    height: number;
+    maximized: boolean;
+    fullscreen: boolean;
+  }
+
   export type TitlebarStyle = "default" | "custom" | "hidden";
 
   export type WindowActionName =
@@ -446,6 +463,10 @@ declare module "cppsh/desktop" {
     title?: string;
     width?: number;
     height?: number;
+    /** Initial X coordinate (best-effort on X11; ignored on Wayland). */
+    x?: number;
+    /** Initial Y coordinate (best-effort on X11; ignored on Wayland). */
+    y?: number;
     decorated?: boolean;
     resizable?: boolean;
     maximized?: boolean;
@@ -462,6 +483,7 @@ declare module "cppsh/desktop" {
     onPointerUp?: (event: PointerEvent) => void;
     onContextMenu?: (event: ContextMenuEvent) => void;
     onFileDrop?: (event: FileDropEvent) => void;
+    onBoundsChange?: (bounds: WindowBounds) => void;
     children?: (() => JSX.Element) | JSX.Children;
   }
 

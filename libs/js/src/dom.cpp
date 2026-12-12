@@ -43,6 +43,8 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   release_handler(dismiss_handlers, id);
   release_handler(close_handlers, id);
   release_handler(native_event_handlers, id);
+  release_handler(paste_handlers, id);
+  release_handler(bounds_change_handlers, id);
   release_handler(key_down_handlers, id);
   release_handler(key_up_handlers, id);
   release_handler(hover_in_handlers, id);
@@ -558,7 +560,14 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
   if (tag == Tag::Input) {
     auto& ip = input_props[id];
     bool changed = false;
-    if (key == "value") {
+    if (key == "onPaste") {
+      set_event_handler(paste_handlers, id, EventMask::kPaste, val);
+      bool has = JS_IsFunction(ctx, val);
+      if (ip.has_on_paste != has) {
+        ip.has_on_paste = has;
+        changed = true;
+      }
+    } else if (key == "value") {
       ip.value = (JS_IsNull(val) || JS_IsUndefined(val)) ? "" : js_to_std_string(ctx, val);
       changed = true;
     } else if (key == "placeholder") {
@@ -750,6 +759,39 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
       JS_ToFloat64(ctx, &h, val);
       wp.height = static_cast<float>(h);
       changed = true;
+    } else if (key == "x") {
+      if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        if (wp.x.has_value()) {
+          wp.x.reset();
+          changed = true;
+        }
+      } else if (JS_IsNumber(val)) {
+        double x = 0;
+        if (JS_ToFloat64(ctx, &x, val) == 0 && std::isfinite(x)) {
+          wp.x = static_cast<float>(x);
+          changed = true;
+        }
+      }
+    } else if (key == "y") {
+      if (JS_IsNull(val) || JS_IsUndefined(val)) {
+        if (wp.y.has_value()) {
+          wp.y.reset();
+          changed = true;
+        }
+      } else if (JS_IsNumber(val)) {
+        double y = 0;
+        if (JS_ToFloat64(ctx, &y, val) == 0 && std::isfinite(y)) {
+          wp.y = static_cast<float>(y);
+          changed = true;
+        }
+      }
+    } else if (key == "onBoundsChange") {
+      set_event_handler(bounds_change_handlers, id, EventMask::kBoundsChange, val);
+      bool has = JS_IsFunction(ctx, val);
+      if (wp.has_on_bounds_change != has) {
+        wp.has_on_bounds_change = has;
+        changed = true;
+      }
     } else if (key == "decorated") {
       wp.decorated = JS_ToBool(ctx, val) > 0;
       changed = true;

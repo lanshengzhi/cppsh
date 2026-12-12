@@ -98,6 +98,25 @@ struct Bounds {
   }
 };
 
+// Payload describing clipboard availability at the time of an <Input> paste gesture.
+struct PasteEvent {
+  bool has_text = false;
+  bool has_image = false;
+  uint32_t text_length = 0;  // UTF-8 byte length of clipboard text
+
+  constexpr bool operator==(const PasteEvent&) const = default;
+};
+
+// Current geometry & presentation state of a <Window> reported by the platform shell.
+struct WindowBounds {
+  Points width = 0.0f;
+  Points height = 0.0f;
+  bool maximized = false;
+  bool fullscreen = false;
+
+  constexpr bool operator==(const WindowBounds&) const = default;
+};
+
 struct Edges {
   std::optional<Points> top;
   std::optional<Points> right;
@@ -140,6 +159,8 @@ struct EventMask {
   static constexpr uint32_t kContextMenu = 1u << 15;
   static constexpr uint32_t kKeyUp = 1u << 16;
   static constexpr uint32_t kFileDrop = 1u << 17;
+  static constexpr uint32_t kPaste = 1u << 18;
+  static constexpr uint32_t kBoundsChange = 1u << 19;
 
   constexpr bool operator==(const EventMask&) const = default;
 
