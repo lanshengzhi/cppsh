@@ -317,6 +317,7 @@ void Core::reset() {
   dirty_nodes_.clear();
   dirty_texts_.clear();
   pending_pointer_captures_.clear();
+  pending_scroll_offsets_.clear();
   pending_focus_.reset();
   has_unmounted_nodes_ = false;
   has_detached_roots_ = false;
@@ -1176,6 +1177,21 @@ void Core::apply_op(const Op& op) {
     pending_pointer_captures_.push_back(*cap);
     return;
   }
+  if (const auto* sc_off = std::get_if<OpSetScrollOffset>(&op)) {
+    if (Node* node = get_node(sc_off->id); node && node->tag == Tag::Scroll) {
+      auto& sx = ensure_extra<ScrollExtra>(*node);
+      sx.last_scroll_offset = sc_off->offset;
+      sx.has_last_scroll_offset = true;
+    }
+    for (auto& existing : pending_scroll_offsets_) {
+      if (existing.id == sc_off->id) {
+        existing.offset = sc_off->offset;
+        return;
+      }
+    }
+    pending_scroll_offsets_.push_back(*sc_off);
+    return;
+  }
 
   if (const auto* foc = std::get_if<OpSetFocus>(&op)) {
     pending_focus_ = foc->id;
@@ -1589,6 +1605,11 @@ MountBatch Core::commit() {
   }
   pending_pointer_captures_.clear();
 
+  for (const auto& sc_off : pending_scroll_offsets_) {
+    batch.items.push_back(MountSetScrollOffset{sc_off.id, sc_off.offset});
+  }
+  pending_scroll_offsets_.clear();
+
   if (pending_focus_.has_value()) {
     batch.items.push_back(MountSetFocus{*pending_focus_});
     pending_focus_.reset();
@@ -1632,6 +1653,14 @@ std::optional<Size> Core::node_scroll_content_size(NodeId id) const noexcept {
   const auto* sx = get_extra<ScrollExtra>(*node);
   if (!sx || !sx->has_last_content_size) return std::nullopt;
   return sx->last_content_size;
+}
+
+std::optional<Point> Core::node_scroll_offset(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  if (!node || node->tag != Tag::Scroll) return std::nullopt;
+  const auto* sx = get_extra<ScrollExtra>(*node);
+  if (!sx || !sx->has_last_scroll_offset) return std::nullopt;
+  return sx->last_scroll_offset;
 }
 
 std::optional<std::string> Core::node_plain_text(NodeId id) const {

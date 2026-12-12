@@ -1104,6 +1104,20 @@ void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size) {
   self->data->scroll_content_size = content_size;
   float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
   float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  if (w <= 0.0f) w = self->data->frame.width;
+  if (h <= 0.0f) h = self->data->frame.height;
+  cppsh_view_clamp_scroll(self, w, h);
+  gtk_widget_queue_allocate(GTK_WIDGET(self));
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+void cppsh_view_set_scroll_offset(CppshView* self, Point offset) {
+  if (!self || !self->data || self->data->kind != ViewKind::Scroll) return;
+  self->data->scroll_offset = offset;
+  float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
+  float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  if (w <= 0.0f) w = self->data->frame.width;
+  if (h <= 0.0f) h = self->data->frame.height;
   cppsh_view_clamp_scroll(self, w, h);
   gtk_widget_queue_allocate(GTK_WIDGET(self));
   gtk_widget_queue_draw(GTK_WIDGET(self));

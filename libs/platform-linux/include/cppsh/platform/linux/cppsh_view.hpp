@@ -45,6 +45,7 @@ void cppsh_view_set_anim_transform(CppshView* self, AnimTransform transform);
 void cppsh_view_set_text_layout(CppshView* self, std::shared_ptr<const PreparedText> layout);
 void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
+void cppsh_view_set_scroll_offset(CppshView* self, Point offset);
 void cppsh_view_set_input_props(CppshView* self, InputProps props);
 void cppsh_view_set_image_props(CppshView* self, ImageProps props);
 void cppsh_view_set_overlay_props(CppshView* self, OverlayProps props);

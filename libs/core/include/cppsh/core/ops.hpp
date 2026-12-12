@@ -236,6 +236,12 @@ struct OpSetPointerCapture {
 struct OpSetFocus {
   NodeId id = kInvalidNodeId;  // kInvalidNodeId => blur / clear focus
 };
+
+struct OpSetScrollOffset {
+  NodeId id = kInvalidNodeId;
+  Point offset;
+};
+
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -256,6 +262,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetSlotOffset,
                         OpAnimation,
                         OpSetPointerCapture,
-                        OpSetFocus>;
+                        OpSetFocus,
+                        OpSetScrollOffset>;
 
 }  // namespace cppsh
