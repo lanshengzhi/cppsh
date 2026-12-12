@@ -42,6 +42,29 @@ JSValue JsRuntime::Impl::js_node_blur(JSContext* ctx,
   return JS_UNDEFINED;
 }
 
+JSValue JsRuntime::Impl::js_node_get_caret_rect(JSContext* ctx,
+                                                JSValueConst this_val,
+                                                int /*argc*/,
+                                                JSValueConst* /*argv*/) {
+  auto* self = from_ctx(ctx);
+  if (!self || !self->services.query_caret_rect) return JS_NULL;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id)) return JS_NULL;
+  const InputProps* latest = nullptr;
+  if (auto it = self->input_props.find(id); it != self->input_props.end()) {
+    latest = &it->second;
+  }
+  auto rect = self->services.query_caret_rect(id, latest);
+  if (!rect.has_value()) return JS_NULL;
+
+  JSValue obj = JS_NewObject(ctx);
+  JS_DefinePropertyValueStr(ctx, obj, "x", JS_NewFloat64(ctx, rect->x), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, obj, "y", JS_NewFloat64(ctx, rect->y), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, obj, "width", JS_NewFloat64(ctx, rect->width), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, obj, "height", JS_NewFloat64(ctx, rect->height), JS_PROP_C_W_E);
+  return obj;
+}
+
 JsEvalResult JsRuntime::Impl::set_focus_internal(NodeId target_id,
                                                  bool emit_op,
                                                  bool report_errors) {
@@ -676,6 +699,12 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
       node_proto,
       "hasPointerCapture",
       JS_NewCFunction(ctx, &Impl::js_node_has_pointer_capture, "hasPointerCapture", 1),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "getCaretRect",
+      JS_NewCFunction(ctx, &Impl::js_node_get_caret_rect, "getCaretRect", 0),
       JS_PROP_C_W_E);
   JS_SetClassProto(ctx, node_class_id, node_proto);
 
@@ -1654,6 +1683,12 @@ uint32_t JsRuntime::allocated_node_count() const noexcept {
 
 NodeId JsRuntime::focused_node() const noexcept {
   return impl_->focused_node;
+}
+
+void JsRuntime::sync_input_value(NodeId id, std::string_view value) {
+  if (impl_->has_node_tag(id) && impl_->get_node_tag(id) == Tag::Input) {
+    impl_->input_props[id].value.assign(value);
+  }
 }
 
 }  // namespace cppsh

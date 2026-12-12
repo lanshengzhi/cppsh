@@ -68,16 +68,40 @@ KeyEvent make_key_event(guint keyval, GdkModifierType state) {
     case GDK_KEY_BackSpace:
       ev.key = "Backspace";
       return ev;
+    case GDK_KEY_Delete:
+    case GDK_KEY_KP_Delete:
+      ev.key = "Delete";
+      return ev;
+    case GDK_KEY_Home:
+    case GDK_KEY_KP_Home:
+      ev.key = "Home";
+      return ev;
+    case GDK_KEY_End:
+    case GDK_KEY_KP_End:
+      ev.key = "End";
+      return ev;
+    case GDK_KEY_Page_Up:
+    case GDK_KEY_KP_Page_Up:
+      ev.key = "PageUp";
+      return ev;
+    case GDK_KEY_Page_Down:
+    case GDK_KEY_KP_Page_Down:
+      ev.key = "PageDown";
+      return ev;
     case GDK_KEY_Up:
+    case GDK_KEY_KP_Up:
       ev.key = "ArrowUp";
       return ev;
     case GDK_KEY_Down:
+    case GDK_KEY_KP_Down:
       ev.key = "ArrowDown";
       return ev;
     case GDK_KEY_Left:
+    case GDK_KEY_KP_Left:
       ev.key = "ArrowLeft";
       return ev;
     case GDK_KEY_Right:
+    case GDK_KEY_KP_Right:
       ev.key = "ArrowRight";
       return ev;
     case GDK_KEY_space:
@@ -102,14 +126,21 @@ KeyEvent make_key_event(guint keyval, GdkModifierType state) {
   return ev;
 }
 
-NodeId find_focused_view_id(GtkWindow* win, NodeId fallback) {
-  if (!win) return fallback;
+CppshView* find_focused_view(GtkWindow* win) {
+  if (!win) return nullptr;
   GtkWidget* cur = gtk_window_get_focus(win);
   while (cur != nullptr) {
     if (CPPSH_IS_VIEW(cur)) {
-      return cppsh_view_get_node_id(CPPSH_VIEW(cur));
+      return CPPSH_VIEW(cur);
     }
     cur = gtk_widget_get_parent(cur);
+  }
+  return nullptr;
+}
+
+NodeId find_focused_view_id(GtkWindow* win, NodeId fallback) {
+  if (CppshView* v = find_focused_view(win)) {
+    return cppsh_view_get_node_id(v);
   }
   return fallback;
 }
@@ -466,7 +497,21 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
             auto* b = static_cast<WeakBox*>(data);
             if (auto s = b->state.lock(); s && s->alive.load() && s->engine) {
               GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(ctrl));
-              NodeId target = find_focused_view_id(GTK_IS_WINDOW(w) ? GTK_WINDOW(w) : nullptr, b->id);
+              GtkWindow* win = GTK_IS_WINDOW(w) ? GTK_WINDOW(w) : nullptr;
+              CppshView* focused_view = find_focused_view(win);
+              NodeId target = focused_view ? cppsh_view_get_node_id(focused_view) : b->id;
+              if (focused_view && cppsh_view_get_kind(focused_view) == ViewKind::Input) {
+                GdkEvent* gdk_ev =
+                    gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+                std::string committed;
+                if (!cppsh_view_filter_input_key(focused_view, gdk_ev, keyval, st, committed)) {
+                  return TRUE;
+                }
+                KeyEvent kev = make_key_event(keyval, st);
+                if (!committed.empty()) kev.key = std::move(committed);
+                s->engine->dispatch_key_down(target, std::move(kev));
+                return TRUE;
+              }
               s->engine->dispatch_key_down(target, make_key_event(keyval, st));
               if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab) {
                 return TRUE;
@@ -523,6 +568,34 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
                 s->engine->dispatch_blur(nid);
               }
             });
+        if (create->kind == ViewKind::Input) {
+          InputEventCallbacks icbs;
+          icbs.on_scroll = [weak_self](NodeId nid, Points dx, Points dy) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_input_scroll(nid, dx, dy);
+          };
+          icbs.on_ime_preedit = [weak_self](NodeId nid, std::string pre, uint32_t cur) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_ime_preedit(nid, std::move(pre), cur);
+          };
+          icbs.on_ime_commit = [weak_self](NodeId nid, std::string txt) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_ime_commit(nid, std::move(txt));
+          };
+          icbs.on_pointer_down = [weak_self](NodeId nid, PointerEvent ev, int n_press) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_pointer_down(nid, ev, n_press);
+          };
+          icbs.on_pointer_move = [weak_self](NodeId nid, PointerEvent ev) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_pointer_move(nid, ev);
+          };
+          icbs.on_pointer_up = [weak_self](NodeId nid, PointerEvent ev) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_pointer_up(nid, ev);
+          };
+          cppsh_view_set_input_callbacks(v, std::move(icbs));
+        }
         GtkWidget* w = GTK_WIDGET(v);
         g_object_ref_sink(w);
         views[create->id] = w;
@@ -625,6 +698,10 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       } else if (const auto* ip = std::get_if<MountSetInputProps>(&item)) {
         if (auto it = views.find(ip->id); it != views.end()) {
           cppsh_view_set_input_props(CPPSH_VIEW(it->second), ip->props);
+        }
+      } else if (const auto* ist = std::get_if<MountSetInputState>(&item)) {
+        if (auto it = views.find(ist->id); it != views.end()) {
+          cppsh_view_set_input_state(CPPSH_VIEW(it->second), ist->state);
         }
       } else if (const auto* img = std::get_if<MountSetImageProps>(&item)) {
         if (auto it = views.find(img->id); it != views.end()) {
@@ -925,7 +1002,7 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         &State::destroy_weak_box);
   }
 
-  static gboolean on_surface_key_pressed(GtkEventControllerKey*,
+  static gboolean on_surface_key_pressed(GtkEventControllerKey* ctrl,
                                          guint keyval,
                                          guint,
                                          GdkModifierType mods,
@@ -939,6 +1016,28 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       s->trigger_reload_from_disk();
       return TRUE;
     }
+
+    GtkWindow* win = s->primary_window;
+    if (!win && s->root_view) {
+      if (GtkRoot* r = gtk_widget_get_root(GTK_WIDGET(s->root_view)); r && GTK_IS_WINDOW(r)) {
+        win = GTK_WINDOW(r);
+      }
+    }
+    CppshView* focused_view = find_focused_view(win);
+    if (focused_view && cppsh_view_get_kind(focused_view) == ViewKind::Input) {
+      GdkEvent* gdk_ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
+      std::string committed;
+      if (!cppsh_view_filter_input_key(focused_view, gdk_ev, keyval, mods, committed)) {
+        return TRUE;
+      }
+      if (s->engine) {
+        KeyEvent kev = make_key_event(keyval, mods);
+        if (!committed.empty()) kev.key = std::move(committed);
+        s->engine->dispatch_key_down(cppsh_view_get_node_id(focused_view), std::move(kev));
+      }
+      return TRUE;
+    }
+
     if (s->engine) {
       s->engine->dispatch_key_down(kInvalidNodeId, make_key_event(keyval, mods));
     }

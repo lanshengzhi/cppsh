@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cppsh/core/input_editor.hpp"
 #include "cppsh/core/mount.hpp"
 #include "cppsh/core/ops.hpp"
 #include "cppsh/core/style.hpp"
@@ -52,6 +53,26 @@ class Core {
   [[nodiscard]] bool node_exists(NodeId id) const noexcept;
   [[nodiscard]] size_t node_count() const noexcept;
 
+  // Custom-drawn <Input> editing & caret geometry (Engine thread)
+  [[nodiscard]] bool is_input_node(NodeId id) const noexcept;
+  void set_focused_node(NodeId id);
+  InputEditResult handle_input_key_down(NodeId id, const KeyEvent& ev);
+  InputEditResult handle_input_paste(NodeId id, std::string_view text);
+  bool handle_input_ime_preedit(NodeId id, std::string_view preedit, uint32_t cursor_bytes);
+  InputEditResult handle_input_ime_commit(NodeId id, std::string_view text);
+  bool handle_input_pointer_down(NodeId id,
+                                 Points local_x,
+                                 Points local_y,
+                                 bool shift,
+                                 int click_count = 1);
+  bool handle_input_pointer_move(NodeId id, Points local_x, Points local_y);
+  void handle_input_pointer_up(NodeId id);
+  bool handle_input_scroll(NodeId id, Points dx, Points dy);
+  [[nodiscard]] std::optional<Bounds> node_caret_rect(
+      NodeId id,
+      const InputProps* override_props = nullptr);
+  [[nodiscard]] std::optional<std::string> input_text(NodeId id) const;
+
  private:
   enum class NodeKind : uint8_t {
     Element,
@@ -75,6 +96,16 @@ class Core {
     InputProps props;
     InputProps last_props;
     bool has_last_props = false;
+
+    InputEditor editor;
+    std::shared_ptr<const PreparedText> prepared_text;
+    Size content_size;
+    InputRenderState last_render_state;
+    bool has_last_render_state = false;
+    bool focused = false;
+    bool layout_dirty = true;
+    bool render_dirty = true;
+    bool scroll_to_caret = false;
   };
 
   struct ImageExtra {
@@ -209,6 +240,12 @@ class Core {
   void emit_node_updates(Node& node, bool check_frame, MountBatch& batch);
   void reconcile_children(Node& node, MountBatch& batch);
   void sync_mount_recursive(NodeId id, bool parent_layout_changed, MountBatch& batch);
+  static Edges resolve_input_padding(const Node& node) noexcept;
+  static Size resolve_input_inner_size(const Node& node, const Bounds& frame) noexcept;
+  void refresh_input_layout(Node& node, const Bounds& frame, bool force_layout);
+  InputRenderState build_input_render_state(const Node& node,
+                                            const InputExtra& ix,
+                                            const Bounds& frame) const;
 
   static void measure_text_node(const YGNode* node,
                                 float width,
@@ -240,6 +277,7 @@ class Core {
 
   std::optional<std::string> pending_window_title_;
   std::optional<NodeId> pending_focus_;
+  NodeId focused_node_ = kInvalidNodeId;
   std::vector<AnimOp> pending_anim_ops_;
   std::vector<OpSetPointerCapture> pending_pointer_captures_;
   uint64_t commit_counter_ = 0;

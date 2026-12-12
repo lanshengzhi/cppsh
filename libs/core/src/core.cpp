@@ -318,6 +318,7 @@ void Core::reset() {
   dirty_texts_.clear();
   pending_pointer_captures_.clear();
   pending_focus_.reset();
+  focused_node_ = kInvalidNodeId;
   has_unmounted_nodes_ = false;
   has_detached_roots_ = false;
   layout_dirty_ = true;
@@ -481,6 +482,23 @@ void Core::measure_text_node(const YGNode* yg_node,
   out_h = measured.height;
 }
 
+Edges Core::resolve_input_padding(const Node& node) noexcept {
+  Edges e;
+  e.top = node.style.padding.top.value_or(6.0f);
+  e.right = node.style.padding.right.value_or(10.0f);
+  e.bottom = node.style.padding.bottom.value_or(6.0f);
+  e.left = node.style.padding.left.value_or(10.0f);
+  return e;
+}
+
+Size Core::resolve_input_inner_size(const Node& node, const Bounds& frame) noexcept {
+  Edges pad = resolve_input_padding(node);
+  const auto& bw = node.style.view.border_widths;
+  Points iw = std::max(0.0f, frame.width - *pad.left - *pad.right - bw.left - bw.right);
+  Points ih = std::max(0.0f, frame.height - *pad.top - *pad.bottom - bw.top - bw.bottom);
+  return Size{iw, ih};
+}
+
 void Core::measure_input_node(const YGNode* yg_node,
                               float width,
                               int width_mode,
@@ -491,23 +509,55 @@ void Core::measure_input_node(const YGNode* yg_node,
   auto* core = static_cast<Core*>(YGConfigGetContext(YGNodeGetConfig(const_cast<YGNode*>(yg_node))));
   NodeId id = static_cast<NodeId>(reinterpret_cast<uintptr_t>(YGNodeGetContext(yg_node)));
   Points font_size = 16.0f;
-  Points pad_v = 16.0f;
-  if (core && id != kInvalidNodeId) {
-    if (const Node* node = core->get_node(id)) {
-      if (const auto* ix = core->get_extra<InputExtra>(*node)) {
-        font_size = ix->props.font_size;
-      }
-      float pt = node->style.padding.top.value_or(8.0f);
-      float pb = node->style.padding.bottom.value_or(8.0f);
-      pad_v = pt + pb;
-    }
+  std::optional<Points> explicit_lh;
+  bool multiline = false;
+  const Node* node = (core && id != kInvalidNodeId) ? core->get_node(id) : nullptr;
+  const InputExtra* ix = node ? core->get_extra<InputExtra>(*node) : nullptr;
+  if (ix) {
+    font_size = ix->props.font_size;
+    explicit_lh = ix->props.line_height;
+    multiline = ix->props.multiline;
   }
-  Points intrinsic_h = std::ceil(font_size * 1.4f + pad_v);
+
+  Points single_line_h = explicit_lh.value_or(std::ceil(font_size * 1.4f));
   auto wmode = static_cast<YGMeasureMode>(width_mode);
   auto hmode = static_cast<YGMeasureMode>(height_mode);
 
-  out_w = (wmode == YGMeasureModeExactly && std::isfinite(width)) ? width : 160.0f;
-  out_h = (hmode == YGMeasureModeExactly && std::isfinite(height)) ? height : intrinsic_h;
+  if (!multiline || !ix || !core || !core->text_engine_) {
+    out_w = (wmode == YGMeasureModeExactly && std::isfinite(width)) ? width : 160.0f;
+    out_h = (hmode == YGMeasureModeExactly && std::isfinite(height)) ? height : single_line_h;
+    return;
+  }
+
+  Points avail_w = 0.0f;
+  if ((wmode == YGMeasureModeExactly || wmode == YGMeasureModeAtMost) && std::isfinite(width) &&
+      width > 0.0f) {
+    avail_w = width;
+  }
+
+  bool showing_placeholder = false;
+  AttributedText attr = ix->editor.build_display_text(ix->props, showing_placeholder);
+  Size measured{0.0f, 0.0f};
+  if (!attr.empty()) {
+    measured = core->text_engine_->measure(attr, avail_w);
+  }
+  Points content_h = std::max(single_line_h, std::ceil(measured.height));
+
+  if (wmode == YGMeasureModeExactly && std::isfinite(width)) {
+    out_w = width;
+  } else if (wmode == YGMeasureModeAtMost && std::isfinite(width)) {
+    out_w = std::min(width, std::max(160.0f, std::ceil(measured.width)));
+  } else {
+    out_w = std::max(160.0f, std::ceil(measured.width));
+  }
+
+  if (hmode == YGMeasureModeExactly && std::isfinite(height)) {
+    out_h = height;
+  } else if (hmode == YGMeasureModeAtMost && std::isfinite(height)) {
+    out_h = std::min(height, content_h);
+  } else {
+    out_h = content_h;
+  }
 }
 
 void Core::sync_yoga_style(Node& node) {
@@ -574,8 +624,19 @@ void Core::sync_yoga_style(Node& node) {
         yg, s.max_width, YGNodeStyleSetMaxWidth, YGNodeStyleSetMaxWidthPercent, nullptr);
     apply_dimension(
         yg, s.min_height, YGNodeStyleSetMinHeight, YGNodeStyleSetMinHeightPercent, nullptr);
+    Dimension eff_max_h = s.max_height;
+    if (node.tag == Tag::Input) {
+      if (const auto* ix = get_extra<InputExtra>(node); ix && ix->props.max_height.has_value()) {
+        if (eff_max_h.unit == Dimension::Unit::Points) {
+          eff_max_h.value = std::min(eff_max_h.value, *ix->props.max_height);
+        } else if (eff_max_h.unit == Dimension::Unit::Undefined ||
+                   eff_max_h.unit == Dimension::Unit::Auto) {
+          eff_max_h = Dimension::points(*ix->props.max_height);
+        }
+      }
+    }
     apply_dimension(
-        yg, s.max_height, YGNodeStyleSetMaxHeight, YGNodeStyleSetMaxHeightPercent, nullptr);
+        yg, eff_max_h, YGNodeStyleSetMaxHeight, YGNodeStyleSetMaxHeightPercent, nullptr);
 
     apply_edges(yg, s.margin, YGNodeStyleSetMargin);
   }
@@ -601,7 +662,11 @@ void Core::sync_yoga_style(Node& node) {
   if (s.column_gap.has_value()) {
     YGNodeStyleSetGap(container, YGGutterColumn, *s.column_gap);
   }
-  apply_edges(container, s.padding, YGNodeStyleSetPadding);
+  if (node.tag == Tag::Input) {
+    apply_edges(container, resolve_input_padding(node), YGNodeStyleSetPadding);
+  } else {
+    apply_edges(container, s.padding, YGNodeStyleSetPadding);
+  }
 
   if (node.content_yg_node != nullptr) {
     apply_edges(yg, Edges{}, YGNodeStyleSetPadding);
@@ -885,7 +950,14 @@ void Core::apply_op(const Op& op) {
       if (node->style.color.has_value()) ix.props.color = *node->style.color;
       if (node->style.font_size.has_value()) ix.props.font_size = *node->style.font_size;
       if (node->style.font_weight.has_value()) ix.props.font_weight = *node->style.font_weight;
+      if (node->style.font_style.has_value()) ix.props.font_style = *node->style.font_style;
+      if (node->style.letter_spacing.has_value()) ix.props.letter_spacing = *node->style.letter_spacing;
+      if (node->style.line_height.has_value()) ix.props.line_height = *node->style.line_height;
+      if (node->style.text_align.has_value()) ix.props.text_align = *node->style.text_align;
+      if (node->style.font_family.has_value()) ix.props.font_family = *node->style.font_family;
       ix.props.padding = node->style.padding;
+      ix.layout_dirty = true;
+      ix.render_dirty = true;
       node->extra_dirty = true;
       mark_dirty_node(node->id);
       if (layout_changed || text_metric_changed) {
@@ -960,12 +1032,37 @@ void Core::apply_op(const Op& op) {
     if (node->style.color.has_value()) merged.color = *node->style.color;
     if (node->style.font_size.has_value()) merged.font_size = *node->style.font_size;
     if (node->style.font_weight.has_value()) merged.font_weight = *node->style.font_weight;
+    if (node->style.font_style.has_value()) merged.font_style = *node->style.font_style;
+    if (node->style.letter_spacing.has_value()) merged.letter_spacing = *node->style.letter_spacing;
+    if (node->style.line_height.has_value()) merged.line_height = *node->style.line_height;
+    if (node->style.text_align.has_value()) merged.text_align = *node->style.text_align;
+    if (node->style.font_family.has_value()) merged.font_family = *node->style.font_family;
     merged.padding = node->style.padding;
-    if (ix.props == merged) return;
-    bool size_changed = (ix.props.font_size != merged.font_size || ix.props.padding != merged.padding);
+
+    bool external_text_changed = ix.editor.sync_external_value(merged.value);
+    if (ix.props == merged && !external_text_changed) return;
+
+    bool max_h_changed = (ix.props.max_height != merged.max_height);
+    bool size_changed =
+        (ix.props.font_size != merged.font_size || ix.props.padding != merged.padding ||
+         ix.props.multiline != merged.multiline || max_h_changed ||
+         ix.props.line_height != merged.line_height || ix.props.font_style != merged.font_style ||
+         ix.props.font_weight != merged.font_weight ||
+         ix.props.letter_spacing != merged.letter_spacing ||
+         ix.props.font_family != merged.font_family ||
+         (merged.multiline && (external_text_changed || ix.props.placeholder != merged.placeholder)));
+
     ix.props = std::move(merged);
+    ix.layout_dirty = true;
+    ix.render_dirty = true;
+    if (external_text_changed) {
+      ix.scroll_to_caret = true;
+    }
     node->extra_dirty = true;
     mark_dirty_node(node->id);
+    if (max_h_changed && node->yg_node) {
+      sync_yoga_style(*node);
+    }
     if (size_changed) {
       if (node->yg_node) YGNodeMarkDirty(node->yg_node);
       layout_dirty_ = true;
@@ -1133,6 +1230,9 @@ void Core::apply_op(const Op& op) {
     if (node->mounted && node->is_native_view) {
       pending_destroys_.push_back(node->id);
     }
+    if (focused_node_ == node->id) {
+      focused_node_ = kInvalidNodeId;
+    }
     detach_yoga_node(*node);
     slots_[destroy->id].reset();
     return;
@@ -1179,6 +1279,7 @@ void Core::apply_op(const Op& op) {
 
   if (const auto* foc = std::get_if<OpSetFocus>(&op)) {
     pending_focus_ = foc->id;
+    set_focused_node(foc->id);
     return;
   }
 }
@@ -1325,13 +1426,45 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
       }
     }
   } else if (node.tag == Tag::Input) {
+    auto& ix = ensure_extra<InputExtra>(node);
     if (node.extra_dirty) {
       node.extra_dirty = false;
-      auto& ix = ensure_extra<InputExtra>(node);
       if (!ix.has_last_props || ix.props != ix.last_props) {
         ix.last_props = ix.props;
         ix.has_last_props = true;
         batch.items.push_back(MountSetInputProps{node.id, ix.props});
+      }
+    }
+    Bounds cur_frame = node.has_last_frame ? node.last_frame : Bounds{};
+    bool frame_changed = check_frame || width_changed;
+    if (ix.layout_dirty || !ix.prepared_text || (ix.props.multiline && width_changed)) {
+      refresh_input_layout(node, cur_frame, /*force_layout=*/true);
+      ix.render_dirty = true;
+    } else if (frame_changed) {
+      Size inner = resolve_input_inner_size(node, cur_frame);
+      ix.editor.clamp_scroll(ix.props.multiline, ix.content_size, inner);
+      ix.render_dirty = true;
+    }
+    if (ix.scroll_to_caret) {
+      ix.scroll_to_caret = false;
+      Size inner = resolve_input_inner_size(node, cur_frame);
+      Points fallback_lh = ix.props.line_height.value_or(std::ceil(ix.props.font_size * 1.4f));
+      uint32_t disp_caret =
+          ix.editor.logical_to_display_byte(ix.editor.caret(), ix.props, /*include_preedit_cursor=*/true);
+      Bounds cr = (ix.prepared_text && (!ix.editor.text().empty() || !ix.editor.preedit().empty()))
+                      ? ix.prepared_text->caret_rect(
+                            disp_caret, fallback_lh, ix.editor.caret_affinity_upstream())
+                      : Bounds{0.0f, 0.0f, 2.0f, fallback_lh};
+      ix.editor.ensure_caret_visible(ix.props.multiline, cr, ix.content_size, inner);
+      ix.render_dirty = true;
+    }
+    if (ix.render_dirty || !ix.has_last_render_state) {
+      ix.render_dirty = false;
+      InputRenderState st = build_input_render_state(node, ix, cur_frame);
+      if (!ix.has_last_render_state || !(ix.last_render_state == st)) {
+        ix.last_render_state = st;
+        ix.has_last_render_state = true;
+        batch.items.push_back(MountSetInputState{node.id, std::move(st)});
       }
     }
   } else if (node.tag == Tag::Image) {
@@ -1656,6 +1789,360 @@ size_t Core::node_count() const noexcept {
     if (slot.has_value()) ++count;
   }
   return count;
+}
+
+void Core::refresh_input_layout(Node& node, const Bounds& frame, bool force_layout) {
+  auto& ix = ensure_extra<InputExtra>(node);
+  if (!force_layout && !ix.layout_dirty && ix.prepared_text) return;
+
+  Size inner = resolve_input_inner_size(node, frame);
+  Points wrap_w = ix.props.multiline ? std::max(1.0f, inner.width) : 0.0f;
+  Points single_line_h = ix.props.line_height.value_or(std::ceil(ix.props.font_size * 1.4f));
+
+  bool showing_placeholder = false;
+  AttributedText display_attr = ix.editor.build_display_text(ix.props, showing_placeholder);
+  Size measured{0.0f, single_line_h};
+  if (!display_attr.empty() && text_engine_) {
+    measured = text_engine_->measure(display_attr, wrap_w);
+    measured.height = std::max(single_line_h, std::ceil(measured.height));
+  }
+  if (text_engine_) {
+    ix.prepared_text = text_engine_->layout_with_metrics(display_attr, wrap_w, measured.height);
+  }
+  if (ix.prepared_text && !ix.prepared_text->lines.empty()) {
+    Points max_w = 0.0f;
+    Points max_h = single_line_h;
+    for (const auto& ln : ix.prepared_text->lines) {
+      max_w = std::max(max_w, ln.x + ln.width);
+      max_h = std::max(max_h, ln.y + ln.height);
+    }
+    ix.content_size = Size{std::max(measured.width, std::ceil(max_w)),
+                           std::max(measured.height, std::ceil(max_h))};
+  } else {
+    ix.content_size = measured;
+  }
+  ix.editor.clamp_scroll(ix.props.multiline, ix.content_size, inner);
+  ix.layout_dirty = false;
+}
+
+InputRenderState Core::build_input_render_state(const Node& node,
+                                                const InputExtra& ix,
+                                                const Bounds& /*frame*/) const {
+  InputRenderState st;
+  st.text_layout = ix.prepared_text;
+  st.showing_placeholder =
+      ix.editor.text().empty() && ix.editor.preedit().empty() && !ix.props.placeholder.empty();
+  st.focused = ix.focused;
+  st.multiline = ix.props.multiline;
+  st.editable = ix.props.editable;
+  st.scroll_offset = ix.editor.scroll_offset();
+  st.content_size = ix.content_size;
+  st.padding = resolve_input_padding(node);
+  st.caret_color = ix.props.caret_color.value_or(ix.props.color);
+  st.selection_color = ix.props.selection_color;
+  st.preedit = ix.editor.preedit();
+
+  Points fallback_lh = ix.props.line_height.value_or(std::ceil(ix.props.font_size * 1.4f));
+  bool has_content = !ix.editor.text().empty() || !ix.editor.preedit().empty();
+  if (ix.prepared_text && has_content) {
+    uint32_t disp_caret = ix.editor.logical_to_display_byte(
+        ix.editor.caret(), ix.props, /*include_preedit_cursor=*/true);
+    st.caret_rect =
+        ix.prepared_text->caret_rect(disp_caret, fallback_lh, ix.editor.caret_affinity_upstream());
+    if (ix.editor.has_selection() && ix.editor.preedit().empty()) {
+      auto [a, b] = ix.editor.selection_range();
+      uint32_t da = ix.editor.logical_to_display_byte(a, ix.props);
+      uint32_t db = ix.editor.logical_to_display_byte(b, ix.props);
+      st.selection_rects = ix.prepared_text->selection_rects(da, db);
+    }
+  } else {
+    st.caret_rect = Bounds{0.0f, 0.0f, 2.0f, fallback_lh};
+  }
+  return st;
+}
+
+bool Core::is_input_node(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  return node != nullptr && node->kind == NodeKind::Element && node->tag == Tag::Input;
+}
+
+void Core::set_focused_node(NodeId id) {
+  if (focused_node_ == id) return;
+  if (focused_node_ != kInvalidNodeId) {
+    if (Node* prev = get_node(focused_node_); prev && prev->tag == Tag::Input) {
+      auto& ix = ensure_extra<InputExtra>(*prev);
+      if (ix.focused) {
+        ix.focused = false;
+        ix.render_dirty = true;
+        mark_dirty_node(prev->id);
+      }
+    }
+  }
+  focused_node_ = id;
+  if (focused_node_ != kInvalidNodeId) {
+    if (Node* next = get_node(focused_node_); next && next->tag == Tag::Input) {
+      auto& ix = ensure_extra<InputExtra>(*next);
+      if (!ix.focused) {
+        ix.focused = true;
+        ix.render_dirty = true;
+        mark_dirty_node(next->id);
+      }
+    }
+  }
+}
+
+InputEditResult Core::handle_input_key_down(NodeId id, const KeyEvent& ev) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return {};
+  auto& ix = ensure_extra<InputExtra>(*node);
+  Bounds frame = node->has_last_frame ? node->last_frame : Bounds{};
+  if (ix.layout_dirty || !ix.prepared_text) {
+    refresh_input_layout(*node, frame, /*force_layout=*/true);
+  }
+  Size inner = resolve_input_inner_size(*node, frame);
+  const PreparedText* layout_ptr =
+      (!ix.editor.text().empty() || !ix.editor.preedit().empty()) ? ix.prepared_text.get() : nullptr;
+
+  InputEditResult res = ix.editor.handle_key_down(ev, ix.props, layout_ptr, inner);
+  if (res.text_changed) {
+    ix.props.value = ix.editor.text();
+    ix.layout_dirty = true;
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
+    if (ix.props.multiline) {
+      if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+      layout_dirty_ = true;
+    }
+  } else if (res.visual_changed) {
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    mark_dirty_node(node->id);
+  }
+  return res;
+}
+
+InputEditResult Core::handle_input_paste(NodeId id, std::string_view text) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return {};
+  auto& ix = ensure_extra<InputExtra>(*node);
+  InputEditResult res = ix.editor.insert_text(text, ix.props);
+  if (res.text_changed) {
+    ix.props.value = ix.editor.text();
+    ix.layout_dirty = true;
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
+    if (ix.props.multiline) {
+      if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+      layout_dirty_ = true;
+    }
+  }
+  return res;
+}
+
+bool Core::handle_input_ime_preedit(NodeId id, std::string_view preedit, uint32_t cursor_bytes) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return false;
+  auto& ix = ensure_extra<InputExtra>(*node);
+  if (!ix.props.editable) return false;
+  if (!ix.editor.set_preedit(preedit, cursor_bytes)) return false;
+  ix.layout_dirty = true;
+  ix.render_dirty = true;
+  ix.scroll_to_caret = true;
+  mark_dirty_node(node->id);
+  if (ix.props.multiline) {
+    if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+    layout_dirty_ = true;
+  }
+  return true;
+}
+
+InputEditResult Core::handle_input_ime_commit(NodeId id, std::string_view text) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return {};
+  auto& ix = ensure_extra<InputExtra>(*node);
+  if (!ix.props.editable) return {};
+  InputEditResult res = ix.editor.commit_ime(text, ix.props);
+  if (res.text_changed) {
+    ix.props.value = ix.editor.text();
+    ix.layout_dirty = true;
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
+    if (ix.props.multiline) {
+      if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+      layout_dirty_ = true;
+    }
+  } else if (res.visual_changed) {
+    ix.layout_dirty = true;
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    mark_dirty_node(node->id);
+    if (ix.props.multiline) {
+      if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+      layout_dirty_ = true;
+    }
+  }
+  return res;
+}
+
+bool Core::handle_input_pointer_down(NodeId id,
+                                     Points local_x,
+                                     Points local_y,
+                                     bool shift,
+                                     int click_count) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return false;
+  auto& ix = ensure_extra<InputExtra>(*node);
+  Bounds frame = node->has_last_frame ? node->last_frame : Bounds{};
+  if (ix.layout_dirty || !ix.prepared_text) {
+    refresh_input_layout(*node, frame, /*force_layout=*/true);
+  }
+  Edges pad = resolve_input_padding(*node);
+  const auto& bw = node->style.view.border_widths;
+  Points cx = local_x - *pad.left - bw.left + ix.editor.scroll_offset().x;
+  Points cy = local_y - *pad.top - bw.top + ix.editor.scroll_offset().y;
+  const PreparedText* layout_ptr =
+      (!ix.editor.text().empty() || !ix.editor.preedit().empty()) ? ix.prepared_text.get() : nullptr;
+
+  bool changed = ix.editor.handle_pointer_down(cx, cy, shift, click_count, ix.props, layout_ptr);
+  if (changed) {
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    mark_dirty_node(node->id);
+  }
+  return changed;
+}
+
+bool Core::handle_input_pointer_move(NodeId id, Points local_x, Points local_y) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return false;
+  auto& ix = ensure_extra<InputExtra>(*node);
+  if (!ix.editor.dragging()) return false;
+  Bounds frame = node->has_last_frame ? node->last_frame : Bounds{};
+  if (ix.layout_dirty || !ix.prepared_text) {
+    refresh_input_layout(*node, frame, /*force_layout=*/true);
+  }
+  Edges pad = resolve_input_padding(*node);
+  const auto& bw = node->style.view.border_widths;
+  Points cx = local_x - *pad.left - bw.left + ix.editor.scroll_offset().x;
+  Points cy = local_y - *pad.top - bw.top + ix.editor.scroll_offset().y;
+  const PreparedText* layout_ptr =
+      (!ix.editor.text().empty() || !ix.editor.preedit().empty()) ? ix.prepared_text.get() : nullptr;
+
+  bool changed = ix.editor.handle_pointer_move(cx, cy, ix.props, layout_ptr);
+  if (changed) {
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    mark_dirty_node(node->id);
+  }
+  return changed;
+}
+
+void Core::handle_input_pointer_up(NodeId id) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return;
+  auto& ix = ensure_extra<InputExtra>(*node);
+  ix.editor.handle_pointer_up();
+}
+
+bool Core::handle_input_scroll(NodeId id, Points dx, Points dy) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return false;
+  auto& ix = ensure_extra<InputExtra>(*node);
+  Bounds frame = node->has_last_frame ? node->last_frame : Bounds{};
+  if (ix.layout_dirty || !ix.prepared_text) {
+    refresh_input_layout(*node, frame, /*force_layout=*/true);
+  }
+  Size inner = resolve_input_inner_size(*node, frame);
+  if (ix.editor.scroll_by(dx, dy, ix.props.multiline, ix.content_size, inner)) {
+    ix.render_dirty = true;
+    mark_dirty_node(node->id);
+    return true;
+  }
+  return false;
+}
+
+std::optional<Bounds> Core::node_caret_rect(NodeId id, const InputProps* override_props) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input || !node->has_last_frame) return std::nullopt;
+  auto origin = node_viewport_origin(id);
+  if (!origin.has_value()) return std::nullopt;
+
+  auto& ix = ensure_extra<InputExtra>(*node);
+  Bounds frame = node->last_frame;
+  Edges pad = resolve_input_padding(*node);
+  const auto& bw = node->style.view.border_widths;
+  Size inner = resolve_input_inner_size(*node, frame);
+
+  InputProps effective_props = ix.props;
+  if (override_props) {
+    effective_props = *override_props;
+    if (node->style.color.has_value()) effective_props.color = *node->style.color;
+    if (node->style.font_size.has_value()) effective_props.font_size = *node->style.font_size;
+    if (node->style.font_weight.has_value()) effective_props.font_weight = *node->style.font_weight;
+    if (node->style.font_style.has_value()) effective_props.font_style = *node->style.font_style;
+    if (node->style.letter_spacing.has_value()) effective_props.letter_spacing = *node->style.letter_spacing;
+    if (node->style.line_height.has_value()) effective_props.line_height = *node->style.line_height;
+    if (node->style.text_align.has_value()) effective_props.text_align = *node->style.text_align;
+    if (node->style.font_family.has_value()) effective_props.font_family = *node->style.font_family;
+    effective_props.padding = node->style.padding;
+  }
+
+  Points fallback_lh =
+      effective_props.line_height.value_or(std::ceil(effective_props.font_size * 1.4f));
+  Bounds local_caret{0.0f, 0.0f, 2.0f, fallback_lh};
+  Point scroll = ix.editor.scroll_offset();
+
+  if (override_props && override_props->value != ix.editor.text()) {
+    // Ephemeral caret calculation for pending external value prop update before commit.
+    InputEditor temp_editor;
+    temp_editor.sync_external_value(override_props->value);
+    bool showing_ph = false;
+    AttributedText attr = temp_editor.build_display_text(effective_props, showing_ph);
+    Points wrap_w = effective_props.multiline ? std::max(1.0f, inner.width) : 0.0f;
+    if (!attr.empty() && text_engine_) {
+      Size sz = text_engine_->measure(attr, wrap_w);
+      auto prep = text_engine_->layout_with_metrics(attr, wrap_w, std::max(fallback_lh, sz.height));
+      if (prep) {
+        uint32_t disp = temp_editor.logical_to_display_byte(temp_editor.caret(), effective_props, true);
+        local_caret = prep->caret_rect(disp, fallback_lh, false);
+        temp_editor.ensure_caret_visible(
+            effective_props.multiline, local_caret, sz, inner);
+        scroll = temp_editor.scroll_offset();
+      }
+    }
+  } else {
+    if (ix.layout_dirty || !ix.prepared_text) {
+      refresh_input_layout(*node, frame, /*force_layout=*/true);
+    }
+    bool has_content = !ix.editor.text().empty() || !ix.editor.preedit().empty();
+    if (ix.prepared_text && has_content) {
+      uint32_t disp = ix.editor.logical_to_display_byte(ix.editor.caret(), ix.props, true);
+      local_caret =
+          ix.prepared_text->caret_rect(disp, fallback_lh, ix.editor.caret_affinity_upstream());
+    }
+    if (ix.scroll_to_caret) {
+      ix.editor.ensure_caret_visible(ix.props.multiline, local_caret, ix.content_size, inner);
+      scroll = ix.editor.scroll_offset();
+    }
+  }
+
+  Points vx = origin->x + bw.left + *pad.left + local_caret.x - scroll.x;
+  Points vy = origin->y + bw.top + *pad.top + local_caret.y - scroll.y;
+  return Bounds{vx, vy, local_caret.width, local_caret.height};
+}
+
+std::optional<std::string> Core::input_text(NodeId id) const {
+  const Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return std::nullopt;
+  const auto* ix = get_extra<InputExtra>(*node);
+  if (!ix) return std::string{};
+  return ix->editor.text();
 }
 
 }  // namespace cppsh

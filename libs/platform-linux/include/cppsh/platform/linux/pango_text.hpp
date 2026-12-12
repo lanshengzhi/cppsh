@@ -34,6 +34,10 @@ class PangoTextEngine final : public TextEngine {
   [[nodiscard]] std::shared_ptr<const PreparedText> layout(const AttributedText& text,
                                                            Points width,
                                                            Points height) override;
+  [[nodiscard]] std::shared_ptr<const PreparedText> layout_with_metrics(
+      const AttributedText& text,
+      Points width,
+      Points height) override;
   void set_scale_factor(float scale) override;
 
  private:
@@ -60,8 +64,10 @@ class PangoTextEngine final : public TextEngine {
     AttributedText text;
     Size size;
     std::vector<GlyphRun> runs;
+    std::vector<TextLineMetrics> lines;
     uint32_t line_count = 0;
     bool is_truncated = false;
+    bool has_line_metrics = false;
   };
 
   struct FontDescKey {
@@ -109,6 +115,12 @@ class PangoTextEngine final : public TextEngine {
                                            const AttributedText& text,
                                            uint32_t& out_line_count,
                                            bool& out_truncated);
+  static std::vector<TextLineMetrics> extract_line_metrics(PangoLayout* layout,
+                                                           const AttributedText& text);
+  std::shared_ptr<const PreparedText> layout_internal(const AttributedText& text,
+                                                      Points width,
+                                                      Points height,
+                                                      bool include_line_metrics);
 
   PangoFontMap* font_map_ = nullptr;
   PangoContext* context_ = nullptr;
