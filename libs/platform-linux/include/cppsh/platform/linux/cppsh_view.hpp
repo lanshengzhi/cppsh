@@ -35,6 +35,7 @@ struct ViewEventCallbacks {
   std::function<void(NodeId, PointerEvent)> on_pointer_move;
   std::function<void(NodeId, PointerEvent)> on_pointer_up;
   std::function<void(NodeId, ContextMenuEvent)> on_context_menu;
+  std::function<void(NodeId, FileDropEvent)> on_file_drop;
 };
 
 CppshView* cppsh_view_new(NodeId id, ViewKind kind);

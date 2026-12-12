@@ -510,6 +510,18 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
       "readText",
       JS_NewCFunction(ctx, &Impl::js_clipboard_read, "readText", 0),
       JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      clipboard,
+      "writeImage",
+      JS_NewCFunction(ctx, &Impl::js_clipboard_write_image, "writeImage", 1),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      clipboard,
+      "readImage",
+      JS_NewCFunction(ctx, &Impl::js_clipboard_read_image, "readImage", 0),
+      JS_PROP_C_W_E);
   JS_SetModuleExport(ctx, m, "Clipboard", clipboard);
 
   JSValue selection = JS_NewObject(ctx);
@@ -562,19 +574,6 @@ int JsRuntime::Impl::init_mod_rt(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx, m, "clone", JS_NewCFunction(ctx, &Impl::js_rt_clone, "clone", 1));
   JS_SetModuleExport(ctx, m, "spread", JS_NewCFunction(ctx, &Impl::js_rt_spread, "spread", 2));
   JS_SetModuleExport(ctx, m, "merge", JS_NewCFunction(ctx, &Impl::js_rt_merge, "merge", 2));
-  return 0;
-}
-
-int JsRuntime::Impl::init_mod_desktop(JSContext* ctx, JSModuleDef* m) {
-  JS_SetModuleExport(ctx,
-                     m,
-                     "Window",
-                     JS_NewCFunctionMagic(ctx,
-                                          &Impl::js_host_component,
-                                          "Window",
-                                          1,
-                                          JS_CFUNC_generic_magic,
-                                          static_cast<int>(Tag::Window)));
   return 0;
 }
 
@@ -641,7 +640,21 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
   if (name == "cppsh/desktop" || name == "nsh/desktop") {
     JSModuleDef* m = JS_NewCModule(ctx, module_name, &Impl::init_mod_desktop);
     if (!m) return nullptr;
-    JS_AddModuleExport(ctx, m, "Window");
+    for (const char* exp : {"Window",
+                            "openFileDialog",
+                            "openFolderDialog",
+                            "saveFileDialog",
+                            "openExternal",
+                            "notify",
+                            "maximizeWindow",
+                            "unmaximizeWindow",
+                            "minimizeWindow",
+                            "fullscreenWindow",
+                            "unfullscreenWindow",
+                            "requestAttention",
+                            "windowAction"}) {
+      JS_AddModuleExport(ctx, m, exp);
+    }
     return m;
   }
 
@@ -827,6 +840,7 @@ JsRuntime::Impl::~Impl() {
   pointer_move_handlers.clear();
   pointer_up_handlers.clear();
   context_menu_handlers.clear();
+  file_drop_handlers.clear();
   pointer_captures.clear();
 
   JSValue global = JS_GetGlobalObject(ctx);
@@ -1520,6 +1534,40 @@ JsEvalResult JsRuntime::dispatch_context_menu(NodeId node_id, const ContextMenuE
   return drain_jobs();
 }
 
+JsEvalResult JsRuntime::dispatch_file_drop(NodeId node_id, const FileDropEvent& event) {
+  auto it = impl_->file_drop_handlers.find(node_id);
+  if (it == impl_->file_drop_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  JSValue ev = JS_NewObject(impl_->ctx);
+  JSValue paths = JS_NewArray(impl_->ctx);
+  for (uint32_t i = 0; i < event.paths.size(); ++i) {
+    JS_SetPropertyUint32(impl_->ctx,
+                         paths,
+                         i,
+                         JS_NewStringLen(impl_->ctx, event.paths[i].data(), event.paths[i].size()));
+  }
+  JSValue uris = JS_NewArray(impl_->ctx);
+  for (uint32_t i = 0; i < event.uris.size(); ++i) {
+    JS_SetPropertyUint32(impl_->ctx,
+                         uris,
+                         i,
+                         JS_NewStringLen(impl_->ctx, event.uris[i].data(), event.uris[i].size()));
+  }
+  JS_DefinePropertyValueStr(impl_->ctx, ev, "paths", paths, JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(impl_->ctx, ev, "uris", uris, JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(impl_->ctx, ev, "x", JS_NewFloat64(impl_->ctx, event.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(impl_->ctx, ev, "y", JS_NewFloat64(impl_->ctx, event.y), JS_PROP_C_W_E);
+
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(impl_->ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
 JsEvalResult JsRuntime::fire_timer(uint32_t timer_id) {
   auto it = impl_->timers.find(timer_id);
   if (it == impl_->timers.end()) return JsEvalResult{true, {}};
@@ -1544,6 +1592,12 @@ JsEvalResult JsRuntime::fire_timer(uint32_t timer_id) {
 
 JsEvalResult JsRuntime::settle_promise(uint64_t promise_id, const NativeAsyncResult& result) {
   impl_->graph.batch([&]() { impl_->settle_promise_internal(promise_id, result); });
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::settle_desktop_promise(uint64_t promise_id,
+                                               const DesktopAsyncResult& result) {
+  impl_->graph.batch([&]() { impl_->settle_desktop_promise_internal(promise_id, result); });
   return drain_jobs();
 }
 

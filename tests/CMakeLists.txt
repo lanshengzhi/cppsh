@@ -11,6 +11,7 @@ add_executable(cppsh_tests
   test_websocket.cpp
   test_variable_list.cpp
   test_svg_icons.cpp
+  test_desktop_services.cpp
   test_text_selection.cpp
 )
 
