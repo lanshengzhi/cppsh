@@ -319,6 +319,7 @@ void Core::reset() {
   dirty_nodes_.clear();
   dirty_texts_.clear();
   pending_pointer_captures_.clear();
+  pending_focus_.reset();
   has_unmounted_nodes_ = false;
   has_detached_roots_ = false;
   layout_dirty_ = true;
@@ -593,7 +594,13 @@ void Core::sync_yoga_style(Node& node) {
     apply_edges(yg, s.margin, YGNodeStyleSetMargin);
   }
 
-  YGNodeStyleSetBorder(yg, YGEdgeAll, s.view.border_width > 0.0f ? s.view.border_width : YGUndefined);
+  auto set_border = [&](YGEdge edge, Points w) {
+    YGNodeStyleSetBorder(yg, edge, w > 0.0f ? w : YGUndefined);
+  };
+  set_border(YGEdgeTop, s.view.border_widths.top);
+  set_border(YGEdgeRight, s.view.border_widths.right);
+  set_border(YGEdgeBottom, s.view.border_widths.bottom);
+  set_border(YGEdgeLeft, s.view.border_widths.left);
 
   YGNodeRef container = (node.content_yg_node != nullptr) ? node.content_yg_node : yg;
   YGNodeStyleSetFlexDirection(container, to_yg(s.flex_direction));
@@ -627,17 +634,20 @@ void Core::sync_yoga_style(Node& node) {
 }
 
 void Core::collect_text_spans(NodeId id,
+                              NodeId owner_element,
                               const TextStyle& inherited,
+                              NodeId& last_span_owner,
                               std::vector<TextSpan>& out) const {
   const Node* node = get_node(id);
   if (!node) return;
 
   if (node->kind == NodeKind::TextFragment) {
     if (!node->text_content.empty()) {
-      if (!out.empty() && out.back().style == inherited) {
+      if (!out.empty() && last_span_owner == owner_element && out.back().style == inherited) {
         out.back().text += node->text_content;
       } else {
         out.push_back(TextSpan{node->text_content, inherited});
+        last_span_owner = owner_element;
       }
     }
     return;
@@ -645,14 +655,22 @@ void Core::collect_text_spans(NodeId id,
 
   TextStyle current = inherited;
   if (node->style.color.has_value()) current.color = *node->style.color;
+  if (node->style.inline_background_color.has_value()) {
+    current.background_color = *node->style.inline_background_color;
+  }
   if (node->style.font_size.has_value()) current.font_size = *node->style.font_size;
   if (node->style.font_weight.has_value()) current.font_weight = *node->style.font_weight;
+  if (node->style.font_style.has_value()) current.font_style = *node->style.font_style;
+  if (node->style.text_decoration_line.has_value()) {
+    current.text_decoration_line = *node->style.text_decoration_line;
+  }
+  if (node->style.letter_spacing.has_value()) current.letter_spacing = *node->style.letter_spacing;
   if (node->style.line_height.has_value()) current.line_height = *node->style.line_height;
   if (node->style.text_align.has_value()) current.text_align = *node->style.text_align;
   if (node->style.font_family.has_value()) current.font_family = *node->style.font_family;
 
   for (NodeId child_id : node->children) {
-    collect_text_spans(child_id, current, out);
+    collect_text_spans(child_id, id, current, last_span_owner, out);
   }
 }
 
@@ -663,13 +681,21 @@ void Core::rebuild_root_text(Node& root_text) {
   if (root_text.style.color.has_value()) base.color = *root_text.style.color;
   if (root_text.style.font_size.has_value()) base.font_size = *root_text.style.font_size;
   if (root_text.style.font_weight.has_value()) base.font_weight = *root_text.style.font_weight;
+  if (root_text.style.font_style.has_value()) base.font_style = *root_text.style.font_style;
+  if (root_text.style.text_decoration_line.has_value()) {
+    base.text_decoration_line = *root_text.style.text_decoration_line;
+  }
+  if (root_text.style.letter_spacing.has_value()) base.letter_spacing = *root_text.style.letter_spacing;
   if (root_text.style.line_height.has_value()) base.line_height = *root_text.style.line_height;
   if (root_text.style.text_align.has_value()) base.text_align = *root_text.style.text_align;
   if (root_text.style.font_family.has_value()) base.font_family = *root_text.style.font_family;
 
   attr.align = base.text_align;
+  attr.number_of_lines = tx.props.number_of_lines;
+  attr.ellipsize_mode = tx.props.ellipsize_mode;
+  NodeId last_span_owner = kInvalidNodeId;
   for (NodeId child_id : root_text.children) {
-    collect_text_spans(child_id, base, attr.spans);
+    collect_text_spans(child_id, root_text.id, base, last_span_owner, attr.spans);
   }
 
   bool metrics_same = tx.cached_attributed_text.metrics_equal(attr);
@@ -849,11 +875,17 @@ void Core::apply_op(const Op& op) {
     bool visual_changed = !(prev.view == next.view);
     bool z_changed = (prev.z_index != next.z_index);
     bool text_metric_changed = !prev.text_metrics_equal(next);
-    bool text_color_changed = (prev.color != next.color);
+    bool is_inline_text =
+        (node->kind == NodeKind::Element && node->tag == Tag::Text && !node->is_native_view);
+    bool color_changed = (prev.color != next.color);
+    bool text_visual_changed =
+        color_changed ||
+        (prev.text_decoration_line != next.text_decoration_line) ||
+        (is_inline_text && prev.inline_background_color != next.inline_background_color);
 
     node->style = next;
 
-    if (visual_changed) {
+    if (visual_changed && node->is_native_view) {
       node->style_dirty = true;
       mark_dirty_node(node->id);
     }
@@ -879,7 +911,7 @@ void Core::apply_op(const Op& op) {
       }
     }
 
-    if (node->tag == Tag::Image && text_color_changed) {
+    if (node->tag == Tag::Image && color_changed) {
       auto& gx = ensure_extra<ImageExtra>(*node);
       std::optional<Color> eff_tint =
           gx.prop_tint_color.has_value() ? gx.prop_tint_color : node->style.color;
@@ -888,7 +920,7 @@ void Core::apply_op(const Op& op) {
         node->extra_dirty = true;
         mark_dirty_node(node->id);
       }
-    } else if (node->tag == Tag::Icon && text_color_changed) {
+    } else if (node->tag == Tag::Icon && color_changed) {
       auto& ic = ensure_extra<IconExtra>(*node);
       std::optional<Color> eff_tint =
           ic.prop_tint_color.has_value() ? ic.prop_tint_color : node->style.color;
@@ -908,7 +940,7 @@ void Core::apply_op(const Op& op) {
     if (node->kind == NodeKind::Element && node->tag == Tag::Text) {
       if (text_metric_changed) {
         mark_enclosing_text_dirty(node->id, /*color_only=*/false);
-      } else if (text_color_changed) {
+      } else if (text_visual_changed) {
         mark_enclosing_text_dirty(node->id, /*color_only=*/true);
       }
     }
@@ -920,6 +952,16 @@ void Core::apply_op(const Op& op) {
     if (!node || node->kind != NodeKind::TextFragment) return;
     if (node->text_content == set_text->text) return;
     node->text_content = set_text->text;
+    mark_enclosing_text_dirty(node->id, /*color_only=*/false);
+    return;
+  }
+
+  if (const auto* tp = std::get_if<OpSetTextProps>(&op)) {
+    Node* node = get_node(tp->id);
+    if (!node || node->tag != Tag::Text) return;
+    auto& tx = ensure_extra<TextExtra>(*node);
+    if (tx.props == tp->props) return;
+    tx.props = tp->props;
     mark_enclosing_text_dirty(node->id, /*color_only=*/false);
     return;
   }
@@ -1196,6 +1238,11 @@ void Core::apply_op(const Op& op) {
 
   if (const auto* cap = std::get_if<OpSetPointerCapture>(&op)) {
     pending_pointer_captures_.push_back(*cap);
+    return;
+  }
+
+  if (const auto* foc = std::get_if<OpSetFocus>(&op)) {
+    pending_focus_ = foc->id;
     return;
   }
 }
@@ -1620,6 +1667,10 @@ MountBatch Core::commit() {
   }
   pending_pointer_captures_.clear();
 
+  if (pending_focus_.has_value()) {
+    batch.items.push_back(MountSetFocus{*pending_focus_});
+    pending_focus_.reset();
+  }
   return batch;
 }
 

@@ -42,8 +42,9 @@ declare module "cppsh" {
   };
 
   export type Dimension = number | `${number}%` | `${number}px` | "auto";
-
   export interface ElementHandle {
+    focus(): void;
+    blur(): void;
     setPointerCapture(pointerId?: number): void;
     releasePointerCapture(pointerId?: number): void;
     hasPointerCapture(pointerId?: number): boolean;
@@ -53,7 +54,22 @@ declare module "cppsh" {
     | ((el: ElementHandle) => void)
     | Signal<ElementHandle | null>
     | Signal<ElementHandle | undefined>
+    | { current: ElementHandle | null }
     | Signal<unknown>;
+
+  export interface KeyEvent {
+    key: string;
+    ctrl: boolean;
+    shift: boolean;
+    alt: boolean;
+    meta: boolean;
+    repeat: boolean;
+    target: ElementHandle;
+    currentTarget: ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
+  }
 
   export type CursorStyle =
     | "auto"
@@ -154,8 +170,20 @@ declare module "cppsh" {
     marginLeft?: number;
     backgroundColor?: string;
     borderRadius?: number;
+    borderTopLeftRadius?: number;
+    borderTopRightRadius?: number;
+    borderBottomRightRadius?: number;
+    borderBottomLeftRadius?: number;
     borderWidth?: number;
+    borderTopWidth?: number;
+    borderRightWidth?: number;
+    borderBottomWidth?: number;
+    borderLeftWidth?: number;
     borderColor?: string;
+    borderTopColor?: string;
+    borderRightColor?: string;
+    borderBottomColor?: string;
+    borderLeftColor?: string;
     opacity?: number | AnimExpr;
     overflow?: "visible" | "hidden";
     boxShadow?: string | BoxShadowObject;
@@ -165,6 +193,9 @@ declare module "cppsh" {
     color?: string;
     fontSize?: number;
     fontWeight?: "normal" | "bold" | 400 | 500 | 600 | 700;
+    fontStyle?: "normal" | "italic";
+    textDecorationLine?: "none" | "underline" | "line-through" | "underline line-through";
+    letterSpacing?: number;
     lineHeight?: number;
     textAlign?: "left" | "center" | "right";
     fontFamily?: string;
@@ -206,6 +237,8 @@ declare module "cppsh" {
     onHoverOut?: () => void;
     onFocus?: () => void;
     onBlur?: () => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
     onPointerDown?: (event: PointerEvent) => void;
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
@@ -218,7 +251,16 @@ declare module "cppsh" {
     children?: JSX.Children;
   }
 
+  export type EllipsizeMode = "tail" | "middle" | "start" | "clip";
+
   export interface TextProps extends CommonEvents {
+    style?: StyleProp;
+    numberOfLines?: number;
+    ellipsizeMode?: EllipsizeMode;
+    children?: JSX.Children;
+  }
+
+  export interface SpanProps {
     style?: StyleProp;
     children?: JSX.Children;
   }
@@ -294,12 +336,18 @@ declare module "cppsh" {
     estimatedViewportHeight?: number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;
+    onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
+    onFocus?: () => void;
+    onBlur?: () => void;
+    ref?: ElementRef;
     renderItem?: (item: () => T, index: () => number) => JSX.Element;
     children?: (item: () => T, index: () => number) => JSX.Element;
   }
 
   export function View(props: ViewProps): JSX.Element;
   export function Text(props: TextProps): JSX.Element;
+  export function Span(props: SpanProps): JSX.Element;
   export function Scroll(props: ScrollProps): JSX.Element;
   export function Input(props: InputProps): JSX.Element;
   export function Image(props: ImageProps): JSX.Element;
@@ -318,6 +366,12 @@ declare module "cppsh/desktop" {
     shift: boolean;
     alt: boolean;
     meta: boolean;
+    repeat: boolean;
+    target: import("cppsh").ElementHandle;
+    currentTarget: import("cppsh").ElementHandle;
+    readonly defaultPrevented: boolean;
+    preventDefault(): void;
+    stopPropagation(): void;
   }
 
   export interface WindowProps {
@@ -327,10 +381,12 @@ declare module "cppsh/desktop" {
     height?: number;
     onClose?: () => void;
     onKeyDown?: (event: KeyEvent) => void;
+    onKeyUp?: (event: KeyEvent) => void;
     onPointerDown?: (event: PointerEvent) => void;
     onPointerMove?: (event: PointerEvent) => void;
     onPointerUp?: (event: PointerEvent) => void;
     onContextMenu?: (event: ContextMenuEvent) => void;
+    ref?: import("cppsh").ElementRef;
     children?: (() => JSX.Element) | JSX.Children;
   }
 

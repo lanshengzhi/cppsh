@@ -22,6 +22,7 @@ inline constexpr char kBytecodeMagic[4] = {'Q', 'J', 'S', 'B'};
 struct JsEvalResult {
   bool ok = true;
   std::string error;
+  bool default_prevented = false;
 };
 
 struct BytecodeResult {
@@ -97,7 +98,10 @@ class JsRuntime {
   JsEvalResult dispatch_dismiss(NodeId node_id);
   JsEvalResult dispatch_close(NodeId node_id);
   JsEvalResult dispatch_native_event(NodeId node_id, const NativeValue& payload);
-  JsEvalResult dispatch_key_down(NodeId node_id, const KeyEvent& key_event);
+  JsEvalResult dispatch_key_down(NodeId node_id,
+                                 const KeyEvent& key_event,
+                                 bool apply_input_default = true);
+  JsEvalResult dispatch_key_up(NodeId node_id, const KeyEvent& key_event);
   JsEvalResult dispatch_hover_in(NodeId node_id);
   JsEvalResult dispatch_hover_out(NodeId node_id);
   JsEvalResult dispatch_focus(NodeId node_id);
@@ -121,6 +125,7 @@ class JsRuntime {
   void set_log_sink(LogSink sink);
 
   [[nodiscard]] uint32_t allocated_node_count() const noexcept;
+  [[nodiscard]] NodeId focused_node() const noexcept;
 
  private:
   struct Impl;

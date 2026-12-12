@@ -119,6 +119,9 @@ struct MountSetPointerCapture {
   bool captured = true;
 };
 
+struct MountSetFocus {
+  NodeId id = kInvalidNodeId;  // kInvalidNodeId => clear focus
+};
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -137,7 +140,8 @@ using MountItem = std::variant<MountCreateView,
                                MountSetNativeProps,
                                MountSetWindowTitle,
                                MountAnimOp,
-                               MountSetPointerCapture>;
+                               MountSetPointerCapture,
+                               MountSetFocus>;
 
 struct MountBatch {
   uint64_t commit_id = 0;
