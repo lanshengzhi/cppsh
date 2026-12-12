@@ -39,6 +39,13 @@ struct HttpRequest {
   std::string body;
 };
 
+struct HttpResponseHead {
+  bool ok = false;
+  int status = 0;
+  std::string status_text;
+  std::unordered_map<std::string, std::string> headers;
+};
+
 struct HttpResponse {
   bool ok = false;
   int status = 0;
@@ -86,6 +93,7 @@ struct JsHostServices {
   std::function<void(uint32_t timer_id, uint64_t delay_ms, bool repeat)> schedule_timer;
   std::function<void(uint32_t timer_id)> cancel_timer;
   std::function<void(uint64_t promise_id, HttpRequest req)> start_fetch;
+  std::function<void(uint64_t fetch_id)> cancel_fetch;
   std::function<void(uint64_t promise_id, std::string text)> clipboard_write;
   std::function<void(uint64_t promise_id)> clipboard_read;
   std::function<std::string()> get_selected_text;
@@ -158,6 +166,9 @@ class JsRuntime {
   JsEvalResult settle_promise(uint64_t promise_id, const NativeAsyncResult& result);
   JsEvalResult settle_desktop_promise(uint64_t promise_id, const DesktopAsyncResult& result);
   JsEvalResult settle_fetch(uint64_t promise_id, const HttpResponse& response);
+  JsEvalResult fetch_headers(uint64_t fetch_id, const HttpResponseHead& head);
+  JsEvalResult fetch_chunk(uint64_t fetch_id, std::span<const uint8_t> chunk);
+  JsEvalResult fetch_end(uint64_t fetch_id, std::string_view error = {});
   JsEvalResult dispatch_ws_event(const WsEvent& event);
 
   JsEvalResult drain_jobs();

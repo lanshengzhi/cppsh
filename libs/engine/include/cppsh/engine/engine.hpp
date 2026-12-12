@@ -301,6 +301,21 @@ class Engine {
     uint64_t promise_id = 0;
     HttpResponse response;
   };
+  struct CmdFetchHeaders {
+    uint64_t generation = 0;
+    uint64_t fetch_id = 0;
+    HttpResponseHead head;
+  };
+  struct CmdFetchChunk {
+    uint64_t generation = 0;
+    uint64_t fetch_id = 0;
+    std::vector<uint8_t> chunk;
+  };
+  struct CmdFetchEnd {
+    uint64_t generation = 0;
+    uint64_t fetch_id = 0;
+    std::string error;
+  };
   struct CmdWsEvent {
     uint64_t generation = 0;
     WsEvent event;
@@ -333,6 +348,9 @@ class Engine {
                                CmdSettlePromise,
                                CmdSettleDesktopPromise,
                                CmdSettleFetch,
+                               CmdFetchHeaders,
+                               CmdFetchChunk,
+                               CmdFetchEnd,
                                CmdWsEvent,
                                CmdStop>;
 

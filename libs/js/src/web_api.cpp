@@ -66,56 +66,6 @@ JSValue JsRuntime::Impl::js_clear_timer(JSContext* ctx,
   return JS_UNDEFINED;
 }
 
-JSValue JsRuntime::Impl::js_fetch(JSContext* ctx, JSValueConst /*this_val*/, int argc, JSValueConst* argv) {
-  auto* self = from_ctx(ctx);
-  if (argc < 1 || !JS_IsString(argv[0])) {
-    return JS_ThrowTypeError(ctx, "fetch expects a URL string");
-  }
-  HttpRequest req;
-  req.url = js_to_std_string(ctx, argv[0]);
-  if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
-    JSValue m = JS_GetPropertyStr(ctx, argv[1], "method");
-    if (JS_IsString(m)) req.method = js_to_std_string(ctx, m);
-    JS_FreeValue(ctx, m);
-
-    JSValue b = JS_GetPropertyStr(ctx, argv[1], "body");
-    if (JS_IsString(b)) req.body = js_to_std_string(ctx, b);
-    JS_FreeValue(ctx, b);
-
-    JSValue h = JS_GetPropertyStr(ctx, argv[1], "headers");
-    if (JS_IsObject(h) && !JS_IsNull(h)) {
-      JSPropertyEnum* props = nullptr;
-      uint32_t cnt = 0;
-      if (JS_GetOwnPropertyNames(ctx, &props, &cnt, h, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) ==
-          0) {
-        for (uint32_t i = 0; i < cnt; ++i) {
-          const char* k = JS_AtomToCString(ctx, props[i].atom);
-          JSValue v = JS_GetProperty(ctx, h, props[i].atom);
-          if (k && !JS_IsUndefined(v)) {
-            req.headers[k] = js_to_std_string(ctx, v);
-          }
-          JS_FreeCString(ctx, k);
-          JS_FreeValue(ctx, v);
-          JS_FreeAtom(ctx, props[i].atom);
-        }
-        js_free(ctx, props);
-      }
-    }
-    JS_FreeValue(ctx, h);
-  }
-
-  uint64_t pid = 0;
-  JSValue promise = self->create_tracked_promise(pid);
-  if (JS_IsException(promise)) return promise;
-
-  if (self->services.start_fetch) {
-    self->services.start_fetch(pid, std::move(req));
-  } else {
-    self->settle_promise_internal(pid, NativeAsyncResult::reject("fetch transport unavailable"));
-  }
-  return promise;
-}
-
 JSValue JsRuntime::Impl::js_clipboard_write(JSContext* ctx,
                                   JSValueConst /*this_val*/,
                                   int argc,

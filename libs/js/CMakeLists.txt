@@ -2,6 +2,7 @@ add_library(cppsh_js STATIC
   src/animated.cpp
   src/desktop_js.cpp
   src/dom.cpp
+  src/fetch.cpp
   src/list.cpp
   src/protocol.cpp
   src/reactive_js.cpp

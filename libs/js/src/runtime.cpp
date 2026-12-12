@@ -762,8 +762,6 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
       "clearInterval",
       JS_NewCFunction(ctx, &Impl::js_clear_timer, "clearInterval", 1),
       JS_PROP_C_W_E);
-  JS_DefinePropertyValueStr(
-      ctx, global, "fetch", JS_NewCFunction(ctx, &Impl::js_fetch, "fetch", 2), JS_PROP_C_W_E);
 
   JSValue console_obj = JS_NewObject(ctx);
   JS_DefinePropertyValueStr(
@@ -787,12 +785,14 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
   JS_DefinePropertyValueStr(ctx, global, "console", console_obj, JS_PROP_C_W_E);
 
   init_web_globals(global);
+  init_fetch_api(global);
   init_websocket_global(global);
 
   JS_FreeValue(ctx, global);
 }
 
 JsRuntime::Impl::~Impl() {
+  shutdown_fetch_api();
   modal_overlays.clear();
   overlay_pre_open_focus.clear();
   focused_node = kInvalidNodeId;
@@ -1602,98 +1602,22 @@ JsEvalResult JsRuntime::settle_desktop_promise(uint64_t promise_id,
 }
 
 JsEvalResult JsRuntime::settle_fetch(uint64_t promise_id, const HttpResponse& response) {
-  auto it = impl_->pending_promises.find(promise_id);
-  if (it == impl_->pending_promises.end()) return JsEvalResult{true, {}};
-  uint32_t res_h = it->second.resolve_handle;
-  uint32_t rej_h = it->second.reject_handle;
-  impl_->pending_promises.erase(it);
+  impl_->graph.batch([&]() { impl_->settle_fetch_internal(promise_id, response); });
+  return drain_jobs();
+}
 
-  JSContext* ctx = impl_->ctx;
-  impl_->graph.batch([&]() {
-    if (!response.error.empty()) {
-      JSValue err = JS_NewError(ctx);
-      JS_SetPropertyStr(ctx, err, "message", JS_NewString(ctx, response.error.c_str()));
-      JSValue r = JS_Call(ctx, impl_->get_retained(rej_h), JS_UNDEFINED, 1, &err);
-      JS_FreeValue(ctx, r);
-      JS_FreeValue(ctx, err);
-    } else {
-      JSValue resp_obj = JS_NewObject(ctx);
-      JS_DefinePropertyValueStr(
-          ctx, resp_obj, "ok", JS_NewBool(ctx, response.ok ? 1 : 0), JS_PROP_C_W_E);
-      JS_DefinePropertyValueStr(
-          ctx, resp_obj, "status", JS_NewInt32(ctx, response.status), JS_PROP_C_W_E);
-      JS_DefinePropertyValueStr(ctx,
-                                resp_obj,
-                                "statusText",
-                                JS_NewString(ctx, response.status_text.c_str()),
-                                JS_PROP_C_W_E);
+JsEvalResult JsRuntime::fetch_headers(uint64_t fetch_id, const HttpResponseHead& head) {
+  impl_->graph.batch([&]() { impl_->fetch_headers_internal(fetch_id, head); });
+  return drain_jobs();
+}
 
-      JSValue hdrs = JS_NewObject(ctx);
-      for (const auto& [k, v] : response.headers) {
-        JS_SetPropertyStr(ctx, hdrs, k.c_str(), JS_NewString(ctx, v.c_str()));
-      }
-      JS_DefinePropertyValueStr(ctx, resp_obj, "headers", hdrs, JS_PROP_C_W_E);
+JsEvalResult JsRuntime::fetch_chunk(uint64_t fetch_id, std::span<const uint8_t> chunk) {
+  impl_->graph.batch([&]() { impl_->fetch_chunk_internal(fetch_id, chunk); });
+  return drain_jobs();
+}
 
-      JSValue body_str = JS_NewStringLen(ctx, response.body.data(), response.body.size());
-      JSValue text_fn = JS_NewCFunctionData(
-          ctx,
-          [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
-            JSValue resolving[2];
-            JSValue p = JS_NewPromiseCapability(c, resolving);
-            if (!JS_IsException(p)) {
-              JSValue r = JS_Call(c, resolving[0], JS_UNDEFINED, 1, &d[0]);
-              JS_FreeValue(c, r);
-              JS_FreeValue(c, resolving[0]);
-              JS_FreeValue(c, resolving[1]);
-            }
-            return p;
-          },
-          0,
-          0,
-          1,
-          &body_str);
-      JSValue json_fn = JS_NewCFunctionData(
-          ctx,
-          [](JSContext* c, JSValueConst, int, JSValueConst*, int, JSValue* d) -> JSValue {
-            JSValue resolving[2];
-            JSValue p = JS_NewPromiseCapability(c, resolving);
-            if (!JS_IsException(p)) {
-              size_t len = 0;
-              const char* s = JS_ToCStringLen(c, &len, d[0]);
-              JSValue parsed = s ? JS_ParseJSON(c, s, len, "<fetch>") : JS_EXCEPTION;
-              JS_FreeCString(c, s);
-              if (JS_IsException(parsed)) {
-                JSValue exc = JS_GetException(c);
-                JSValue r = JS_Call(c, resolving[1], JS_UNDEFINED, 1, &exc);
-                JS_FreeValue(c, r);
-                JS_FreeValue(c, exc);
-              } else {
-                JSValue r = JS_Call(c, resolving[0], JS_UNDEFINED, 1, &parsed);
-                JS_FreeValue(c, r);
-                JS_FreeValue(c, parsed);
-              }
-              JS_FreeValue(c, resolving[0]);
-              JS_FreeValue(c, resolving[1]);
-            }
-            return p;
-          },
-          0,
-          0,
-          1,
-          &body_str);
-      JS_FreeValue(ctx, body_str);
-
-      JS_DefinePropertyValueStr(ctx, resp_obj, "text", text_fn, JS_PROP_C_W_E);
-      JS_DefinePropertyValueStr(ctx, resp_obj, "json", json_fn, JS_PROP_C_W_E);
-
-      JSValue r = JS_Call(ctx, impl_->get_retained(res_h), JS_UNDEFINED, 1, &resp_obj);
-      JS_FreeValue(ctx, r);
-      JS_FreeValue(ctx, resp_obj);
-    }
-  });
-
-  impl_->release(res_h);
-  impl_->release(rej_h);
+JsEvalResult JsRuntime::fetch_end(uint64_t fetch_id, std::string_view error) {
+  impl_->graph.batch([&]() { impl_->fetch_end_internal(fetch_id, error); });
   return drain_jobs();
 }
 

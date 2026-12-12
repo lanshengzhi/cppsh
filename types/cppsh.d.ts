@@ -521,18 +521,48 @@ declare module "cppsh/desktop" {
   export function windowAction(action: WindowActionName, target?: WindowTarget): Promise<void>;
 }
 
+interface FetchRequestInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  signal?: AbortSignal | null;
+}
+
+interface ReadableStreamReadResult<T = Uint8Array> {
+  done: boolean;
+  value?: T;
+}
+
+interface ReadableStreamDefaultReader<T = Uint8Array> {
+  read(): Promise<ReadableStreamReadResult<T>>;
+  cancel(reason?: unknown): Promise<void>;
+  releaseLock(): void;
+  readonly closed: Promise<void>;
+}
+
+interface FetchBodyStream {
+  readonly locked: boolean;
+  getReader(): ReadableStreamDefaultReader<Uint8Array>;
+  cancel(reason?: unknown): Promise<void>;
+  [Symbol.asyncIterator](): AsyncIterableIterator<Uint8Array>;
+}
+
 interface FetchResponse {
-  ok: boolean;
-  status: number;
-  statusText: string;
-  headers: Record<string, string>;
+  readonly ok: boolean;
+  readonly status: number;
+  readonly statusText: string;
+  readonly headers: Record<string, string>;
+  readonly bodyUsed: boolean;
+  readonly body: FetchBodyStream | null;
   text(): Promise<string>;
   json<T = unknown>(): Promise<T>;
+  arrayBuffer(): Promise<ArrayBuffer>;
+  bytes(): Promise<Uint8Array>;
 }
 
 declare function fetch(
-  url: string,
-  init?: { method?: string; headers?: Record<string, string>; body?: string }
+  url: string | URL,
+  init?: FetchRequestInit
 ): Promise<FetchResponse>;
 
 interface WebSocketOptions {
