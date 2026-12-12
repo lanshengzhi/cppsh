@@ -303,6 +303,8 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
       JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, global, "console", console_obj, JS_PROP_C_W_E);
 
+  init_web_globals(global);
+
   JS_FreeValue(ctx, global);
 }
 
