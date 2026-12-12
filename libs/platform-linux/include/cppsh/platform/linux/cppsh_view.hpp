@@ -38,7 +38,39 @@ struct ViewEventCallbacks {
   std::function<void(NodeId, FileDropEvent)> on_file_drop;
 };
 
-CppshView* cppsh_view_new(NodeId id, ViewKind kind);
+// Per-Surface main-thread cache for PangoFont and decoded GdkTexture objects.
+// Owned by CppshSurface::State (eliminates cross-Surface global mutable singletons).
+class SurfaceRenderCache {
+ public:
+  SurfaceRenderCache() = default;
+  ~SurfaceRenderCache();
+
+  SurfaceRenderCache(const SurfaceRenderCache&) = delete;
+  SurfaceRenderCache& operator=(const SurfaceRenderCache&) = delete;
+
+  // Loads or retrieves a cached PangoFont for `desc_str` (borrowed ref owned by cache).
+  PangoFont* get_font(PangoContext* ctx, const std::string& desc_str);
+
+  // Retrieves a new ref to a cached GdkTexture (caller must g_object_unref), or nullptr.
+  GdkTexture* get_texture(const std::string& key);
+
+  // Inserts or replaces a cached GdkTexture (cache takes its own ref).
+  void put_texture(const std::string& key, GdkTexture* tex);
+
+  // Releases all cached fonts and textures immediately.
+  void clear();
+
+  [[nodiscard]] size_t font_count() const noexcept { return fonts_.size(); }
+  [[nodiscard]] size_t texture_count() const noexcept { return textures_.size(); }
+
+ private:
+  std::unordered_map<std::string, PangoFont*> fonts_;
+  std::unordered_map<std::string, GdkTexture*> textures_;
+};
+
+CppshView* cppsh_view_new(NodeId id,
+                          ViewKind kind,
+                          std::shared_ptr<SurfaceRenderCache> render_cache = nullptr);
 
 void cppsh_view_set_frame(CppshView* self, Bounds frame);
 void cppsh_view_set_style(CppshView* self, ViewStyle style);

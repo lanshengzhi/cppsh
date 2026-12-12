@@ -394,6 +394,342 @@ void bench_native_animator() {
   print_stats("6. Native Animator 200 ACTIVE nodes @ 60Hz", samples, "(0 JS calls/frame)");
 }
 
+void bench_ade_workload(std::shared_ptr<linux_platform::PangoTextEngine> warm_pango) {
+  // Realistic desktop ADE layout (1440x900):
+  // - Left sidebar (240px): workspace header + 16 session rows
+  // - Center pane (flex: 1): top status bar + 1,200 variable-height rich text / diff / tool rows
+  //   in <List estimatedItemHeight={72} stickToBottom={true}> + bottom prompt composer bar
+  // - Right inspector (300px): changed files + live streaming metrics
+  constexpr const char* kAdeJs = R"js(
+import { mount, signal, List } from "cppsh";
+import { element, text, prop, bindProp, append, insert, component, template, clone } from "cppsh:rt";
+
+const sessionRowTmpl = template([
+  "view",
+  { flexDirection: "row", alignItems: "center", height: 32, paddingHorizontal: 10, gap: 8, borderRadius: 6 },
+  ["view", { width: 8, height: 8, borderRadius: 4, backgroundColor: "#2da44e" }],
+  ["text", { fontSize: 13, color: "#c9d1d9" }, "Agent session"]
+]);
+
+const diffFileTmpl = template([
+  "view",
+  { flexDirection: "row", justifyContent: "space-between", height: 26, paddingHorizontal: 10, alignItems: "center" },
+  ["text", { fontSize: 12, fontFamily: "Monospace", color: "#8b949e" }, "libs/core/src/core.cpp"],
+  ["text", { fontSize: 12, fontFamily: "Monospace", color: "#3fb950" }, "+42 -8"]
+]);
+
+function makeRow(i) {
+  const kind = i % 3;
+  if (kind === 0) {
+    return {
+      id: "row-" + i,
+      kind: "message",
+      header: "Assistant turn #" + i,
+      code: "Core::commit()",
+      body: "Applied incremental layout update for node batch " + i +
+            " keeping Yoga dirtying scoped to changed text leaves and preserving O(1) visual recoloring." +
+            ((i % 6 === 0) ? " Verified zero cross-Engine singleton leakage across concurrent sessions." : ""),
+      note: "turn " + i + " · 12.4ms",
+    };
+  }
+  if (kind === 1) {
+    return {
+      id: "row-" + i,
+      kind: "diff",
+      header: "@@ -142,6 +142,10 @@ libs/platform-linux/src/cppsh_view.cpp (" + i + ")",
+      delLine: "- PangoFont* font = MainFontCache::instance().get(pctx, run.font_desc);",
+      addLine1: "+ PangoFont* font = d->render_cache ? d->render_cache->get_font(pctx, run.font_desc) : nullptr;",
+      addLine2: "+ // Per-Surface render cache eliminates cross-Surface singleton state (#" + i + ")",
+      extraLine: (i % 2 === 1) ? "+ if (auto cache = job->render_cache.lock()) cache->put_texture(job->cache_key, tex);" : "",
+    };
+  }
+  return {
+    id: "row-" + i,
+    kind: "tool",
+    header: "Tool: run_command #" + i,
+    body: "cmake --build --preset debug-asan && ctest --preset debug-asan --output-on-failure — 78/78 tests passed with zero ASan/UBSan/LSan findings in build #" + i,
+  };
+}
+
+const initialRows = [];
+for (let i = 0; i < 1200; i++) {
+  initialRows.push(makeRow(i));
+}
+
+const rows = signal(initialRows);
+const streamTokens = signal(0);
+const streamTailText = signal("Streaming agent response: ");
+
+mount(() => {
+  const root = element("view");
+  prop(root, "style", { flex: 1, flexDirection: "row", backgroundColor: "#0d1117" });
+
+  // 1. Left sidebar pane
+  const sidebar = element("view");
+  prop(sidebar, "style", {
+    width: 240,
+    padding: 12,
+    gap: 6,
+    backgroundColor: "#161b22",
+    borderRightWidth: 1,
+    borderRightColor: "#30363d",
+  });
+  const sideHeader = element("text");
+  prop(sideHeader, "style", { fontSize: 13, fontWeight: "bold", color: "#f0f6fc", marginBottom: 4 });
+  append(sideHeader, text("Workspaces (16 active)"));
+  append(sidebar, sideHeader);
+  for (let s = 0; s < 16; s++) {
+    append(sidebar, clone(sessionRowTmpl));
+  }
+  append(root, sidebar);
+
+  // 2. Center timeline + composer pane
+  const center = element("view");
+  prop(center, "style", { flex: 1, flexDirection: "column" });
+
+  // Top status bar with button that drives 60 Hz streaming token ticks
+  const topbar = element("view");
+  prop(topbar, "style", {
+    height: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    borderBottomWidth: 1,
+    borderBottomColor: "#30363d",
+    backgroundColor: "#161b22",
+  });
+  const topTitle = element("text");
+  prop(topTitle, "style", { fontSize: 14, fontWeight: "semiBold", color: "#f0f6fc" });
+  insert(topTitle, () => "ADE Session · feat/ade-infrastructure · tokens=" + streamTokens());
+  append(topbar, topTitle);
+
+  const streamBtn = element("view");
+  prop(streamBtn, "style", { width: 96, height: 28, borderRadius: 6, backgroundColor: "#238636" });
+  prop(streamBtn, "onPress", () => {
+    const n = streamTokens() + 1;
+    streamTokens.set(n);
+    streamTailText.update((s) => s + " tok" + n + ((n % 12 === 0) ? "\n" : ""));
+    if (n % 20 === 0) {
+      const next = rows().slice();
+      next.push(makeRow(next.length));
+      rows.set(next);
+    }
+  });
+  append(topbar, streamBtn);
+  append(center, topbar);
+
+  // Virtualized variable-height <List> (1,200+ rich text/diff rows, stickToBottom)
+  const listEl = component(List, {
+    get data() { return rows(); },
+    keyExtractor: (item) => item.id,
+    estimatedItemHeight: 72,
+    overscan: 3,
+    stickToBottom: true,
+    estimatedViewportHeight: 780,
+    style: { flex: 1 },
+    renderItem: (item, index) => {
+      const card = element("view");
+      bindProp(card, "style", () => {
+        const it = item();
+        const isDiff = it.kind === "diff";
+        return {
+          marginHorizontal: 16,
+          marginVertical: 6,
+          padding: 10,
+          gap: 4,
+          borderRadius: 8,
+          backgroundColor: isDiff ? "#161b22" : (it.kind === "tool" ? "#131922" : "#0d1117"),
+          borderWidth: 1,
+          borderColor: "#30363d",
+          borderLeftWidth: isDiff ? 3 : 1,
+          borderLeftColor: isDiff ? "#3fb950" : "#30363d",
+        };
+      });
+
+      const title = element("text");
+      prop(title, "style", { fontSize: 13, fontWeight: "bold", color: "#58a6ff" });
+      insert(title, () => "#" + index() + " " + item().header);
+      append(card, title);
+
+      // Rich inline multi-span body (bold / inline monospace code highlight / italic / streaming tail)
+      const body = element("text");
+      prop(body, "style", { fontSize: 13, lineHeight: 19, color: "#c9d1d9" });
+
+      const spanLead = element("text");
+      bindProp(spanLead, "style", () => {
+        const it = item();
+        if (it.kind === "diff") {
+          return { fontFamily: "Monospace", fontSize: 12, color: "#ffa198", backgroundColor: "#3d1b1e" };
+        }
+        return { fontFamily: "Monospace", fontSize: 12, color: "#79c0ff", backgroundColor: "#1f2937" };
+      });
+      insert(spanLead, () => {
+        const it = item();
+        return it.kind === "diff" ? (it.delLine + "\n") : ((it.code || "exec") + " ");
+      });
+      append(body, spanLead);
+
+      const spanMain = element("text");
+      bindProp(spanMain, "style", () => {
+        const it = item();
+        if (it.kind === "diff") {
+          return { fontFamily: "Monospace", fontSize: 12, color: "#7ee787", backgroundColor: "#132e1e" };
+        }
+        return { fontSize: 13, color: "#c9d1d9" };
+      });
+      insert(spanMain, () => {
+        const it = item();
+        const isTail = index() === rows().length - 1;
+        if (it.kind === "diff") {
+          return it.addLine1 + "\n" + it.addLine2 + (it.extraLine ? ("\n" + it.extraLine) : "");
+        }
+        return isTail ? (it.body + " " + streamTailText()) : it.body;
+      });
+      append(body, spanMain);
+
+      const spanNote = element("text");
+      prop(spanNote, "style", { fontSize: 11, fontStyle: "italic", color: "#8b949e" });
+      insert(spanNote, () => item().note ? ("  [" + item().note + "]") : "");
+      append(body, spanNote);
+
+      append(card, body);
+      return card;
+    },
+  });
+  append(center, listEl);
+
+  // Bottom prompt composer bar
+  const composer = element("view");
+  prop(composer, "style", {
+    height: 76,
+    flexDirection: "row",
+    alignItems: "center",
+    padding: 12,
+    gap: 10,
+    borderTopWidth: 1,
+    borderTopColor: "#30363d",
+    backgroundColor: "#161b22",
+  });
+  const input = element("input");
+  prop(input, "style", { flex: 1, height: 48, padding: 8, borderRadius: 8, borderWidth: 1, borderColor: "#30363d" });
+  prop(input, "placeholder", "Ask agent to inspect, edit, or test...");
+  append(composer, input);
+  append(center, composer);
+
+  append(root, center);
+
+  // 3. Right inspector pane
+  const inspector = element("view");
+  prop(inspector, "style", {
+    width: 300,
+    padding: 12,
+    gap: 6,
+    backgroundColor: "#161b22",
+    borderLeftWidth: 1,
+    borderLeftColor: "#30363d",
+  });
+  const inspTitle = element("text");
+  prop(inspTitle, "style", { fontSize: 13, fontWeight: "bold", color: "#f0f6fc" });
+  append(inspTitle, text("Changed Files (12)"));
+  append(inspector, inspTitle);
+  for (let f = 0; f < 12; f++) {
+    append(inspector, clone(diffFileTmpl));
+  }
+  append(root, inspector);
+
+  return root;
+});
+)js";
+
+  auto run_ade = [&](const char* prefix, std::shared_ptr<TextEngine> te) {
+    HeadlessEngine engine(std::move(te), Size{1440.0f, 900.0f});
+    auto t0 = Clock::now();
+    auto init = engine.load_module(kAdeJs, "bench_ade.js");
+    auto t1 = Clock::now();
+    if (!init.js.ok) {
+      std::fprintf(stderr, "[bench] ADE JS error: %s\n", init.js.error.c_str());
+      return;
+    }
+
+    NodeId scroll_id = kInvalidNodeId;
+    NodeId stream_btn_id = kInvalidNodeId;
+    size_t created_views = 0;
+    float current_scroll_y = 0.0f;
+    for (const auto& item : init.batch.items) {
+      if (auto* c = std::get_if<MountCreateView>(&item)) {
+        ++created_views;
+        if (c->kind == ViewKind::Scroll && scroll_id == kInvalidNodeId) scroll_id = c->id;
+      } else if (auto* em = std::get_if<MountSetEventMask>(&item)) {
+        if (em->mask.has(EventMask::kPress) && stream_btn_id == kInvalidNodeId) {
+          stream_btn_id = em->id;
+        }
+      } else if (auto* so = std::get_if<MountSetScrollOffset>(&item)) {
+        if (so->id == scroll_id) current_scroll_y = so->offset.y;
+      }
+    }
+
+    char name_buf[96];
+    std::snprintf(name_buf, sizeof(name_buf), "%s mount (3-pane, 1.2k var rows)", prefix);
+    std::printf("%-46s %7.1f us  (native_views=%zu)\n", name_buf, elapsed_us(t0, t1), created_views);
+
+    // 120 frames of 60 Hz streaming tail token updates (stickToBottom active!)
+    std::vector<double> stream_samples;
+    stream_samples.reserve(120);
+    size_t stick_adjusts = 0;
+    for (int i = 0; i < 120; ++i) {
+      auto s0 = Clock::now();
+      auto turn = engine.dispatch_press(stream_btn_id);
+      auto s1 = Clock::now();
+      stream_samples.push_back(elapsed_us(s0, s1));
+      for (const auto& item : turn.batch.items) {
+        if (auto* so = std::get_if<MountSetScrollOffset>(&item)) {
+          if (so->id == scroll_id) {
+            current_scroll_y = so->offset.y;
+            ++stick_adjusts;
+          }
+        }
+      }
+    }
+    char extra[64];
+    std::snprintf(extra, sizeof(extra), "(stick_scrolls=%zu, 120f)", stick_adjusts);
+    std::snprintf(name_buf, sizeof(name_buf), "%s 60Hz stream tail + stickBottom", prefix);
+    print_stats(name_buf, stream_samples, extra);
+
+    // Variable-height 1-row step scroll upward through rich text/diff rows (unpins stickToBottom)
+    std::vector<double> step_samples;
+    step_samples.reserve(80);
+    float start_y = std::max(6000.0f, current_scroll_y);
+    for (int i = 1; i <= 80; ++i) {
+      float y = std::max(0.0f, start_y - static_cast<float>(i) * 72.0f);
+      auto s0 = Clock::now();
+      auto turn = engine.dispatch_scroll(scroll_id, ScrollMetrics{0.0f, y, 900.0f, 780.0f});
+      auto s1 = Clock::now();
+      (void)turn;
+      step_samples.push_back(elapsed_us(s0, s1));
+    }
+    std::snprintf(name_buf, sizeof(name_buf), "%s var-height scroll 1-step (72px)", prefix);
+    print_stats(name_buf, step_samples, "(Fenwick + rich spans)");
+
+    // Variable-height page-jump scroll across timeline (480px steps)
+    std::vector<double> jump_samples;
+    jump_samples.reserve(80);
+    for (int i = 1; i <= 80; ++i) {
+      float y = static_cast<float>((i * 480) % 60000);
+      auto s0 = Clock::now();
+      auto turn = engine.dispatch_scroll(scroll_id, ScrollMetrics{0.0f, y, 900.0f, 780.0f});
+      auto s1 = Clock::now();
+      (void)turn;
+      jump_samples.push_back(elapsed_us(s0, s1));
+    }
+    std::snprintf(name_buf, sizeof(name_buf), "%s var-height page-jump (480px)", prefix);
+    print_stats(name_buf, jump_samples, "(ring-buffer recycle)");
+  };
+
+  run_ade("7a. ADE [headless]", nullptr);
+  run_ade("7b. ADE [warm Pango]", warm_pango);
+}
+
 }  // namespace
 
 int main() {
@@ -417,5 +753,6 @@ int main() {
   bench_virtualized_list_10k(warm_pango);
   bench_large_static_tree();
   bench_native_animator();
+  bench_ade_workload(warm_pango);
   return 0;
 }

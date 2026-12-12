@@ -1,4 +1,5 @@
 #include "ws_curl.hpp"
+#include "http_curl.hpp"
 
 #include <curl/curl.h>
 
@@ -15,11 +16,6 @@
 namespace cppsh::detail {
 
 namespace {
-
-void ensure_curl_global_init_ws() {
-  static std::once_flag once;
-  std::call_once(once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
-}
 
 struct OutMsg {
   unsigned int flags = 0;
@@ -107,7 +103,7 @@ WsCurlManager::~WsCurlManager() {
 
 void WsCurlManager::ensure_started_locked() {
   if (started_ || stopped_) return;
-  ensure_curl_global_init_ws();
+  ensure_curl_global_init();
   multi_ = curl_multi_init();
   started_ = true;
   io_thread_ = std::thread([this]() { io_thread_main(); });

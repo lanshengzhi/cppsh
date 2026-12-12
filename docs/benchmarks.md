@@ -28,7 +28,30 @@ Values are medians across 3 runs (`./build/release/apps/bench/cppsh-bench` vs `.
 
 ---
 
-## 2. Key Architectural Optimizations Behind the Speedup
+## 2. ADE Workload Benchmark Gate (Spec #1)
+
+Added in `apps/bench/src/main.cpp` (`bench_ade_workload`) as a permanent regression gate for desktop **ADE** workloads (1440×900 3-pane layout: 16-session sidebar + 1,200 heterogeneous variable-height rich inline text / code diff / tool-call rows in `<List estimatedItemHeight={72} stickToBottom={true}>` + prompt composer bar + 12-file diff inspector).
+
+Values are medians across 3 runs under Release + ThinLTO (`./build/release/apps/bench/cppsh-bench`):
+
+| ADE Workload (1440×900, 3 Panes, 1,200 Variable-Height Rows) | Headless (`FallbackTextEngine`) | Warm Pango (`PangoTextEngine`, real shaping) | Share of 60 Hz Budget (16.67 ms) |
+|---|---:|---:|---:|
+| **Initial Multi-Pane Mount** (`native_views=139`) | **2.36 ms** | **29.22 ms** | one-time startup |
+| **60 Hz Streaming Tail Updates + `stickToBottom`** (120 frames) | **46.4 µs** *(p50 32.7 µs, p95 131.7 µs)* | **310.1 µs** *(p50 291.0 µs, p95 601.1 µs)* | **1.9% avg** *(3.6% p95)* |
+| **Variable-Height 1-Step Scroll** (72 px, Fenwick + rich spans) | **86.5 µs** *(p50 88.4 µs, p95 111.7 µs)* | **347.1 µs** *(p50 264.0 µs, p95 789.1 µs)* | **2.1% avg** *(4.7% p95)* |
+| **Variable-Height Page-Jump Scroll** (480 px, ring-buffer recycle) | **126.4 µs** *(p50 122.5 µs, p95 178.9 µs)* | **1,504.0 µs** *(p50 1,380.7 µs, p95 2,871.6 µs)* | **9.0% avg** *(17.2% p95)* |
+
+**Post-Spec #1 hot-path regression check** (same machine, medians of 3 runs after #2–#13):
+- `ReactiveGraph` diamond: **0.157 µs** *(baseline 0.158 µs)*
+- Counter tap: **6.6 µs** headless / **27.7 µs** real Pango *(baseline 6.3 µs / 27.8 µs)*; color-only Pango recolor: **1.2 µs** *(baseline 1.1 µs)*
+- Fixed-height `<List>` 10k rows: mount **5,681 µs** headless *(baseline 7,055 µs)*, 1-row scroll **17.9 µs** headless / **46.8 µs** warm Pango *(baseline 19.0 µs / 39.5 µs)*, page-jump **42.1 µs** headless / **225.7 µs** warm Pango *(baseline 43.2 µs / 241.0 µs)*
+- 1-node update in 10k-node tree: **1.0 µs** *(baseline 1.1 µs)*
+- Native `Animator` 200 active nodes @ 60 Hz: **6.3 µs** *(p95 6.8 µs; baseline 6.5 µs, p95 7.0 µs)*
+- Stripped `cppsh-host` binary size with full ADE foundation (`librsvg`, `libcurl` WS/SSE, Web globals, `DesktopServices`, variable-height `<List>`): **2.5 MB** *(3.0 MB unstripped; still 17×–48× smaller than `nsh`)*
+
+---
+
+## 3. Key Architectural Optimizations Behind the Speedup
 
 1. **Pre-interned `JSAtom` O(1) Style Decoder (`libs/js/src/atoms.hpp`, `protocol.cpp`)**
    - Replaced 42 hardcoded `JS_GetPropertyStr()` lookups per style object with a flat array-indexed `JSAtom -> StyleKey` lookup iterating only own present keys, with zero-allocation `std::string_view` parsing and single-pass `Animated` extraction.
@@ -50,7 +73,7 @@ Values are medians across 3 runs (`./build/release/apps/bench/cppsh-bench` vs `.
 
 ---
 
-## 3. Reproducing
+## 4. Reproducing
 
 ```bash
 # Build & run cppsh benchmarks

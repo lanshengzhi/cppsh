@@ -32,6 +32,7 @@ class CppshSurface {
     std::shared_ptr<const NativeRegistry> registry;
     std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
     std::string watch_path;
+    std::string storage_path;
     std::function<void(std::string)> on_title_change;
     DesktopServices desktop_services;
   };
@@ -65,6 +66,7 @@ struct LinuxAppOptions {
   std::string module_source;
   std::string module_filename = "app.js";
   std::string watch_path;
+  std::string storage_path;
   std::shared_ptr<const NativeRegistry> registry;
   std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
   int exit_after_ms = 0;  // >0: auto-close window after N ms (useful for smoke testing)

@@ -14,12 +14,12 @@
 
 namespace cppsh::detail {
 
-namespace {
-
 void ensure_curl_global_init() {
   static std::once_flag once;
   std::call_once(once, []() { curl_global_init(CURL_GLOBAL_DEFAULT); });
 }
+
+namespace {
 
 size_t write_body_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
   auto* body = static_cast<std::string*>(userdata);

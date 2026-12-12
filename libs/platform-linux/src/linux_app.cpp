@@ -168,6 +168,7 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   std::unordered_map<NodeId, GtkWidget*> views;
   std::unordered_map<NodeId, GtkWindow*> secondary_windows;
   std::unordered_map<NodeId, std::string> window_ids;
+  std::shared_ptr<SurfaceRenderCache> render_cache = std::make_shared<SurfaceRenderCache>();
   Animator animator;
   guint anim_tick_id = 0;
   gint64 last_frame_time_us = 0;
@@ -554,7 +555,7 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     std::weak_ptr<State> weak_self = weak_from_this();
     for (const auto& item : batch.items) {
       if (const auto* create = std::get_if<MountCreateView>(&item)) {
-        CppshView* v = cppsh_view_new(create->id, create->kind);
+        CppshView* v = cppsh_view_new(create->id, create->kind, render_cache);
         if (create->kind == ViewKind::Image || create->kind == ViewKind::Icon) {
           cppsh_view_set_scale_factor(v, current_scale_factor);
         }
@@ -937,6 +938,10 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       g_object_unref(w);
     }
     views.clear();
+    if (render_cache) {
+      render_cache->clear();
+      render_cache.reset();
+    }
     if (overlay_css) {
       if (GdkDisplay* display = gdk_display_get_default()) {
         gtk_style_context_remove_provider_for_display(display, GTK_STYLE_PROVIDER(overlay_css));
@@ -1063,7 +1068,7 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   gtk_widget_set_vexpand(overlay, TRUE);
   state_->overlay = overlay;
 
-  CppshView* root = cppsh_view_new(kRootNodeId, ViewKind::View);
+  CppshView* root = cppsh_view_new(kRootNodeId, ViewKind::View, state_->render_cache);
   state_->root_view = root;
   state_->views[kRootNodeId] = GTK_WIDGET(root);
   gtk_overlay_set_child(GTK_OVERLAY(overlay), GTK_WIDGET(root));
@@ -1227,6 +1232,7 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   cfg.initial_scale_factor = static_cast<float>(std::max(1, gtk_widget_get_scale_factor(GTK_WIDGET(root))));
   state_->current_scale_factor = cfg.initial_scale_factor;
   cfg.registry = state_->options.registry;
+  cfg.storage_path = state_->options.storage_path;
   cfg.text_engine_factory = []() { return std::make_shared<PangoTextEngine>(); };
 
   // Platform GTK 4 DesktopServices (per-Surface, zero global mutable singletons)
@@ -1385,6 +1391,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
   sopts.registry = app_ctx->options.registry;
   sopts.native_widgets = app_ctx->options.native_widgets;
   sopts.watch_path = app_ctx->options.watch_path;
+  sopts.storage_path = app_ctx->options.storage_path;
 
   app_ctx->surface = std::make_unique<CppshSurface>(std::move(sopts), app, GTK_WINDOW(window));
   gtk_window_set_child(GTK_WINDOW(window), app_ctx->surface->widget());
