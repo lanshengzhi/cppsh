@@ -43,6 +43,8 @@ void cppsh_view_set_frame(CppshView* self, Bounds frame);
 void cppsh_view_set_style(CppshView* self, ViewStyle style);
 void cppsh_view_set_anim_transform(CppshView* self, AnimTransform transform);
 void cppsh_view_set_text_layout(CppshView* self, std::shared_ptr<const PreparedText> layout);
+void cppsh_view_set_text_selectable(CppshView* self, bool selectable);
+void cppsh_view_set_text_selection(CppshView* self, std::vector<Bounds> rects, Color color);
 void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
 void cppsh_view_set_input_props(CppshView* self, InputProps props);
@@ -64,6 +66,8 @@ void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> o
 [[nodiscard]] NodeId cppsh_view_get_node_id(CppshView* self);
 [[nodiscard]] ViewKind cppsh_view_get_kind(CppshView* self);
 [[nodiscard]] bool cppsh_view_has_native_widget(CppshView* self);
+[[nodiscard]] bool cppsh_view_is_text_selectable(CppshView* self) noexcept;
+[[nodiscard]] bool cppsh_view_has_pointer_down_handler(CppshView* self) noexcept;
 [[nodiscard]] const char* cppsh_cursor_to_gtk_name(Cursor cursor) noexcept;
 [[nodiscard]] const char* cppsh_view_get_effective_cursor_name(CppshView* self) noexcept;
 void cppsh_view_set_cursor_override(CppshView* self, const char* cursor_name);

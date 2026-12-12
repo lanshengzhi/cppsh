@@ -12,6 +12,7 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cppsh::linux_platform {
@@ -158,6 +159,13 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   NodeId captured_pointer_node = kInvalidNodeId;
   int32_t captured_pointer_id = 1;
   bool pending_pointer_press = false;
+  bool selection_drag_active = false;
+  NodeId selection_drag_node = kInvalidNodeId;
+  std::unordered_set<NodeId> active_selection_nodes;
+  guint32 last_primary_press_time = 0;
+  float last_primary_press_x = 0.0f;
+  float last_primary_press_y = 0.0f;
+  int32_t primary_click_count = 0;
   std::vector<NodeId> active_overlays;
   std::unordered_map<NodeId, GtkWidget*> views;
   std::unordered_map<NodeId, GtkWindow*> secondary_windows;
@@ -323,38 +331,147 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     auto* box = static_cast<WeakBox*>(user_data);
     auto s = box ? box->state.lock() : nullptr;
     if (!s || !s->alive.load() || !s->engine || !event) return FALSE;
-    if (s->captured_pointer_node == kInvalidNodeId) return FALSE;
 
     GdkEventType type = gdk_event_get_event_type(event);
-    if (type != GDK_MOTION_NOTIFY && type != GDK_BUTTON_RELEASE) {
-      return FALSE;
-    }
 
-    auto it = s->views.find(s->captured_pointer_node);
-    if (it == s->views.end()) {
+    // 1. Explicit pointer capture takes highest priority
+    if (s->captured_pointer_node != kInvalidNodeId) {
+      if (type != GDK_MOTION_NOTIFY && type != GDK_BUTTON_RELEASE) {
+        return FALSE;
+      }
+
+      auto it = s->views.find(s->captured_pointer_node);
+      if (it == s->views.end()) {
+        s->captured_pointer_node = kInvalidNodeId;
+        s->sync_capture_cursor();
+        return FALSE;
+      }
+
+      PointerEvent ev;
+      if (!build_pointer_event_for_widgets(
+              event, GTK_WIDGET(s->root_view), it->second, s->captured_pointer_id, ev)) {
+        return FALSE;
+      }
+
+      NodeId target = s->captured_pointer_node;
+      if (type == GDK_MOTION_NOTIFY) {
+        s->sync_capture_cursor();
+        s->engine->dispatch_pointer_move(target, ev);
+        return TRUE;
+      }
+
+      s->engine->dispatch_pointer_up(target, ev);
       s->captured_pointer_node = kInvalidNodeId;
+      s->pending_pointer_press = false;
       s->sync_capture_cursor();
-      return FALSE;
-    }
-
-    PointerEvent ev;
-    if (!build_pointer_event_for_widgets(
-            event, GTK_WIDGET(s->root_view), it->second, s->captured_pointer_id, ev)) {
-      return FALSE;
-    }
-
-    NodeId target = s->captured_pointer_node;
-    if (type == GDK_MOTION_NOTIFY) {
-      s->sync_capture_cursor();
-      s->engine->dispatch_pointer_move(target, ev);
       return TRUE;
     }
 
-    s->engine->dispatch_pointer_up(target, ev);
-    s->captured_pointer_node = kInvalidNodeId;
-    s->pending_pointer_press = false;
-    s->sync_capture_cursor();
-    return TRUE;
+    // 2. Scoped text selection drag / double-click / outside-click clear
+    if (type == GDK_BUTTON_PRESS && gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY) {
+      PointerEvent base_ev;
+      if (!build_pointer_event_for_widgets(event, GTK_WIDGET(s->root_view), nullptr, 1, base_ev)) {
+        return FALSE;
+      }
+
+      guint32 ev_time = gdk_event_get_time(event);
+      gint dbl_time = 400;
+      gint dbl_dist = 5;
+      if (GtkSettings* settings = gtk_settings_get_default()) {
+        g_object_get(settings,
+                     "gtk-double-click-time",
+                     &dbl_time,
+                     "gtk-double-click-distance",
+                     &dbl_dist,
+                     nullptr);
+      }
+      float dx = base_ev.client_x - s->last_primary_press_x;
+      float dy = base_ev.client_y - s->last_primary_press_y;
+      bool within_time =
+          (s->primary_click_count > 0) && (ev_time >= s->last_primary_press_time) &&
+          (ev_time - s->last_primary_press_time <= static_cast<guint32>(std::max(100, dbl_time)));
+      bool within_dist = (dx * dx + dy * dy) <= static_cast<float>(dbl_dist * dbl_dist);
+      s->primary_click_count = (within_time && within_dist) ? ((s->primary_click_count % 3) + 1) : 1;
+      s->last_primary_press_time = ev_time;
+      s->last_primary_press_x = base_ev.client_x;
+      s->last_primary_press_y = base_ev.client_y;
+
+      GtkWidget* picked = gtk_widget_pick(
+          GTK_WIDGET(s->root_view), base_ev.client_x, base_ev.client_y, GTK_PICK_DEFAULT);
+      if (picked && GTK_IS_TEXT(picked)) {
+        if (!s->active_selection_nodes.empty()) {
+          s->engine->clear_selection();
+        }
+        return FALSE;
+      }
+
+      GtkWidget* hit_view = picked;
+      while (hit_view && !CPPSH_IS_VIEW(hit_view)) {
+        hit_view = gtk_widget_get_parent(hit_view);
+      }
+
+      bool in_selectable = false;
+      for (GtkWidget* cur = hit_view; cur != nullptr; cur = gtk_widget_get_parent(cur)) {
+        if (!CPPSH_IS_VIEW(cur)) continue;
+        CppshView* cv = CPPSH_VIEW(cur);
+        ViewKind k = cppsh_view_get_kind(cv);
+        if (k == ViewKind::Selectable || cppsh_view_is_text_selectable(cv)) {
+          in_selectable = true;
+          break;
+        }
+        if (k == ViewKind::Overlay || k == ViewKind::Window) break;
+      }
+
+      if (in_selectable && hit_view) {
+        if (!cppsh_view_has_pointer_down_handler(CPPSH_VIEW(hit_view))) {
+          PointerEvent ev;
+          if (build_pointer_event_for_widgets(
+                  event, GTK_WIDGET(s->root_view), hit_view, 1, ev)) {
+            ev.click_count = s->primary_click_count;
+            NodeId nid = cppsh_view_get_node_id(CPPSH_VIEW(hit_view));
+            s->selection_drag_active = true;
+            s->selection_drag_node = nid;
+            s->engine->dispatch_pointer_down(nid, ev);
+          }
+        }
+        return FALSE;
+      }
+
+      if (!s->active_selection_nodes.empty()) {
+        s->engine->clear_selection();
+      }
+      return FALSE;
+    }
+
+    if (s->selection_drag_active && type == GDK_MOTION_NOTIFY) {
+      GtkWidget* target_w = nullptr;
+      if (auto it = s->views.find(s->selection_drag_node); it != s->views.end()) {
+        target_w = it->second;
+      }
+      PointerEvent ev;
+      if (build_pointer_event_for_widgets(event, GTK_WIDGET(s->root_view), target_w, 1, ev)) {
+        s->engine->dispatch_pointer_move(s->selection_drag_node, ev);
+        return TRUE;
+      }
+      return FALSE;
+    }
+
+    if (s->selection_drag_active && type == GDK_BUTTON_RELEASE &&
+        gdk_button_event_get_button(event) == GDK_BUTTON_PRIMARY) {
+      GtkWidget* target_w = nullptr;
+      if (auto it = s->views.find(s->selection_drag_node); it != s->views.end()) {
+        target_w = it->second;
+      }
+      PointerEvent ev;
+      if (build_pointer_event_for_widgets(event, GTK_WIDGET(s->root_view), target_w, 1, ev)) {
+        s->engine->dispatch_pointer_up(s->selection_drag_node, ev);
+      }
+      s->selection_drag_active = false;
+      s->selection_drag_node = kInvalidNodeId;
+      return FALSE;
+    }
+
+    return FALSE;
   }
 
   static gboolean on_surface_bubble_pointer_event(GtkEventControllerLegacy*,
@@ -590,6 +707,11 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
           captured_pointer_node = kInvalidNodeId;
           sync_capture_cursor();
         }
+        active_selection_nodes.erase(dst->id);
+        if (selection_drag_node == dst->id) {
+          selection_drag_active = false;
+          selection_drag_node = kInvalidNodeId;
+        }
         auto cit = views.find(dst->id);
         if (cit == views.end()) continue;
         GtkWidget* w = cit->second;
@@ -613,6 +735,19 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       } else if (const auto* text = std::get_if<MountSetTextLayout>(&item)) {
         if (auto it = views.find(text->id); it != views.end()) {
           cppsh_view_set_text_layout(CPPSH_VIEW(it->second), text->layout);
+        }
+      } else if (const auto* ts = std::get_if<MountSetTextSelectable>(&item)) {
+        if (auto it = views.find(ts->id); it != views.end()) {
+          cppsh_view_set_text_selectable(CPPSH_VIEW(it->second), ts->selectable);
+        }
+      } else if (const auto* tsel = std::get_if<MountSetTextSelection>(&item)) {
+        if (tsel->rects.empty()) {
+          active_selection_nodes.erase(tsel->id);
+        } else {
+          active_selection_nodes.insert(tsel->id);
+        }
+        if (auto it = views.find(tsel->id); it != views.end()) {
+          cppsh_view_set_text_selection(CPPSH_VIEW(it->second), tsel->rects, tsel->color);
         }
       } else if (const auto* sc = std::get_if<MountSetScrollConfig>(&item)) {
         if (auto it = views.find(sc->id); it != views.end()) {
@@ -823,6 +958,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     }
     captured_pointer_node = kInvalidNodeId;
     pending_pointer_press = false;
+    selection_drag_active = false;
+    selection_drag_node = kInvalidNodeId;
+    active_selection_nodes.clear();
 
     animator.clear();
     if (reload_debounce_id != 0) {

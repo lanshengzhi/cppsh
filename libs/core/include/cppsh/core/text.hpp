@@ -95,17 +95,72 @@ struct GlyphRun {
   bool operator==(const GlyphRun&) const = default;
 };
 
+// UTF-8 byte offset range [start, end) inside PreparedText's plain_text().
+struct TextRange {
+  uint32_t start = 0;
+  uint32_t end = 0;
+
+  constexpr bool operator==(const TextRange&) const = default;
+  [[nodiscard]] constexpr bool empty() const noexcept { return start >= end; }
+};
+
+// Positioned grapheme cluster on a shaped line for zero-reshape hit-testing & selection rects.
+struct TextCluster {
+  uint32_t byte_start = 0;  // Inclusive UTF-8 byte offset in plain_text()
+  uint32_t byte_end = 0;    // Exclusive UTF-8 byte offset in plain_text()
+  Points x = 0.0f;          // Left edge in layout points
+  Points width = 0.0f;      // Advance width in layout points
+  bool is_rtl = false;
+
+  constexpr bool operator==(const TextCluster&) const = default;
+};
+
+// Logical geometry & cluster slice for a single wrapped line inside PreparedText.
+struct TextLine {
+  uint32_t byte_start = 0;
+  uint32_t byte_end = 0;
+  Points x = 0.0f;
+  Points y = 0.0f;
+  Points width = 0.0f;
+  Points height = 0.0f;
+  uint32_t cluster_start = 0;
+  uint32_t cluster_count = 0;
+
+  constexpr bool operator==(const TextLine&) const = default;
+};
+
 // Immutable text payload handed to the platform in MountItem::SetTextLayout.
 struct PreparedText {
   AttributedText content;
   Points wrap_width = 0.0f;  // 0 means unconstrained / single-line natural width
   Size measured_size;
   std::vector<GlyphRun> runs;
+  std::vector<TextLine> lines;
+  std::vector<TextCluster> clusters;
+  uint32_t text_byte_len = 0;
   uint32_t line_count = 0;
   bool is_truncated = false;
   bool has_shaped_runs = false;
 
   bool operator==(const PreparedText&) const = default;
+
+  // Caret-boundary hit-test: maps local (x, y) to nearest UTF-8 character boundary byte offset.
+  [[nodiscard]] uint32_t hit_test(Points x, Points y) const noexcept;
+
+  // Character-box hit-test: maps local (x, y) to the start byte offset of the character under (x, y).
+  [[nodiscard]] uint32_t hit_test_char(Points x, Points y) const noexcept;
+
+  // Expands byte_offset to its enclosing word (or contiguous whitespace/punctuation) UTF-8 range.
+  [[nodiscard]] TextRange word_range(uint32_t byte_offset) const noexcept;
+
+  // Expands byte_offset to its enclosing wrapped line UTF-8 byte range.
+  [[nodiscard]] TextRange line_range(uint32_t byte_offset) const noexcept;
+
+  // Computes visual selection highlight rectangles (merged per line) for [start_byte, end_byte).
+  [[nodiscard]] std::vector<Bounds> selection_rects(uint32_t start_byte, uint32_t end_byte) const;
+
+  // Extracts UTF-8 substring for [start_byte, end_byte), clamped safely to UTF-8 boundaries.
+  [[nodiscard]] std::string slice_text(uint32_t start_byte, uint32_t end_byte) const;
 };
 
 // Platform-supplied text measurement & shaping engine (runs exclusively on the Engine thread).
@@ -155,40 +210,10 @@ class TextEngine {
 // Deterministic fixed-metric text engine for headless unit/integration tests.
 class FallbackTextEngine final : public TextEngine {
  public:
-  [[nodiscard]] Size measure(const AttributedText& text, Points max_width) override {
-    if (text.empty()) {
-      return Size{0.0f, 0.0f};
-    }
-
-    Points total_width = 0.0f;
-    Points max_font = 16.0f;
-    std::optional<Points> explicit_lh;
-    for (const auto& span : text.spans) {
-      max_font = std::max(max_font, span.style.font_size);
-      if (span.style.line_height.has_value()) {
-        explicit_lh = explicit_lh.has_value()
-                          ? std::max(*explicit_lh, *span.style.line_height)
-                          : *span.style.line_height;
-      }
-      size_t chars = 0;
-      for (unsigned char c : span.text) {
-        if ((c & 0xC0) != 0x80) ++chars;
-      }
-      total_width += static_cast<Points>(chars) * (span.style.font_size * 0.6f + span.style.letter_spacing);
-    }
-
-    Points line_h = explicit_lh.value_or(std::ceil(max_font * 1.25f));
-    float lines = 1.0f;
-    Points out_w = std::ceil(total_width);
-    if (max_width > 0.0f && std::isfinite(max_width) && total_width > max_width) {
-      lines = std::ceil(total_width / max_width);
-      out_w = max_width;
-    }
-    if (text.number_of_lines > 0) {
-      lines = std::min(lines, static_cast<float>(text.number_of_lines));
-    }
-    return Size{out_w, lines * line_h};
-  }
+  [[nodiscard]] Size measure(const AttributedText& text, Points max_width) override;
+  [[nodiscard]] std::shared_ptr<const PreparedText> layout(const AttributedText& text,
+                                                           Points width,
+                                                           Points height) override;
 };
 
 }  // namespace cppsh

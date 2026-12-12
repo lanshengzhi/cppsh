@@ -365,17 +365,29 @@ const PangoTextEngine::FontMetricsInfo& PangoTextEngine::get_font_metrics_cached
 
 std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
                                                           const AttributedText& text,
+                                                          std::vector<TextLine>& out_lines,
+                                                          std::vector<TextCluster>& out_clusters,
+                                                          uint32_t& out_text_byte_len,
                                                           uint32_t& out_line_count,
                                                           bool& out_truncated) {
   std::vector<GlyphRun> out;
+  out_lines.clear();
+  out_clusters.clear();
+  out_text_byte_len = 0;
   out_line_count = 0;
   out_truncated = false;
   if (text.spans.empty()) return out;
+
+  uint32_t plain_len = 0;
+  for (const auto& s : text.spans) plain_len += static_cast<uint32_t>(s.text.size());
+  out_text_byte_len = plain_len;
 
   int total_lines = pango_layout_get_line_count(layout);
   int max_lines = (text.number_of_lines > 0) ? text.number_of_lines : total_lines;
   out_truncated = (pango_layout_is_ellipsized(layout) != FALSE) ||
                   (text.number_of_lines > 0 && total_lines > text.number_of_lines);
+  out_lines.reserve(static_cast<size_t>(std::max(0, std::min(total_lines, max_lines))));
+  out_clusters.reserve(plain_len);
 
   const bool single_span = (text.spans.size() == 1);
   std::vector<uint32_t> span_ends;
@@ -415,6 +427,16 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
     float line_y = static_cast<float>(line_logical.y) * kInvScale;
     float line_h = static_cast<float>(line_logical.height) * kInvScale;
 
+    TextLine tline;
+    tline.byte_start = std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, line->start_index)));
+    tline.byte_end =
+        std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, line->start_index + line->length)));
+    tline.x = static_cast<Points>(line_logical.x) * kInvScale;
+    tline.y = line_y;
+    tline.width = static_cast<Points>(std::max(0, line_logical.width)) * kInvScale;
+    tline.height = line_h;
+    tline.cluster_start = static_cast<uint32_t>(out_clusters.size());
+
     for (GSList* l = line->runs; l != nullptr; l = l->next) {
       auto* run = static_cast<PangoLayoutRun*>(l->data);
       if (!run || !run->item || !run->glyphs || run->glyphs->num_glyphs <= 0) continue;
@@ -423,6 +445,51 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
       PangoGlyphString* gs = run->glyphs;
       const std::string& font_desc = describe_font_cached(item->analysis.font);
       const FontMetricsInfo& fm = get_font_metrics_cached(item->analysis.font);
+
+      // Extract cluster geometry directly from this shaped PangoGlyphString (zero extra Pango calls)
+      {
+        const bool is_rtl = (item->analysis.level & 1) != 0;
+        const uint32_t item_end =
+            std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, item->offset + item->length)));
+        float cx_pu = pen_x_pu;
+        int g = 0;
+        while (g < gs->num_glyphs) {
+          int log_c = gs->log_clusters[g];
+          float c_start_pu = cx_pu;
+          int g_end = g;
+          while (g_end < gs->num_glyphs && gs->log_clusters[g_end] == log_c) {
+            cx_pu += static_cast<float>(gs->glyphs[g_end].geometry.width);
+            ++g_end;
+          }
+          uint32_t cb_start =
+              std::min<uint32_t>(plain_len, static_cast<uint32_t>(std::max(0, item->offset + log_c)));
+          uint32_t cb_end = item_end;
+          if (!is_rtl) {
+            if (g_end < gs->num_glyphs) {
+              cb_end = std::min<uint32_t>(
+                  plain_len, static_cast<uint32_t>(std::max(0, item->offset + gs->log_clusters[g_end])));
+            }
+          } else {
+            if (g > 0) {
+              cb_end = std::min<uint32_t>(
+                  plain_len, static_cast<uint32_t>(std::max(0, item->offset + gs->log_clusters[g - 1])));
+            }
+          }
+          if (cb_end < cb_start) std::swap(cb_start, cb_end);
+          if (cb_end > cb_start) {
+            out_clusters.push_back(TextCluster{
+                cb_start,
+                cb_end,
+                c_start_pu * kInvScale,
+                std::max(0.0f, (cx_pu - c_start_pu) * kInvScale),
+                is_rtl,
+            });
+            tline.byte_start = std::min(tline.byte_start, cb_start);
+            tline.byte_end = std::max(tline.byte_end, cb_end);
+          }
+          g = g_end;
+        }
+      }
 
       int i = 0;
       while (i < gs->num_glyphs) {
@@ -480,6 +547,9 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
         }
       }
     }
+
+    tline.cluster_count = static_cast<uint32_t>(out_clusters.size()) - tline.cluster_start;
+    out_lines.push_back(tline);
   } while (line_idx < max_lines && pango_layout_iter_next_line(iter));
 
   pango_layout_iter_free(iter);
@@ -545,6 +615,9 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText
   if (auto it = shaped_cache_.find(key); it != shaped_cache_.end()) {
     if (it->second.text.metrics_equal(text)) {
       prepared->runs = it->second.runs;
+      prepared->lines = it->second.lines;
+      prepared->clusters = it->second.clusters;
+      prepared->text_byte_len = it->second.text_byte_len;
       prepared->line_count = it->second.line_count;
       prepared->is_truncated = it->second.is_truncated;
       for (auto& r : prepared->runs) {
@@ -591,15 +664,27 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout(const AttributedText
     ready_layout = slot.layout;
   }
 
-  prepared->runs =
-      extract_glyph_runs(ready_layout, text, prepared->line_count, prepared->is_truncated);
+  prepared->runs = extract_glyph_runs(ready_layout,
+                                      text,
+                                      prepared->lines,
+                                      prepared->clusters,
+                                      prepared->text_byte_len,
+                                      prepared->line_count,
+                                      prepared->is_truncated);
 
   if (shaped_cache_.size() >= kMaxShapedCacheEntries) {
     shaped_cache_.clear();
   }
   shaped_cache_.emplace(
-      key, ShapedEntry{text, Size{width, height}, prepared->runs, prepared->line_count,
-                       prepared->is_truncated});
+      key,
+      ShapedEntry{text,
+                  Size{width, height},
+                  prepared->runs,
+                  prepared->lines,
+                  prepared->clusters,
+                  prepared->text_byte_len,
+                  prepared->line_count,
+                  prepared->is_truncated});
   return prepared;
 }
 

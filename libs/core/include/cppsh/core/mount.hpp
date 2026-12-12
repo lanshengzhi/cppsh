@@ -22,6 +22,7 @@ enum class ViewKind : uint8_t {
   Overlay = 5,
   Window = 6,
   Native = 7,
+  Selectable = 8,
 };
 
 struct MountCreateView {
@@ -116,6 +117,18 @@ struct MountSetPointerCapture {
 struct MountSetFocus {
   NodeId id = kInvalidNodeId;  // kInvalidNodeId => clear focus
 };
+
+struct MountSetTextSelectable {
+  NodeId id = kInvalidNodeId;
+  bool selectable = false;
+};
+
+struct MountSetTextSelection {
+  NodeId id = kInvalidNodeId;
+  std::vector<Bounds> rects;
+  Color color = Color::transparent();
+};
+
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -134,7 +147,9 @@ using MountItem = std::variant<MountCreateView,
                                MountSetWindowTitle,
                                MountAnimOp,
                                MountSetPointerCapture,
-                               MountSetFocus>;
+                               MountSetFocus,
+                               MountSetTextSelectable,
+                               MountSetTextSelection>;
 
 struct MountBatch {
   uint64_t commit_id = 0;

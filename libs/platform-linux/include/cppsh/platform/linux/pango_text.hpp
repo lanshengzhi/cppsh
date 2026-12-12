@@ -60,6 +60,9 @@ class PangoTextEngine final : public TextEngine {
     AttributedText text;
     Size size;
     std::vector<GlyphRun> runs;
+    std::vector<TextLine> lines;
+    std::vector<TextCluster> clusters;
+    uint32_t text_byte_len = 0;
     uint32_t line_count = 0;
     bool is_truncated = false;
   };
@@ -107,6 +110,9 @@ class PangoTextEngine final : public TextEngine {
   const FontMetricsInfo& get_font_metrics_cached(PangoFont* font);
   std::vector<GlyphRun> extract_glyph_runs(PangoLayout* layout,
                                            const AttributedText& text,
+                                           std::vector<TextLine>& out_lines,
+                                           std::vector<TextCluster>& out_clusters,
+                                           uint32_t& out_text_byte_len,
                                            uint32_t& out_line_count,
                                            bool& out_truncated);
 

@@ -211,6 +211,7 @@ declare module "cppsh" {
     button: number;
     buttons: number;
     pointerId: number;
+    clickCount: number;
     ctrl: boolean;
     shift: boolean;
     alt: boolean;
@@ -257,6 +258,16 @@ declare module "cppsh" {
     style?: StyleProp;
     numberOfLines?: number;
     ellipsizeMode?: EllipsizeMode;
+    selectable?: boolean;
+    selectionColor?: string;
+    children?: JSX.Children;
+  }
+
+  export interface SelectableProps extends CommonEvents {
+    style?: StyleProp;
+    enabled?: boolean;
+    selectable?: boolean;
+    selectionColor?: string;
     children?: JSX.Children;
   }
 
@@ -318,6 +329,12 @@ declare module "cppsh" {
     readText(): Promise<string>;
   };
 
+  export const Selection: {
+    getText(): string;
+    copy(): Promise<string>;
+    clear(): void;
+  };
+
   export interface ListProps<T> {
     data: readonly T[];
     itemHeight: number;
@@ -342,6 +359,7 @@ declare module "cppsh" {
   export function Image(props: ImageProps): JSX.Element;
   export function Overlay(props: OverlayProps): JSX.Element;
   export function Native(props: NativeProps): JSX.Element;
+  export function Selectable(props: SelectableProps): JSX.Element;
   export function List<T>(props: ListProps<T>): JSX.Element;
 }
 

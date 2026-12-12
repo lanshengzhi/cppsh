@@ -87,6 +87,8 @@ struct JsHostServices {
   std::function<void(uint64_t promise_id, HttpRequest req)> start_fetch;
   std::function<void(uint64_t promise_id, std::string text)> clipboard_write;
   std::function<void(uint64_t promise_id)> clipboard_read;
+  std::function<std::string()> get_selected_text;
+  std::function<void()> clear_selection;
   std::function<void(uint64_t promise_id, NativeAsyncResult result)> post_async_result;
   std::function<void(uint64_t ws_id, WsConnectRequest req)> ws_connect;
   std::function<void(uint64_t ws_id, WsFrame frame)> ws_send;

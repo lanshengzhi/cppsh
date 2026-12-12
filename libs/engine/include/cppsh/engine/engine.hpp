@@ -82,6 +82,7 @@ class HeadlessEngine {
   TurnResult dispatch_pointer_move(NodeId node_id, const PointerEvent& event);
   TurnResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);
   TurnResult dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event);
+  MountBatch clear_selection();
 
   MountBatch resize(Size size);
   MountBatch resize_window(NodeId window_id, Size size);
@@ -176,6 +177,7 @@ class Engine {
   void dispatch_pointer_move(NodeId node_id, PointerEvent event);
   void dispatch_pointer_up(NodeId node_id, PointerEvent event);
   void dispatch_context_menu(NodeId node_id, ContextMenuEvent event);
+  void clear_selection();
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
   void set_color_scheme(ColorScheme scheme);
@@ -259,6 +261,7 @@ class Engine {
     NodeId node_id = kInvalidNodeId;
     ContextMenuEvent event;
   };
+  struct CmdClearSelection {};
   struct CmdResize {
     NodeId window_id = kRootNodeId;
     Size size;
@@ -303,6 +306,7 @@ class Engine {
                                CmdPointerMove,
                                CmdPointerUp,
                                CmdContextMenu,
+                               CmdClearSelection,
                                CmdResize,
                                CmdColorScheme,
                                CmdScaleFactor,

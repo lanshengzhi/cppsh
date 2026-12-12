@@ -63,6 +63,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   }
   event_masks.erase(id);
   text_props.erase(id);
+  selectable_props.erase(id);
   scroll_configs.erase(id);
   input_props.erase(id);
   image_props.erase(id);
@@ -469,8 +470,49 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
         tp.ellipsize_mode = m;
         changed = true;
       }
+    } else if (key == "selectable") {
+      std::optional<bool> sel;
+      if (!JS_IsUndefined(val) && !JS_IsNull(val)) {
+        sel = (JS_ToBool(ctx, val) > 0);
+      }
+      if (tp.selectable != sel) {
+        tp.selectable = sel;
+        changed = true;
+      }
+    } else if (key == "selectionColor") {
+      std::optional<Color> sc;
+      if (JS_IsString(val)) {
+        sc = Color::parse(js_to_std_string(ctx, val));
+      }
+      if (tp.selection_color != sc) {
+        tp.selection_color = sc;
+        changed = true;
+      }
     }
     if (changed) ops.push_back(OpSetTextProps{id, tp});
+    return;
+  }
+
+  if (tag == Tag::Selectable) {
+    auto& sp = selectable_props[id];
+    bool changed = false;
+    if (key == "enabled" || key == "selectable") {
+      bool en = (JS_IsUndefined(val) || JS_IsNull(val)) ? true : (JS_ToBool(ctx, val) > 0);
+      if (sp.enabled != en) {
+        sp.enabled = en;
+        changed = true;
+      }
+    } else if (key == "selectionColor") {
+      std::optional<Color> sc;
+      if (JS_IsString(val)) {
+        sc = Color::parse(js_to_std_string(ctx, val));
+      }
+      if (sp.selection_color != sc) {
+        sp.selection_color = sc;
+        changed = true;
+      }
+    }
+    if (changed) ops.push_back(OpSetSelectableProps{id, sp});
     return;
   }
 

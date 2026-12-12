@@ -44,6 +44,16 @@ class Core {
   // Resets the entire shadow tree under kRootNodeId (for hot reload).
   void reset();
 
+  // Scoped text selection (<Text selectable> / <Selectable>); never triggers Yoga or Pango shaping.
+  void handle_pointer_down(NodeId hit_node, const PointerEvent& ev);
+  void handle_pointer_move(NodeId hit_node, const PointerEvent& ev);
+  void handle_pointer_up(NodeId hit_node, const PointerEvent& ev);
+  void clear_selection();
+  [[nodiscard]] bool is_selecting(int32_t pointer_id) const noexcept;
+  [[nodiscard]] bool has_selection() const noexcept;
+  [[nodiscard]] NodeId selection_scope_root() const noexcept { return selection_.scope_root; }
+  [[nodiscard]] std::string selected_text() const;
+
   // Diagnostic inspection (useful for headless tests)
   [[nodiscard]] std::optional<Bounds> node_frame(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Point> node_viewport_origin(NodeId id) const noexcept;
@@ -62,6 +72,8 @@ class Core {
     TextProps props;
     AttributedText cached_attributed_text;
     std::shared_ptr<const PreparedText> last_prepared_text;
+    bool last_emitted_selectable = false;
+    bool has_emitted_selectable = false;
   };
 
   struct ScrollExtra {
@@ -102,6 +114,10 @@ class Core {
     bool has_last_props = false;
   };
 
+  struct SelectableExtra {
+    SelectableProps props;
+  };
+
   using ExtraData = std::variant<std::monostate,
                                  TextExtra,
                                  ScrollExtra,
@@ -109,7 +125,8 @@ class Core {
                                  ImageExtra,
                                  OverlayExtra,
                                  WindowExtra,
-                                 NativeExtra>;
+                                 NativeExtra,
+                                 SelectableExtra>;
 
   // Slim Node layout: cold tag-specific props live in `extra` (null for plain View).
   struct Node {
@@ -225,6 +242,52 @@ class Core {
                                  float& out_w,
                                  float& out_h);
 
+  struct SelectionPoint {
+    NodeId text_node = kInvalidNodeId;
+    uint32_t byte_offset = 0;
+
+    constexpr bool operator==(const SelectionPoint&) const = default;
+  };
+
+  struct SelectionVisual {
+    std::vector<Bounds> rects;
+    Color color = Color::transparent();
+
+    bool operator==(const SelectionVisual&) const = default;
+  };
+
+  enum class SelectionGranularity : uint8_t {
+    Character = 0,
+    Word = 1,
+    Line = 2,
+  };
+
+  struct SelectionState {
+    NodeId scope_root = kInvalidNodeId;
+    SelectionPoint anchor;
+    SelectionPoint anchor_end;  // Non-equal to anchor when granularity is Word/Line
+    SelectionPoint focus;
+    SelectionGranularity granularity = SelectionGranularity::Character;
+    bool dragging = false;
+    int32_t pointer_id = 1;
+    Point scroll_shift{};
+    std::unordered_map<NodeId, SelectionVisual> active_visuals;
+  };
+
+  bool is_text_node_selectable(const Node& node) const noexcept;
+  bool is_node_descendant_of(NodeId id, NodeId ancestor) const noexcept;
+  void mark_descendant_texts_extra_dirty(NodeId root_id);
+  NodeId find_selection_scope(NodeId id) const noexcept;
+  void collect_scope_text_nodes(NodeId scope_root, std::vector<NodeId>& out) const;
+  Color effective_selection_color(NodeId text_id, NodeId scope_root) const noexcept;
+  std::optional<SelectionPoint> hit_test_scope(NodeId scope_root,
+                                               Point vp_pt,
+                                               Point scroll_shift,
+                                               bool char_box) const;
+  void recompute_selection_visuals();
+  void queue_selection_update(NodeId id, std::vector<Bounds> rects, Color color);
+  void invalidate_selection_for_node(NodeId id);
+
   std::shared_ptr<TextEngine> text_engine_;
   YGConfig* yg_config_ = nullptr;
   Size viewport_{480.0f, 640.0f};
@@ -242,6 +305,8 @@ class Core {
   std::optional<NodeId> pending_focus_;
   std::vector<AnimOp> pending_anim_ops_;
   std::vector<OpSetPointerCapture> pending_pointer_captures_;
+  std::vector<MountSetTextSelection> pending_selection_updates_;
+  SelectionState selection_;
   uint64_t commit_counter_ = 0;
 };
 
