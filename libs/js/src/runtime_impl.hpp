@@ -364,6 +364,7 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, uint32_t> pointer_move_handlers;
   std::unordered_map<NodeId, uint32_t> pointer_up_handlers;
   std::unordered_map<NodeId, uint32_t> context_menu_handlers;
+  std::unordered_map<NodeId, uint32_t> file_drop_handlers;
   std::unordered_map<int32_t, NodeId> pointer_captures;
 
   std::unordered_map<NodeId, TextProps> text_props;
@@ -773,6 +774,19 @@ struct JsRuntime::Impl {
   static JSValue js_native_sync_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static JSValue js_native_async_call(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static int init_mod_registry(JSContext* ctx, JSModuleDef* m);
+  // ---- Desktop OS bindings (desktop_js.cpp) ----
+  void settle_desktop_promise_internal(uint64_t promise_id, const DesktopAsyncResult& result);
+  JSValue dispatch_window_action_js(WindowAction action, int target_argc, JSValueConst* target_argv);
+  static JSValue js_clipboard_write_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_clipboard_read_image(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_open_file_dialog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_open_folder_dialog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_save_file_dialog(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_open_external(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_notify(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_window_action_magic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+  static JSValue js_desktop_window_action(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+
   // ---- Lightweight Web standard globals (web_globals.cpp) ----
   struct WebGlobalsState;
   struct WebGlobalsDeleter {
