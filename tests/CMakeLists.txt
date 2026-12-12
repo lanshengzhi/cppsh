@@ -18,11 +18,14 @@ add_executable(cppsh_tests
   test_multi_engine_isolation.cpp
   test_host_events.cpp
   test_input_paste_window.cpp
+  test_ade_host.cpp
+  test_pike_host.cpp
 )
 
 target_link_libraries(cppsh_tests
   PRIVATE
     cppsh::platform_linux
+    cppsh::ade_host
     doctest::doctest
     cppsh_project_options
 )
