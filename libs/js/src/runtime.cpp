@@ -399,6 +399,8 @@ JSValue JsRuntime::Impl::make_pointer_event_js(NodeId target_id, const PointerEv
   JS_DefinePropertyValueStr(ctx, ev, "button", JS_NewInt32(ctx, event.button), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, ev, "buttons", JS_NewUint32(ctx, event.buttons), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, ev, "pointerId", JS_NewInt32(ctx, event.pointer_id), JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx, ev, "clickCount", JS_NewInt32(ctx, event.click_count), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, ev, "ctrl", JS_NewBool(ctx, event.ctrl ? 1 : 0), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, ev, "shift", JS_NewBool(ctx, event.shift ? 1 : 0), JS_PROP_C_W_E);
   JS_DefinePropertyValueStr(ctx, ev, "alt", JS_NewBool(ctx, event.alt ? 1 : 0), JS_PROP_C_W_E);
@@ -503,6 +505,7 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
   export_host("Icon", Tag::Icon);
   export_host("Overlay", Tag::Overlay);
   export_host("Native", Tag::Native);
+  export_host("Selectable", Tag::Selectable);
 
   JS_SetModuleExport(ctx, m, "If", JS_NewCFunction(ctx, &Impl::js_if_component, "If", 1));
   JS_SetModuleExport(ctx, m, "Each", JS_NewCFunction(ctx, &Impl::js_each_component, "Each", 1));
@@ -543,6 +546,24 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
       JS_NewCFunction(ctx, &Impl::js_clipboard_read_image, "readImage", 0),
       JS_PROP_C_W_E);
   JS_SetModuleExport(ctx, m, "Clipboard", clipboard);
+
+  JSValue selection = JS_NewObject(ctx);
+  JS_DefinePropertyValueStr(ctx,
+                            selection,
+                            "getText",
+                            JS_NewCFunction(ctx, &Impl::js_selection_get_text, "getText", 0),
+                            JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx,
+                            selection,
+                            "copy",
+                            JS_NewCFunction(ctx, &Impl::js_selection_copy, "copy", 0),
+                            JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx,
+                            selection,
+                            "clear",
+                            JS_NewCFunction(ctx, &Impl::js_selection_clear, "clear", 0),
+                            JS_PROP_C_W_E);
+  JS_SetModuleExport(ctx, m, "Selection", selection);
 
   JSValue storage = JS_NewObject(ctx);
   JS_DefinePropertyValueStr(
@@ -607,9 +628,11 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
                             "Icon",
                             "Overlay",
                             "Native",
+                            "Selectable",
                             "List",
                             "Animated",
                             "Clipboard",
+                            "Selection",
                             "Storage",
                             "If",
                             "Each"}) {
@@ -814,6 +837,7 @@ JsRuntime::Impl::~Impl() {
   context_defaults.clear();
   timers.clear();
   pending_promises.clear();
+  pending_copy_texts.clear();
   cleanup_websockets();
 
   for (auto& v : signal_values) {

@@ -552,7 +552,7 @@ InputEditResult InputEditor::handle_key_down(const KeyEvent& ev,
     caret_affinity_upstream_ = false;
     if (primary_mod || !props.multiline) {
       move_to(0, ev.shift);
-    } else if (layout && layout->has_line_metrics && !layout->lines.empty()) {
+    } else if (layout && layout->has_line_metrics && !layout->line_metrics.empty()) {
       uint32_t disp = logical_to_display_byte(caret_, props);
       uint32_t disp_start = layout->line_start_offset(disp, caret_affinity_upstream_);
       move_to(display_to_logical_byte(disp_start, props), ev.shift);
@@ -565,7 +565,7 @@ InputEditResult InputEditor::handle_key_down(const KeyEvent& ev,
     if (primary_mod || !props.multiline) {
       caret_affinity_upstream_ = false;
       move_to(static_cast<uint32_t>(text_.size()), ev.shift);
-    } else if (layout && layout->has_line_metrics && !layout->lines.empty()) {
+    } else if (layout && layout->has_line_metrics && !layout->line_metrics.empty()) {
       uint32_t disp = logical_to_display_byte(caret_, props);
       bool upstream = false;
       uint32_t disp_end = layout->line_end_offset(disp, caret_affinity_upstream_, &upstream);
@@ -590,7 +590,7 @@ InputEditResult InputEditor::handle_key_down(const KeyEvent& ev,
       int page_lines = std::max(1, static_cast<int>(std::floor(inner_size.height / std::max(1.0f, line_h))));
       delta = is_up ? -page_lines : page_lines;
     }
-    if (layout && layout->has_line_metrics && !layout->lines.empty()) {
+    if (layout && layout->has_line_metrics && !layout->line_metrics.empty()) {
       uint32_t base_caret = caret_;
       if (!ev.shift && has_selection()) {
         base_caret = is_up ? selection_range().first : selection_range().second;
@@ -692,7 +692,7 @@ bool InputEditor::handle_pointer_down(Points content_x,
                                       const PreparedText* layout) {
   uint32_t hit = static_cast<uint32_t>(text_.size());
   bool upstream = false;
-  if (layout && layout->has_line_metrics && !layout->lines.empty() && !text_.empty()) {
+  if (layout && layout->has_line_metrics && !layout->line_metrics.empty() && !text_.empty()) {
     uint32_t disp = layout->hit_test(content_x, content_y, &upstream);
     hit = display_to_logical_byte(disp, props);
   } else if (text_.empty()) {
@@ -733,7 +733,7 @@ bool InputEditor::handle_pointer_move(Points content_x,
   if (!dragging_) return false;
   uint32_t hit = static_cast<uint32_t>(text_.size());
   bool upstream = false;
-  if (layout && layout->has_line_metrics && !layout->lines.empty() && !text_.empty()) {
+  if (layout && layout->has_line_metrics && !layout->line_metrics.empty() && !text_.empty()) {
     uint32_t disp = layout->hit_test(content_x, content_y, &upstream);
     hit = display_to_logical_byte(disp, props);
   } else if (text_.empty()) {

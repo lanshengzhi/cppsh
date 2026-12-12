@@ -99,6 +99,50 @@ JSValue JsRuntime::Impl::js_clipboard_read(JSContext* ctx,
   return promise;
 }
 
+JSValue JsRuntime::Impl::js_selection_get_text(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+  auto* self = from_ctx(ctx);
+  std::string text = self->services.get_selected_text ? self->services.get_selected_text() : "";
+  return JS_NewStringLen(ctx, text.data(), text.size());
+}
+
+JSValue JsRuntime::Impl::js_selection_copy(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+  auto* self = from_ctx(ctx);
+  std::string text = self->services.get_selected_text ? self->services.get_selected_text() : "";
+  if (text.empty()) {
+    JSValue resolving[2];
+    JSValue p = JS_NewPromiseCapability(ctx, resolving);
+    if (!JS_IsException(p)) {
+      JSValue empty = JS_NewStringLen(ctx, "", 0);
+      JSValue r = JS_Call(ctx, resolving[0], JS_UNDEFINED, 1, &empty);
+      JS_FreeValue(ctx, r);
+      JS_FreeValue(ctx, empty);
+      JS_FreeValue(ctx, resolving[0]);
+      JS_FreeValue(ctx, resolving[1]);
+    }
+    return p;
+  }
+
+  uint64_t pid = 0;
+  JSValue promise = self->create_tracked_promise(pid);
+  if (JS_IsException(promise)) return promise;
+  self->pending_copy_texts[pid] = text;
+
+  if (self->services.clipboard_write) {
+    self->services.clipboard_write(pid, std::move(text));
+  } else {
+    self->settle_promise_internal(pid, NativeAsyncResult::resolve(NativeValue(nullptr)));
+  }
+  return promise;
+}
+
+JSValue JsRuntime::Impl::js_selection_clear(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+  auto* self = from_ctx(ctx);
+  if (self->services.clear_selection) {
+    self->services.clear_selection();
+  }
+  return JS_UNDEFINED;
+}
+
 // ---- Storage API (P3) ----
 JSValue JsRuntime::Impl::js_storage_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
   auto* self = from_ctx(ctx);
@@ -175,8 +219,16 @@ void JsRuntime::Impl::settle_promise_internal(uint64_t promise_id, const NativeA
   uint32_t rej_h = it->second.reject_handle;
   pending_promises.erase(it);
 
+  std::optional<std::string> copy_text;
+  if (auto cit = pending_copy_texts.find(promise_id); cit != pending_copy_texts.end()) {
+    copy_text = std::move(cit->second);
+    pending_copy_texts.erase(cit);
+  }
+
   if (result.ok) {
-    JSValue v = detail::native_value_to_js(ctx, result.value);
+    JSValue v = copy_text.has_value()
+                    ? JS_NewStringLen(ctx, copy_text->data(), copy_text->size())
+                    : detail::native_value_to_js(ctx, result.value);
     JSValue r = JS_Call(ctx, get_retained(res_h), JS_UNDEFINED, 1, &v);
     JS_FreeValue(ctx, r);
     JS_FreeValue(ctx, v);

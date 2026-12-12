@@ -14,6 +14,7 @@ add_executable(cppsh_tests
   test_desktop_services.cpp
   test_streaming_fetch.cpp
   test_multiline_input.cpp
+  test_text_selection.cpp
 )
 
 target_link_libraries(cppsh_tests

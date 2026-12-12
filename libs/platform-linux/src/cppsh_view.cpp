@@ -97,9 +97,13 @@ struct CppshViewData {
 
   // Text (pre-shaped GskRenderNodes OR fallback PangoLayout)
   std::shared_ptr<const cppsh::PreparedText> prepared_text;
+  std::vector<GskRenderNode*> cached_text_bg_nodes;
   std::vector<GskRenderNode*> cached_text_nodes;
   bool text_nodes_built = false;
   PangoLayout* cached_layout = nullptr;
+  bool text_selectable = false;
+  std::vector<cppsh::Bounds> selection_rects;
+  cppsh::Color selection_color = cppsh::Color::transparent();
 
   // Scroll
   cppsh::ScrollConfig scroll_config;
@@ -164,6 +168,10 @@ void init_rounded_rect(GskRoundedRect* rr,
 }
 
 void clear_cached_text(CppshViewData* d) {
+  for (GskRenderNode* node : d->cached_text_bg_nodes) {
+    gsk_render_node_unref(node);
+  }
+  d->cached_text_bg_nodes.clear();
   for (GskRenderNode* node : d->cached_text_nodes) {
     gsk_render_node_unref(node);
   }
@@ -220,7 +228,7 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
                    run.background_color.a};
         graphene_rect_t bg_rect{{run.x, run.line_y}, {run.width, run.line_height}};
         if (GskRenderNode* bg_node = gsk_color_node_new(&bg, &bg_rect)) {
-          d->cached_text_nodes.push_back(bg_node);
+          d->cached_text_bg_nodes.push_back(bg_node);
         }
       }
     }
@@ -521,6 +529,19 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     if (clip_text) {
       gtk_snapshot_push_clip(snapshot, &rect);
     }
+    for (GskRenderNode* bg_node : d->cached_text_bg_nodes) {
+      gtk_snapshot_append_node(snapshot, bg_node);
+    }
+    if (!d->selection_rects.empty() && !d->selection_color.is_transparent()) {
+      GdkRGBA sel_rgba{d->selection_color.r, d->selection_color.g, d->selection_color.b,
+                       d->selection_color.a};
+      for (const auto& sr : d->selection_rects) {
+        if (sr.width > 0.0f && sr.height > 0.0f) {
+          graphene_rect_t gr{{sr.x, sr.y}, {sr.width, sr.height}};
+          gtk_snapshot_append_color(snapshot, &sel_rgba, &gr);
+        }
+      }
+    }
     if (!d->cached_text_nodes.empty()) {
       for (GskRenderNode* node : d->cached_text_nodes) {
         gtk_snapshot_append_node(snapshot, node);
@@ -567,6 +588,9 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
       if (ist.text_layout && !ist.text_layout->content.empty()) {
         if (!d->text_nodes_built) {
           cppsh_view_build_text_nodes(self);
+        }
+        for (GskRenderNode* bg_node : d->cached_text_bg_nodes) {
+          gtk_snapshot_append_node(snapshot, bg_node);
         }
         if (!d->cached_text_nodes.empty()) {
           for (GskRenderNode* node : d->cached_text_nodes) {
@@ -1636,6 +1660,21 @@ void cppsh_view_set_text_layout(CppshView* self, std::shared_ptr<const PreparedT
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
+void cppsh_view_set_text_selectable(CppshView* self, bool selectable) {
+  if (!self || !self->data) return;
+  if (self->data->text_selectable == selectable) return;
+  self->data->text_selectable = selectable;
+  cppsh_view_sync_cursor(self);
+}
+
+void cppsh_view_set_text_selection(CppshView* self, std::vector<Bounds> rects, Color color) {
+  if (!self || !self->data) return;
+  self->data->selection_rects = std::move(rects);
+  self->data->selection_color = color;
+  // Selection highlight updates NEVER rebuild cached GskTextNodes or trigger relayout!
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
 void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config) {
   if (!self || !self->data) return;
   self->data->scroll_config = config;
@@ -1959,6 +1998,16 @@ bool cppsh_view_has_native_widget(CppshView* self) {
   return self->data->native_widget != nullptr;
 }
 
+bool cppsh_view_is_text_selectable(CppshView* self) noexcept {
+  if (!self || !self->data) return false;
+  return self->data->text_selectable;
+}
+
+bool cppsh_view_has_pointer_down_handler(CppshView* self) noexcept {
+  if (!self || !self->data) return false;
+  return self->data->event_mask.has(EventMask::kPointerDown);
+}
+
 const char* cppsh_cursor_to_gtk_name(Cursor cursor) noexcept {
   switch (cursor) {
     case Cursor::Auto:
@@ -1991,6 +2040,9 @@ const char* cppsh_view_get_effective_cursor_name(CppshView* self) noexcept {
   }
   if (const char* explicit_name = cppsh_cursor_to_gtk_name(d->style.cursor)) {
     return explicit_name;
+  }
+  if (d->text_selectable) {
+    return "text";
   }
   if (d->event_mask.has(EventMask::kPress)) {
     return "pointer";

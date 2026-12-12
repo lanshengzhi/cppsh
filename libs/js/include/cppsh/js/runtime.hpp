@@ -96,6 +96,8 @@ struct JsHostServices {
   std::function<void(uint64_t fetch_id)> cancel_fetch;
   std::function<void(uint64_t promise_id, std::string text)> clipboard_write;
   std::function<void(uint64_t promise_id)> clipboard_read;
+  std::function<std::string()> get_selected_text;
+  std::function<void()> clear_selection;
   std::function<void(uint64_t promise_id, ClipboardImage image)> clipboard_write_image;
   std::function<void(uint64_t promise_id)> clipboard_read_image;
   std::function<void(uint64_t promise_id, OpenFileDialogOptions options)> open_file_dialog;

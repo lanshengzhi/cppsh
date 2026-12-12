@@ -24,8 +24,17 @@ struct ScrollConfig {
 struct TextProps {
   int32_t number_of_lines = 0;  // 0 => unlimited
   EllipsizeMode ellipsize_mode = EllipsizeMode::Tail;
+  std::optional<bool> selectable;  // nullopt => inherit from enclosing <Selectable> (false otherwise)
+  std::optional<Color> selection_color;
 
   constexpr bool operator==(const TextProps&) const = default;
+};
+
+struct SelectableProps {
+  bool enabled = true;
+  std::optional<Color> selection_color;
+
+  constexpr bool operator==(const SelectableProps&) const = default;
 };
 
 struct InputProps {
@@ -123,6 +132,7 @@ struct PointerEvent {
   int32_t button = 0;      // 0=primary, 1=middle, 2=secondary, -1=none (move)
   uint32_t buttons = 0;    // Bitmask: 1=primary, 2=secondary, 4=middle
   int32_t pointer_id = 1;  // Stable pointer identifier (default 1 for mouse)
+  int32_t click_count = 1; // 1=single, 2=double, 3=triple click
   bool ctrl = false;
   bool shift = false;
   bool alt = false;
@@ -187,6 +197,11 @@ struct OpSetText {
 struct OpSetTextProps {
   NodeId id = kInvalidNodeId;
   TextProps props;
+};
+
+struct OpSetSelectableProps {
+  NodeId id = kInvalidNodeId;
+  SelectableProps props;
 };
 
 struct OpSetEventMask {
@@ -279,6 +294,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetStyle,
                         OpSetText,
                         OpSetTextProps,
+                        OpSetSelectableProps,
                         OpSetEventMask,
                         OpSetScrollConfig,
                         OpSetInputProps,

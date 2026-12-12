@@ -92,6 +92,10 @@ inline bool parse_tag(std::string_view tag_name, Tag& out) noexcept {
     out = Tag::Icon;
     return true;
   }
+  if (tag_name == "selectable") {
+    out = Tag::Selectable;
+    return true;
+  }
   return false;
 }
 
@@ -368,6 +372,7 @@ struct JsRuntime::Impl {
   std::unordered_map<int32_t, NodeId> pointer_captures;
 
   std::unordered_map<NodeId, TextProps> text_props;
+  std::unordered_map<NodeId, SelectableProps> selectable_props;
   std::unordered_map<NodeId, ScrollConfig> scroll_configs;
   std::unordered_map<NodeId, InputProps> input_props;
   std::unordered_map<NodeId, ImageProps> image_props;
@@ -410,6 +415,7 @@ struct JsRuntime::Impl {
   std::unordered_map<uint32_t, TimerEntry> timers;
   uint64_t next_promise_id = 1;
   std::unordered_map<uint64_t, PendingPromise> pending_promises;
+  std::unordered_map<uint64_t, std::string> pending_copy_texts;
   uint64_t next_ws_id = 1;
   std::unordered_map<uint64_t, std::unique_ptr<WebSocketState>> websockets;
 
@@ -765,6 +771,9 @@ struct JsRuntime::Impl {
   static JSValue js_clear_timer(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_clipboard_write(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_clipboard_read(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_selection_get_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_selection_copy(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_selection_clear(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_storage_get(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_storage_set(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_storage_remove(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

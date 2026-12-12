@@ -23,6 +23,7 @@ enum class ViewKind : uint8_t {
   Window = 6,
   Native = 7,
   Icon = 8,
+  Selectable = 9,
 };
 
 struct MountCreateView {
@@ -163,6 +164,17 @@ struct MountSetScrollOffset {
   Point offset;
 };
 
+struct MountSetTextSelectable {
+  NodeId id = kInvalidNodeId;
+  bool selectable = false;
+};
+
+struct MountSetTextSelection {
+  NodeId id = kInvalidNodeId;
+  std::vector<Bounds> rects;
+  Color color = Color::transparent();
+};
+
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -184,7 +196,9 @@ using MountItem = std::variant<MountCreateView,
                                MountAnimOp,
                                MountSetPointerCapture,
                                MountSetFocus,
-                               MountSetScrollOffset>;
+                               MountSetScrollOffset,
+                               MountSetTextSelectable,
+                               MountSetTextSelection>;
 
 struct MountBatch {
   uint64_t commit_id = 0;

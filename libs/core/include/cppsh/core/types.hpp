@@ -23,6 +23,7 @@ enum class Tag : uint8_t {
   Window = 6,
   Native = 7,
   Icon = 8,
+  Selectable = 9,
 };
 
 enum class ColorScheme : uint8_t {

@@ -122,6 +122,12 @@ void JsRuntime::Impl::settle_desktop_promise_internal(uint64_t promise_id,
   uint32_t rej_h = it->second.reject_handle;
   pending_promises.erase(it);
 
+  std::optional<std::string> copy_text;
+  if (auto cit = pending_copy_texts.find(promise_id); cit != pending_copy_texts.end()) {
+    copy_text = std::move(cit->second);
+    pending_copy_texts.erase(cit);
+  }
+
   auto reject_err = [&](const std::string& message) {
     JSValue err = JS_NewError(ctx);
     JS_SetPropertyStr(ctx, err, "message", JS_NewStringLen(ctx, message.data(), message.size()));
@@ -139,6 +145,8 @@ void JsRuntime::Impl::settle_desktop_promise_internal(uint64_t promise_id,
   if (const auto* vr = std::get_if<DesktopVoidResult>(&result)) {
     if (!vr->ok) {
       reject_err(vr->error);
+    } else if (copy_text.has_value()) {
+      resolve_val(JS_NewStringLen(ctx, copy_text->data(), copy_text->size()));
     } else {
       resolve_val(JS_UNDEFINED);
     }

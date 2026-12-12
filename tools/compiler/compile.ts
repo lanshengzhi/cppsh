@@ -14,6 +14,7 @@ const HOST_PRIMITIVES: Record<string, string> = {
   Icon: "icon",
   Overlay: "overlay",
   Native: "native",
+  Selectable: "selectable",
 };
 
 const DEFAULT_EXTERNALS = ["cppsh", "cppsh/desktop", "cppsh:rt", "nsh", "nsh/desktop", "nsh:rt"];

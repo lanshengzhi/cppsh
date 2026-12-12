@@ -88,6 +88,7 @@ class HeadlessEngine {
   TurnResult dispatch_ime_preedit(NodeId node_id, std::string_view preedit, uint32_t cursor_bytes);
   TurnResult dispatch_ime_commit(NodeId node_id, std::string_view text);
   TurnResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
+  MountBatch clear_selection();
 
   MountBatch resize(Size size);
   MountBatch resize_window(NodeId window_id, Size size);
@@ -193,6 +194,7 @@ class Engine {
   void dispatch_ime_preedit(NodeId node_id, std::string preedit, uint32_t cursor_bytes);
   void dispatch_ime_commit(NodeId node_id, std::string text);
   void dispatch_file_drop(NodeId node_id, FileDropEvent event);
+  void clear_selection();
   void resize(Size size);
   void resize_window(NodeId window_id, Size size);
   void set_color_scheme(ColorScheme scheme);
@@ -300,6 +302,7 @@ class Engine {
     NodeId node_id = kInvalidNodeId;
     FileDropEvent event;
   };
+  struct CmdClearSelection {};
   struct CmdResize {
     NodeId window_id = kRootNodeId;
     Size size;
@@ -369,6 +372,7 @@ class Engine {
                                CmdImeCommit,
                                CmdInputPaste,
                                CmdFileDrop,
+                               CmdClearSelection,
                                CmdResize,
                                CmdColorScheme,
                                CmdScaleFactor,

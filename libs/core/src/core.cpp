@@ -12,6 +12,8 @@ namespace cppsh {
 
 namespace {
 
+constexpr Color kDefaultSelectionColor = Color::rgba(0.231f, 0.510f, 0.965f, 0.35f);
+
 YGFlexDirection to_yg(FlexDirection d) noexcept {
   switch (d) {
     case FlexDirection::Column:
@@ -110,6 +112,8 @@ ViewKind to_view_kind(Tag tag) noexcept {
       return ViewKind::Native;
     case Tag::Icon:
       return ViewKind::Icon;
+    case Tag::Selectable:
+      return ViewKind::Selectable;
   }
   return ViewKind::View;
 }
@@ -322,6 +326,8 @@ void Core::reset() {
   pending_scroll_offsets_.clear();
   pending_focus_.reset();
   focused_node_ = kInvalidNodeId;
+  pending_selection_updates_.clear();
+  selection_ = SelectionState{};
   has_unmounted_nodes_ = false;
   has_detached_roots_ = false;
   layout_dirty_ = true;
@@ -812,6 +818,8 @@ void Core::apply_op(const Op& op) {
       node.extra_dirty = true;
     } else if (create->tag == Tag::Native) {
       ensure_extra<NativeExtra>(node);
+    } else if (create->tag == Tag::Selectable) {
+      ensure_extra<SelectableExtra>(node);
     }
     attach_yoga_node(node);
     layout_dirty_ = true;
@@ -1034,8 +1042,41 @@ void Core::apply_op(const Op& op) {
     if (!node || node->tag != Tag::Text) return;
     auto& tx = ensure_extra<TextExtra>(*node);
     if (tx.props == tp->props) return;
+    bool layout_changed = (tx.props.number_of_lines != tp->props.number_of_lines) ||
+                          (tx.props.ellipsize_mode != tp->props.ellipsize_mode);
+    bool selectable_changed = (tx.props.selectable != tp->props.selectable);
+    bool color_changed = (tx.props.selection_color != tp->props.selection_color);
     tx.props = tp->props;
-    mark_enclosing_text_dirty(node->id, /*color_only=*/false);
+    if (layout_changed) {
+      mark_enclosing_text_dirty(node->id, /*color_only=*/false);
+    } else if (selectable_changed) {
+      node->extra_dirty = true;
+      mark_dirty_node(node->id);
+    }
+    if (selectable_changed && !is_text_node_selectable(*node)) {
+      invalidate_selection_for_node(node->id);
+    } else if (color_changed && selection_.scope_root != kInvalidNodeId) {
+      recompute_selection_visuals();
+    }
+    return;
+  }
+
+  if (const auto* sp = std::get_if<OpSetSelectableProps>(&op)) {
+    Node* node = get_node(sp->id);
+    if (!node || node->tag != Tag::Selectable) return;
+    auto& sx = ensure_extra<SelectableExtra>(*node);
+    if (sx.props == sp->props) return;
+    bool enabled_changed = (sx.props.enabled != sp->props.enabled);
+    bool color_changed = (sx.props.selection_color != sp->props.selection_color);
+    sx.props = sp->props;
+    if (enabled_changed) {
+      mark_descendant_texts_extra_dirty(node->id);
+      if (!sx.props.enabled) {
+        invalidate_selection_for_node(node->id);
+      }
+    } else if (color_changed && selection_.scope_root == node->id) {
+      recompute_selection_visuals();
+    }
     return;
   }
 
@@ -1266,12 +1307,14 @@ void Core::apply_op(const Op& op) {
     }
     parent->children_dirty = true;
     mark_dirty_node(parent->id);
+    invalidate_selection_for_node(child->id);
     return;
   }
 
   if (const auto* destroy = std::get_if<OpDestroyNode>(&op)) {
     Node* node = get_node(destroy->id);
     if (!node || destroy->id == kRootNodeId) return;
+    invalidate_selection_for_node(node->id);
 
     if (node->parent != kInvalidNodeId) {
       if (Node* parent = get_node(node->parent)) {
@@ -1603,6 +1646,15 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
     }
   } else if (node.tag == Tag::Text) {
     auto& tx = ensure_extra<TextExtra>(node);
+    bool eff_selectable = is_text_node_selectable(node);
+    if ((!tx.has_emitted_selectable && eff_selectable) ||
+        (tx.has_emitted_selectable && tx.last_emitted_selectable != eff_selectable)) {
+      tx.has_emitted_selectable = true;
+      tx.last_emitted_selectable = eff_selectable;
+      batch.items.push_back(MountSetTextSelectable{node.id, eff_selectable});
+    }
+    node.extra_dirty = false;
+
     if (node.text_dirty) {
       rebuild_root_text(node);
     }
@@ -1620,6 +1672,9 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
       if (!tx.last_prepared_text || !(*tx.last_prepared_text == *prepared)) {
         tx.last_prepared_text = prepared;
         batch.items.push_back(MountSetTextLayout{node.id, std::move(prepared)});
+        if (selection_.active_visuals.contains(node.id)) {
+          recompute_selection_visuals();
+        }
       }
     } else if (node.text_color_dirty) {
       node.text_color_dirty = false;
@@ -1825,7 +1880,527 @@ MountBatch Core::commit() {
     batch.items.push_back(MountSetFocus{*pending_focus_});
     pending_focus_.reset();
   }
+
+  for (auto& sel : pending_selection_updates_) {
+    batch.items.push_back(std::move(sel));
+  }
+  pending_selection_updates_.clear();
+
   return batch;
+}
+
+bool Core::is_text_node_selectable(const Node& node) const noexcept {
+  if (node.kind != NodeKind::Element || node.tag != Tag::Text || !node.is_native_view) {
+    return false;
+  }
+  if (const auto* tx = get_extra<TextExtra>(node)) {
+    if (tx->props.selectable.has_value()) {
+      return *tx->props.selectable;
+    }
+  }
+  NodeId cur = node.parent;
+  for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
+    const Node* anc = get_node(cur);
+    if (!anc) break;
+    if (anc->tag == Tag::Selectable) {
+      const auto* sx = get_extra<SelectableExtra>(*anc);
+      return sx ? sx->props.enabled : true;
+    }
+    if (anc->tag == Tag::Overlay || anc->tag == Tag::Window) break;
+    cur = anc->parent;
+  }
+  return false;
+}
+
+bool Core::is_node_descendant_of(NodeId id, NodeId ancestor) const noexcept {
+  if (id == kInvalidNodeId || ancestor == kInvalidNodeId) return false;
+  NodeId cur = id;
+  for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
+    if (cur == ancestor) return true;
+    const Node* n = get_node(cur);
+    if (!n) break;
+    cur = n->parent;
+  }
+  return false;
+}
+
+void Core::mark_descendant_texts_extra_dirty(NodeId root_id) {
+  const Node* root = get_node(root_id);
+  if (!root) return;
+  for (NodeId cid : root->children) {
+    Node* child = get_node(cid);
+    if (!child || !child->is_native_view) continue;
+    if (child->tag == Tag::Overlay || child->tag == Tag::Window) continue;
+    if (child->tag == Tag::Text) {
+      child->extra_dirty = true;
+      mark_dirty_node(cid);
+    } else {
+      mark_descendant_texts_extra_dirty(cid);
+    }
+  }
+}
+
+NodeId Core::find_selection_scope(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  if (!node) return kInvalidNodeId;
+
+  if (node->kind == NodeKind::Element && node->tag == Tag::Text && node->is_native_view) {
+    if (const auto* tx = get_extra<TextExtra>(*node);
+        tx && tx->props.selectable.has_value() && !(*tx->props.selectable)) {
+      return kInvalidNodeId;
+    }
+  }
+
+  NodeId cur = id;
+  for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
+    const Node* anc = get_node(cur);
+    if (!anc) break;
+    if (anc->tag == Tag::Selectable) {
+      const auto* sx = get_extra<SelectableExtra>(*anc);
+      if (!sx || sx->props.enabled) {
+        return anc->id;
+      }
+      return kInvalidNodeId;
+    }
+    if (anc->tag == Tag::Overlay || anc->tag == Tag::Window) break;
+    cur = anc->parent;
+  }
+
+  if (node->kind == NodeKind::Element && node->tag == Tag::Text && node->is_native_view) {
+    if (is_text_node_selectable(*node)) {
+      return node->id;
+    }
+  }
+  return kInvalidNodeId;
+}
+
+void Core::collect_scope_text_nodes(NodeId scope_root, std::vector<NodeId>& out) const {
+  const Node* root = get_node(scope_root);
+  if (!root) return;
+  if (root->kind == NodeKind::Element && root->tag == Tag::Text && root->is_native_view) {
+    if (is_text_node_selectable(*root)) {
+      out.push_back(scope_root);
+    }
+    return;
+  }
+  for (NodeId cid : root->children) {
+    const Node* child = get_node(cid);
+    if (!child || !child->is_native_view) continue;
+    if (child->tag == Tag::Overlay || child->tag == Tag::Window) continue;
+    collect_scope_text_nodes(cid, out);
+  }
+}
+
+Color Core::effective_selection_color(NodeId text_id, NodeId scope_root) const noexcept {
+  if (const Node* tn = get_node(text_id)) {
+    if (const auto* tx = get_extra<TextExtra>(*tn); tx && tx->props.selection_color.has_value()) {
+      return *tx->props.selection_color;
+    }
+  }
+  if (const Node* sn = get_node(scope_root); sn && sn->tag == Tag::Selectable) {
+    if (const auto* sx = get_extra<SelectableExtra>(*sn);
+        sx && sx->props.selection_color.has_value()) {
+      return *sx->props.selection_color;
+    }
+  }
+  return kDefaultSelectionColor;
+}
+
+std::optional<Core::SelectionPoint> Core::hit_test_scope(NodeId scope_root,
+                                                         Point vp_pt,
+                                                         Point scroll_shift,
+                                                         bool char_box) const {
+  std::vector<NodeId> texts;
+  collect_scope_text_nodes(scope_root, texts);
+  if (texts.empty()) return std::nullopt;
+
+  struct Candidate {
+    NodeId id = kInvalidNodeId;
+    Bounds vp_bounds;
+    std::shared_ptr<const PreparedText> prepared;
+  };
+  std::vector<Candidate> cands;
+  cands.reserve(texts.size());
+  for (NodeId tid : texts) {
+    const Node* tn = get_node(tid);
+    if (!tn) continue;
+    const auto* tx = get_extra<TextExtra>(*tn);
+    if (!tx || !tx->last_prepared_text) continue;
+    auto orig = node_viewport_origin(tid);
+    if (!orig.has_value()) continue;
+    Bounds f = tn->has_last_frame ? tn->last_frame : Bounds{};
+    Bounds vb{orig->x + scroll_shift.x, orig->y + scroll_shift.y, f.width, f.height};
+    cands.push_back(Candidate{tid, vb, tx->last_prepared_text});
+  }
+  if (cands.empty()) return std::nullopt;
+
+  auto hit_cand = [&](const Candidate& c) -> SelectionPoint {
+    Points lx = vp_pt.x - c.vp_bounds.x;
+    Points ly = vp_pt.y - c.vp_bounds.y;
+    uint32_t off = char_box ? c.prepared->hit_test_char(lx, ly) : c.prepared->hit_test(lx, ly);
+    return SelectionPoint{c.id, off};
+  };
+
+  if (cands.size() == 1) {
+    return hit_cand(cands[0]);
+  }
+
+  // 1. Direct bounding-box hit
+  for (const auto& c : cands) {
+    if (vp_pt.x >= c.vp_bounds.x && vp_pt.x <= c.vp_bounds.x + c.vp_bounds.width &&
+        vp_pt.y >= c.vp_bounds.y && vp_pt.y <= c.vp_bounds.y + c.vp_bounds.height) {
+      return hit_cand(c);
+    }
+  }
+
+  // 2. Vertically aligned with one or more blocks (pick horizontally closest)
+  const Candidate* best_row = nullptr;
+  float best_dx = std::numeric_limits<float>::infinity();
+  for (const auto& c : cands) {
+    if (vp_pt.y >= c.vp_bounds.y && vp_pt.y <= c.vp_bounds.y + c.vp_bounds.height) {
+      float dx = 0.0f;
+      if (vp_pt.x < c.vp_bounds.x) dx = c.vp_bounds.x - vp_pt.x;
+      else if (vp_pt.x > c.vp_bounds.x + c.vp_bounds.width) {
+        dx = vp_pt.x - (c.vp_bounds.x + c.vp_bounds.width);
+      }
+      if (dx < best_dx) {
+        best_dx = dx;
+        best_row = &c;
+      }
+    }
+  }
+  if (best_row) {
+    return hit_cand(*best_row);
+  }
+
+  // 3. Above all blocks / below all blocks / in vertical gap
+  float min_top = cands.front().vp_bounds.y;
+  float max_bottom = cands.front().vp_bounds.y + cands.front().vp_bounds.height;
+  for (const auto& c : cands) {
+    min_top = std::min(min_top, c.vp_bounds.y);
+    max_bottom = std::max(max_bottom, c.vp_bounds.y + c.vp_bounds.height);
+  }
+  if (vp_pt.y < min_top) {
+    return SelectionPoint{cands.front().id, 0};
+  }
+  if (vp_pt.y >= max_bottom) {
+    return SelectionPoint{cands.back().id, cands.back().prepared->text_byte_len};
+  }
+
+  const Candidate* nearest = &cands.front();
+  float best_dy = std::numeric_limits<float>::infinity();
+  for (const auto& c : cands) {
+    float cy = c.vp_bounds.y + c.vp_bounds.height * 0.5f;
+    float dy = std::fabs(vp_pt.y - cy);
+    if (dy < best_dy) {
+      best_dy = dy;
+      nearest = &c;
+    }
+  }
+  return hit_cand(*nearest);
+}
+
+void Core::queue_selection_update(NodeId id, std::vector<Bounds> rects, Color color) {
+  for (auto& existing : pending_selection_updates_) {
+    if (existing.id == id) {
+      existing.rects = std::move(rects);
+      existing.color = color;
+      return;
+    }
+  }
+  pending_selection_updates_.push_back(MountSetTextSelection{id, std::move(rects), color});
+}
+
+void Core::recompute_selection_visuals() {
+  std::unordered_map<NodeId, SelectionVisual> next_visuals;
+
+  if (selection_.scope_root != kInvalidNodeId) {
+    std::vector<NodeId> texts;
+    collect_scope_text_nodes(selection_.scope_root, texts);
+
+    auto find_idx = [&](NodeId id) -> int32_t {
+      for (size_t i = 0; i < texts.size(); ++i) {
+        if (texts[i] == id) return static_cast<int32_t>(i);
+      }
+      return -1;
+    };
+
+    auto less_pt = [&](const SelectionPoint& a, const SelectionPoint& b) -> bool {
+      int32_t ia = find_idx(a.text_node);
+      int32_t ib = find_idx(b.text_node);
+      if (ia != ib) return ia < ib;
+      return a.byte_offset < b.byte_offset;
+    };
+
+    SelectionPoint lo = selection_.anchor;
+    SelectionPoint hi = selection_.focus;
+    if (selection_.granularity != SelectionGranularity::Character) {
+      // Keep original anchor word/line selected when extending in either direction
+      if (less_pt(selection_.focus, selection_.anchor)) {
+        lo = selection_.focus;
+        hi = selection_.anchor_end;
+      } else if (less_pt(selection_.anchor_end, selection_.focus)) {
+        lo = selection_.anchor;
+        hi = selection_.focus;
+      } else {
+        lo = selection_.anchor;
+        hi = selection_.anchor_end;
+      }
+    } else if (less_pt(hi, lo)) {
+      std::swap(lo, hi);
+    }
+
+    int32_t lo_idx = find_idx(lo.text_node);
+    int32_t hi_idx = find_idx(hi.text_node);
+
+    if (lo_idx >= 0 && hi_idx >= 0 && (lo_idx < hi_idx || lo.byte_offset < hi.byte_offset)) {
+      for (int32_t i = lo_idx; i <= hi_idx; ++i) {
+        NodeId tid = texts[static_cast<size_t>(i)];
+        const Node* tn = get_node(tid);
+        if (!tn) continue;
+        const auto* tx = get_extra<TextExtra>(*tn);
+        if (!tx || !tx->last_prepared_text) continue;
+        uint32_t s = (i == lo_idx) ? std::min(lo.byte_offset, tx->last_prepared_text->text_byte_len) : 0;
+        uint32_t e = (i == hi_idx) ? std::min(hi.byte_offset, tx->last_prepared_text->text_byte_len)
+                                   : tx->last_prepared_text->text_byte_len;
+        if (s < e) {
+          auto rects = tx->last_prepared_text->selection_rects(s, e);
+          if (!rects.empty()) {
+            Color c = effective_selection_color(tid, selection_.scope_root);
+            next_visuals.emplace(tid, SelectionVisual{std::move(rects), c});
+          }
+        }
+      }
+    }
+  }
+
+  // Clear previously highlighted nodes that are no longer selected
+  for (const auto& [old_id, _] : selection_.active_visuals) {
+    if (!next_visuals.contains(old_id)) {
+      if (const Node* n = get_node(old_id); n && n->mounted) {
+        queue_selection_update(old_id, {}, Color::transparent());
+      }
+    }
+  }
+
+  // Emit updates only for nodes whose rects or color changed
+  for (const auto& [nid, vis] : next_visuals) {
+    auto it = selection_.active_visuals.find(nid);
+    if (it == selection_.active_visuals.end() || !(it->second == vis)) {
+      queue_selection_update(nid, vis.rects, vis.color);
+    }
+  }
+
+  selection_.active_visuals = std::move(next_visuals);
+}
+
+void Core::invalidate_selection_for_node(NodeId id) {
+  if (selection_.scope_root == kInvalidNodeId) return;
+  if (selection_.scope_root == id || selection_.anchor.text_node == id ||
+      selection_.focus.text_node == id || selection_.active_visuals.contains(id) ||
+      is_node_descendant_of(selection_.scope_root, id)) {
+    clear_selection();
+  }
+}
+
+void Core::clear_selection() {
+  if (selection_.scope_root == kInvalidNodeId && selection_.active_visuals.empty()) {
+    selection_.dragging = false;
+    return;
+  }
+  selection_.scope_root = kInvalidNodeId;
+  selection_.anchor = SelectionPoint{};
+  selection_.anchor_end = SelectionPoint{};
+  selection_.focus = SelectionPoint{};
+  selection_.granularity = SelectionGranularity::Character;
+  selection_.dragging = false;
+  recompute_selection_visuals();
+}
+
+void Core::handle_pointer_down(NodeId hit_node, const PointerEvent& ev) {
+  if (ev.button != 0) return;
+
+  NodeId scope = find_selection_scope(hit_node);
+  if (scope == kInvalidNodeId) {
+    clear_selection();
+    return;
+  }
+
+  Point scroll_shift{};
+  Point vp_pt{ev.client_x, ev.client_y};
+  if (auto orig = node_viewport_origin(hit_node)) {
+    if (ev.client_x == 0.0f && ev.client_y == 0.0f && (ev.x != 0.0f || ev.y != 0.0f)) {
+      vp_pt = Point{orig->x + ev.x, orig->y + ev.y};
+    } else {
+      scroll_shift = Point{(ev.client_x - ev.x) - orig->x, (ev.client_y - ev.y) - orig->y};
+    }
+  }
+
+  bool is_word_or_line = (ev.click_count >= 2);
+  auto hit = hit_test_scope(scope, vp_pt, scroll_shift, /*char_box=*/is_word_or_line);
+  if (!hit.has_value()) {
+    clear_selection();
+    return;
+  }
+
+  if (ev.shift && ev.click_count <= 1 && selection_.scope_root == scope &&
+      selection_.anchor.text_node != kInvalidNodeId) {
+    selection_.focus = *hit;
+    selection_.granularity = SelectionGranularity::Character;
+    selection_.dragging = true;
+    selection_.pointer_id = ev.pointer_id;
+    selection_.scroll_shift = scroll_shift;
+    recompute_selection_visuals();
+    return;
+  }
+
+  selection_.scope_root = scope;
+  selection_.dragging = true;
+  selection_.pointer_id = ev.pointer_id;
+  selection_.scroll_shift = scroll_shift;
+
+  const Node* tn = get_node(hit->text_node);
+  const auto* tx = tn ? get_extra<TextExtra>(*tn) : nullptr;
+  if (ev.click_count >= 3 && tx && tx->last_prepared_text) {
+    TextRange lr = tx->last_prepared_text->line_range(hit->byte_offset);
+    selection_.granularity = SelectionGranularity::Line;
+    selection_.anchor = SelectionPoint{hit->text_node, lr.start};
+    selection_.anchor_end = SelectionPoint{hit->text_node, lr.end};
+    selection_.focus = selection_.anchor_end;
+  } else if (ev.click_count == 2 && tx && tx->last_prepared_text) {
+    TextRange wr = tx->last_prepared_text->word_range(hit->byte_offset);
+    selection_.granularity = SelectionGranularity::Word;
+    selection_.anchor = SelectionPoint{hit->text_node, wr.start};
+    selection_.anchor_end = SelectionPoint{hit->text_node, wr.end};
+    selection_.focus = selection_.anchor_end;
+  } else {
+    selection_.granularity = SelectionGranularity::Character;
+    selection_.anchor = *hit;
+    selection_.anchor_end = *hit;
+    selection_.focus = *hit;
+  }
+
+  recompute_selection_visuals();
+}
+
+void Core::handle_pointer_move(NodeId hit_node, const PointerEvent& ev) {
+  if (!selection_.dragging || selection_.pointer_id != ev.pointer_id ||
+      selection_.scope_root == kInvalidNodeId) {
+    return;
+  }
+
+  Point vp_pt{ev.client_x, ev.client_y};
+  if (ev.client_x == 0.0f && ev.client_y == 0.0f && (ev.x != 0.0f || ev.y != 0.0f)) {
+    if (auto orig = node_viewport_origin(hit_node)) {
+      vp_pt = Point{orig->x + ev.x + selection_.scroll_shift.x,
+                    orig->y + ev.y + selection_.scroll_shift.y};
+    }
+  }
+
+  bool char_box = (selection_.granularity != SelectionGranularity::Character);
+  auto hit = hit_test_scope(selection_.scope_root, vp_pt, selection_.scroll_shift, char_box);
+  if (!hit.has_value()) return;
+
+  if (selection_.granularity != SelectionGranularity::Character) {
+    const Node* tn = get_node(hit->text_node);
+    const auto* tx = tn ? get_extra<TextExtra>(*tn) : nullptr;
+    if (tx && tx->last_prepared_text) {
+      TextRange range = (selection_.granularity == SelectionGranularity::Line)
+                            ? tx->last_prepared_text->line_range(hit->byte_offset)
+                            : tx->last_prepared_text->word_range(hit->byte_offset);
+      std::vector<NodeId> texts;
+      collect_scope_text_nodes(selection_.scope_root, texts);
+      auto idx_of = [&](NodeId id) -> int32_t {
+        for (size_t i = 0; i < texts.size(); ++i) {
+          if (texts[i] == id) return static_cast<int32_t>(i);
+        }
+        return -1;
+      };
+      int32_t hit_i = idx_of(hit->text_node);
+      int32_t anc_i = idx_of(selection_.anchor.text_node);
+      bool before_anchor =
+          (hit_i < anc_i) || (hit_i == anc_i && range.start < selection_.anchor.byte_offset);
+      selection_.focus = SelectionPoint{hit->text_node, before_anchor ? range.start : range.end};
+    }
+  } else {
+    selection_.focus = *hit;
+  }
+
+  recompute_selection_visuals();
+}
+
+void Core::handle_pointer_up(NodeId /*hit_node*/, const PointerEvent& ev) {
+  if (selection_.dragging && selection_.pointer_id == ev.pointer_id) {
+    selection_.dragging = false;
+  }
+}
+
+bool Core::is_selecting(int32_t pointer_id) const noexcept {
+  return selection_.dragging && selection_.pointer_id == pointer_id;
+}
+
+bool Core::has_selection() const noexcept {
+  return !selection_.active_visuals.empty();
+}
+
+std::string Core::selected_text() const {
+  if (selection_.scope_root == kInvalidNodeId) return {};
+  std::vector<NodeId> texts;
+  collect_scope_text_nodes(selection_.scope_root, texts);
+
+  auto find_idx = [&](NodeId id) -> int32_t {
+    for (size_t i = 0; i < texts.size(); ++i) {
+      if (texts[i] == id) return static_cast<int32_t>(i);
+    }
+    return -1;
+  };
+
+  auto less_pt = [&](const SelectionPoint& a, const SelectionPoint& b) -> bool {
+    int32_t ia = find_idx(a.text_node);
+    int32_t ib = find_idx(b.text_node);
+    if (ia != ib) return ia < ib;
+    return a.byte_offset < b.byte_offset;
+  };
+
+  SelectionPoint lo = selection_.anchor;
+  SelectionPoint hi = selection_.focus;
+  if (selection_.granularity != SelectionGranularity::Character) {
+    if (less_pt(selection_.focus, selection_.anchor)) {
+      lo = selection_.focus;
+      hi = selection_.anchor_end;
+    } else if (less_pt(selection_.anchor_end, selection_.focus)) {
+      lo = selection_.anchor;
+      hi = selection_.focus;
+    } else {
+      lo = selection_.anchor;
+      hi = selection_.anchor_end;
+    }
+  } else if (less_pt(hi, lo)) {
+    std::swap(lo, hi);
+  }
+
+  int32_t lo_idx = find_idx(lo.text_node);
+  int32_t hi_idx = find_idx(hi.text_node);
+  if (lo_idx < 0 || hi_idx < 0 || (lo_idx == hi_idx && lo.byte_offset >= hi.byte_offset)) {
+    return {};
+  }
+
+  std::string out;
+  for (int32_t i = lo_idx; i <= hi_idx; ++i) {
+    NodeId tid = texts[static_cast<size_t>(i)];
+    const Node* tn = get_node(tid);
+    if (!tn) continue;
+    const auto* tx = get_extra<TextExtra>(*tn);
+    if (!tx || !tx->last_prepared_text) continue;
+    uint32_t s = (i == lo_idx) ? std::min(lo.byte_offset, tx->last_prepared_text->text_byte_len) : 0;
+    uint32_t e = (i == hi_idx) ? std::min(hi.byte_offset, tx->last_prepared_text->text_byte_len)
+                               : tx->last_prepared_text->text_byte_len;
+    if (i == hi_idx && s == e && hi_idx > lo_idx) continue;
+    std::string piece = tx->last_prepared_text->slice_text(s, e);
+    if (!out.empty()) out.push_back('\n');
+    out += piece;
+  }
+  return out;
 }
 
 std::optional<Bounds> Core::node_frame(NodeId id) const noexcept {
