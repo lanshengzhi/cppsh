@@ -30,6 +30,7 @@ import { Overlays } from "./components/Overlays";
 import { RightPanel } from "./components/RightPanel";
 import { Sidebar } from "./components/Sidebar";
 import { TerminalDrawer, toggleTerminalDrawer } from "./components/TerminalDrawer";
+import { TimelineMinimap } from "./components/TimelineMinimap";
 import { Titlebar } from "./components/Titlebar";
 import { buildFileAttachment } from "./hostModules";
 import { ICONS } from "./icons";
@@ -128,6 +129,7 @@ function App() {
   const isMaximized = windowMaximized;
   const activeSelection = signal<SelectionChangeEvent | null>(null);
   const timelineListRef = signal<ElementHandle | null>(null);
+  const timelineScrollRatio = signal(1);
   const findOpen = signal(false);
   const findQuery = signal("");
   const findCursor = signal(0);
@@ -340,9 +342,12 @@ function App() {
     const tid = activeThreadId();
     if (ev.viewportHeight <= 0 || ev.contentHeight <= ev.viewportHeight + 2) {
       if (tid) scrollPosByThread.set(tid, { y: 0, atBottom: true });
+      timelineScrollRatio.set(1);
       if (!stickToBottom()) stickToBottom.set(true);
       return;
     }
+    const maxScroll = Math.max(1, ev.contentHeight - ev.viewportHeight);
+    timelineScrollRatio.set(Math.max(0, Math.min(1, ev.y / maxScroll)));
     const distanceFromBottom = ev.contentHeight - (ev.y + ev.viewportHeight);
     const nearBottom = distanceFromBottom <= 48;
     if (tid) scrollPosByThread.set(tid, { y: ev.y, atBottom: nearBottom });
@@ -721,6 +726,16 @@ function App() {
                   height: 14,
                   pointerEvents: "none",
                   backgroundImage: `linear-gradient(to bottom, ${theme().bg}, transparent)`,
+                }}
+              />
+
+              {/* Interactive Right-Edge Timeline Minimap (t3code TimelineMinimap) */}
+              <TimelineMinimap
+                messages={() => activeThread()?.messages ?? []}
+                scrollRatio={timelineScrollRatio}
+                onJumpToIndex={(idx) => {
+                  stickToBottom.set(false);
+                  timelineListRef()?.scrollToIndex({ index: idx, align: "center", animated: true });
                 }}
               />
             </View>

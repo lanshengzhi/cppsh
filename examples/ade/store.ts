@@ -658,6 +658,42 @@ export type DaemonConnectionState = "connected" | "disconnected" | "reconnecting
 export const daemonConnectionState = signal<DaemonConnectionState>("connected");
 export const daemonDisconnectReason = signal<string>("");
 export const statusToast = signal<string>("");
+
+// Live working timer (ticks once per second ONLY while at least one thread is streaming)
+const streamingStartedAt = signal<Record<string, number>>({});
+const workingNowTick = signal<number>(Date.now());
+let workingTimerHandle: ReturnType<typeof setInterval> | null = null;
+
+function syncWorkingTimer(): void {
+  const hasActive = Object.keys(streamingStartedAt()).length > 0;
+  if (hasActive && workingTimerHandle === null) {
+    workingNowTick.set(Date.now());
+    workingTimerHandle = setInterval(() => {
+      workingNowTick.set(Date.now());
+    }, 1000);
+  } else if (!hasActive && workingTimerHandle !== null) {
+    clearInterval(workingTimerHandle);
+    workingTimerHandle = null;
+  }
+}
+
+export function formatElapsedCompact(totalSeconds: number): string {
+  const secs = Math.max(0, Math.floor(totalSeconds));
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  if (mins < 60) return `${mins}m ${String(rem).padStart(2, "0")}s`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${String(mins % 60).padStart(2, "0")}m`;
+}
+
+export function activeStreamingElapsed(): string {
+  const tid = activeThreadId();
+  const started = streamingStartedAt()[tid];
+  if (!started) return "";
+  const secs = Math.max(0, Math.floor((workingNowTick() - started) / 1000));
+  return formatElapsedCompact(secs);
+}
 export const simulatorStreaming = signal<boolean>(false);
 export const isStreaming = computed<boolean>(() => {
   if (transportMode() === "pike") {
@@ -1125,6 +1161,18 @@ export function updateMessage(
 
 export function setThreadStatus(threadId: string, status: Thread["status"]): void {
   const prevStatus = threads().find((t) => t.id === threadId)?.status;
+  if (status === "streaming" && prevStatus !== "streaming") {
+    streamingStartedAt.update((m) => ({ ...m, [threadId]: Date.now() }));
+    syncWorkingTimer();
+  } else if (status !== "streaming" && prevStatus === "streaming") {
+    streamingStartedAt.update((m) => {
+      if (!(threadId in m)) return m;
+      const next = { ...m };
+      delete next[threadId];
+      return next;
+    });
+    syncWorkingTimer();
+  }
   threads.update((prev) =>
     prev.map((t) =>
       t.id === threadId

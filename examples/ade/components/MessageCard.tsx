@@ -4,6 +4,7 @@ import { CodeBlock, MarkdownView } from "./MarkdownView";
 import { ICONS } from "../icons";
 import { switchPikeBranch } from "../pike/controller";
 import {
+  activeStreamingElapsed,
   activeThread,
   composerText,
   openFilePreview,
@@ -254,6 +255,72 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
               {props.tool.stderr}
             </Text>
           </If>
+        </View>
+      </If>
+    </View>
+  );
+}
+
+/**
+ * t3code-style WorkLog group: collapses >= 3 completed tool calls behind a
+ * single scannable summary row ("Completed 4 steps · 840ms"), while staying
+ * expanded whenever any tool is actively running or awaiting approval.
+ */
+function ToolCallsGroup(props: { tools: () => ToolCallItem[] }) {
+  const groupOpen = signal(false);
+  const hasActive = () =>
+    props.tools().some((tc) => tc.status === "running" || tc.status === "awaiting_approval");
+  const shouldGroup = () => props.tools().length >= 3 && !hasActive();
+  const totalMs = () =>
+    props.tools().reduce((acc, tc) => acc + (typeof tc.durationMs === "number" ? tc.durationMs : 0), 0);
+  const errorCount = () => props.tools().filter((tc) => tc.status === "error").length;
+
+  return (
+    <View style={{ gap: 2 }}>
+      <If when={shouldGroup()}>
+        <View
+          onPress={() => groupOpen.update((v) => !v)}
+          hoverStyle={{ backgroundColor: theme().bgHover }}
+          activeStyle={{ backgroundColor: theme().bgPressed }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 6,
+            paddingVertical: 4,
+            borderRadius: 6,
+            cursor: "pointer",
+            transition: "background-color 110ms ease-out",
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+            <Icon
+              svg={groupOpen() ? ICONS.chevronDown : ICONS.chevronRight}
+              size={11}
+              color={theme().textTertiary}
+            />
+            <Icon
+              svg={errorCount() > 0 ? ICONS.alert : ICONS.check}
+              size={12}
+              color={errorCount() > 0 ? theme().danger : theme().success}
+            />
+            <Text style={{ fontSize: 12, fontWeight: 500, color: theme().textSecondary }}>
+              Completed {props.tools().length} steps
+              {errorCount() > 0 ? ` (${errorCount()} error${errorCount() > 1 ? "s" : ""})` : ""}
+            </Text>
+          </View>
+          <Text style={{ fontSize: 10.5, fontVariant: "tabular-nums", color: theme().textTertiary }}>
+            {totalMs() >= 1000 ? `${(totalMs() / 1000).toFixed(1)}s` : `${totalMs()}ms`}
+          </Text>
+        </View>
+      </If>
+
+      <If when={!shouldGroup() || groupOpen()}>
+        <View style={shouldGroup() ? { marginLeft: 14, gap: 2 } : { gap: 2 }}>
+          <Each of={props.tools()} key={(tc) => tc.id}>
+            {(tc) => <ToolCallRow tool={tc()} />}
+          </Each>
         </View>
       </If>
     </View>
@@ -654,13 +721,9 @@ export function MessageCard(props: { message: () => ChatMessage }) {
         <ThinkingBlock reasoning={m().reasoning ?? ""} streaming={m().reasoningStreaming} />
       </If>
 
-      {/* Inline WorkLog: Tool Calls */}
+      {/* Inline WorkLog: Tool Calls (auto-grouped when >= 3 completed steps) */}
       <If when={(m().toolCalls?.length ?? 0) > 0}>
-        <View style={{ gap: 2 }}>
-          <Each of={m().toolCalls ?? []} key={(tc) => tc.id}>
-            {(tc) => <ToolCallRow tool={tc()} />}
-          </Each>
-        </View>
+        <ToolCallsGroup tools={() => m().toolCalls ?? []} />
       </If>
 
       {/* Cardless Streaming Markdown Prose */}
@@ -824,8 +887,15 @@ export function MessageCard(props: { message: () => ChatMessage }) {
           {m().timestamp}
         </Text>
         <If when={Boolean(m().streaming)}>
-          <Text style={{ fontSize: 10.5, fontStyle: "italic", color: theme().accentText }}>
-            working…
+          <Text
+            style={{
+              fontSize: 10.5,
+              fontStyle: "italic",
+              fontVariant: "tabular-nums",
+              color: theme().accentText,
+            }}
+          >
+            {activeStreamingElapsed() ? `Working · ${activeStreamingElapsed()}` : "Working…"}
           </Text>
         </If>
         <If when={Boolean(m().aborted)}>
