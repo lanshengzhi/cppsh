@@ -275,10 +275,10 @@ export function TerminalDrawer() {
       cwd: t?.cwd ?? currentCwd(),
       fontFamily: "JetBrains Mono, monospace",
       fontSize: 12,
-      bg: isDark ? "#0d1017" : "#f8fafc",
-      fg: isDark ? "#e2e8f0" : "#0f172a",
-      cursor: th.accent,
-      selectionBg: isDark ? "#334155" : "#bfdbfe",
+      bg: isDark ? "#09090b" : "#fafafa",
+      fg: isDark ? "#f4f4f5" : "#18181b",
+      cursor: isDark ? "#b4cbff" : "#26384e",
+      selectionBg: isDark ? "#273552" : "#cbdcf2",
       ansi: isDark ? DARK_ANSI : LIGHT_ANSI,
       restartNonce: t?.restartNonce ?? 0,
       clearNonce: t?.clearNonce ?? 0,
@@ -310,7 +310,7 @@ export function TerminalDrawer() {
         style={{
           height: terminalHeight(),
           flexDirection: "column",
-          backgroundColor: theme().mode === "dark" ? "#0d1017" : "#f8fafc",
+          backgroundColor: theme().bg,
           overflow: "hidden",
         }}
       >

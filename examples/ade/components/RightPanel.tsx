@@ -186,27 +186,38 @@ function DiffFileHeaderRow(props: {
   return (
     <View
       onPress={props.onToggle}
-      hoverStyle={{ backgroundColor: theme().bgHover }}
+      hoverStyle={{ backgroundColor: theme().bgCardAlt }}
       activeStyle={{ backgroundColor: theme().bgPressed }}
       style={{
         flexDirection: "row",
         alignItems: "center",
         gap: 6,
-        paddingHorizontal: 8,
+        paddingHorizontal: 10,
         paddingVertical: 6,
-        marginTop: 6,
-        backgroundColor: theme().bgCardAlt,
+        marginTop: 4,
+        backgroundColor: theme().bgCard,
         borderTopWidth: 1,
         borderBottomWidth: 1,
         borderTopColor: theme().borderSubtle,
         borderBottomColor: theme().borderSubtle,
         cursor: "pointer",
+        transition: "background-color 110ms ease-out",
       }}
     >
-      <Text style={{ fontSize: 10, color: theme().textMuted, width: 10 }}>
-        {props.collapsed() ? "▸" : "▾"}
-      </Text>
-      <Text style={{ width: 14, fontSize: 10, fontWeight: "bold", color: statusBadgeColor(badge()) }}>
+      <Icon
+        svg={props.collapsed() ? ICONS.chevronRight : ICONS.chevronDown}
+        size={11}
+        color={theme().textMuted}
+      />
+      <Text
+        style={{
+          width: 14,
+          fontSize: 10,
+          fontWeight: 700,
+          fontFamily: "monospace",
+          color: statusBadgeColor(badge()),
+        }}
+      >
         {badge()}
       </Text>
       <Text
@@ -216,14 +227,18 @@ function DiffFileHeaderRow(props: {
       >
         {f().status === "renamed" ? `${f().oldPath} → ${f().newPath}` : f().path}
       </Text>
-      <Text style={{ fontSize: 10, fontWeight: "bold", fontVariant: "tabular-nums", color: theme().success }}>+{f().additions}</Text>
-      <Text style={{ fontSize: 10, fontWeight: "bold", fontVariant: "tabular-nums", color: theme().danger }}>-{f().deletions}</Text>
+      <Text style={{ fontSize: 10.5, fontWeight: 600, fontVariant: "tabular-nums", color: theme().success }}>
+        +{f().additions}
+      </Text>
+      <Text style={{ fontSize: 10.5, fontWeight: 600, fontVariant: "tabular-nums", color: theme().danger }}>
+        -{f().deletions}
+      </Text>
       <If when={f().path !== "/dev/null" && f().status !== "deleted"}>
         <IconButton
           svg={ICONS.file}
           size="xs"
           variant="ghost"
-          color={theme().accentText}
+          tooltip="Open in Preview"
           onPress={() => previewFile(f().path)}
         />
         <Button
@@ -356,10 +371,10 @@ function PanelTabButton(props: { tab: RightPanelTab; label: string }) {
     <View
       onPress={() => openRightPanel(props.tab)}
       hoverStyle={{
-        backgroundColor: active() ? theme().accentSoftHover : theme().bgHover,
+        backgroundColor: active() ? theme().bgCard : theme().bgHover,
       }}
       activeStyle={{
-        backgroundColor: active() ? theme().bgActiveHover : theme().bgPressed,
+        backgroundColor: active() ? theme().bgCard : theme().bgPressed,
       }}
       focusVisibleStyle={{
         outlineWidth: 2,
@@ -369,17 +384,23 @@ function PanelTabButton(props: { tab: RightPanelTab; label: string }) {
       style={{
         flex: 1,
         alignItems: "center",
-        paddingVertical: 6,
-        borderRadius: 6,
-        backgroundColor: active() ? theme().accentSoft : "transparent",
-        borderWidth: 1,
-        borderColor: active() ? theme().accent : "transparent",
-        transition: "background-color 120ms ease-out, border-color 120ms ease-out",
+        paddingVertical: 5,
+        borderRadius: 7,
+        backgroundColor: active() ? theme().bgCard : "transparent",
+        borderWidth: active() ? 1 : 0,
+        borderColor: theme().border,
+        transition: "background-color 110ms ease-out, border-color 110ms ease-out",
         focusable: true,
         cursor: "pointer",
       }}
     >
-      <Text style={{ fontSize: 11, fontWeight: active() ? 600 : 400, color: active() ? theme().accentText : theme().textSecondary }}>
+      <Text
+        style={{
+          fontSize: 11.5,
+          fontWeight: active() ? 600 : 500,
+          color: active() ? theme().text : theme().textMuted,
+        }}
+      >
         {props.label}
       </Text>
     </View>
@@ -739,12 +760,12 @@ function GitDiffTab() {
                     {f().path}
                   </Text>
                   <If when={f().additions !== undefined}>
-                    <Text style={{ fontSize: 10, fontWeight: "bold", color: theme().success }}>
+                    <Text style={{ fontSize: 10.5, fontWeight: 600, fontVariant: "tabular-nums", color: theme().success }}>
                       +{f().additions ?? 0}
                     </Text>
                   </If>
                   <If when={f().deletions !== undefined}>
-                    <Text style={{ fontSize: 10, fontWeight: "bold", color: theme().danger }}>
+                    <Text style={{ fontSize: 10.5, fontWeight: 600, fontVariant: "tabular-nums", color: theme().danger }}>
                       -{f().deletions ?? 0}
                     </Text>
                   </If>
@@ -752,7 +773,7 @@ function GitDiffTab() {
                     svg={ICONS.file}
                     size="xs"
                     variant="ghost"
-                    color={theme().accentText}
+                    tooltip="Open in Preview"
                     onPress={() => {
                       const dir = cwd();
                       if (dir) void openFilePreview(dir, f().path);
@@ -1181,20 +1202,28 @@ export function RightPanel() {
         flexDirection: "column",
       }}
     >
-      {/* Tabs Header */}
+      {/* Segmented Pill Tabs Header (t3code style) */}
       <View
         style={{
-          flexDirection: "row",
-          gap: 4,
           paddingHorizontal: 8,
           paddingVertical: 7,
           borderBottomWidth: 1,
           borderBottomColor: theme().borderSubtle,
         }}
       >
-        <PanelTabButton tab="diff" label="Git Diff" />
-        <PanelTabButton tab="preview" label="File Preview" />
-        <PanelTabButton tab="details" label="Details" />
+        <View
+          style={{
+            flexDirection: "row",
+            gap: 2,
+            padding: 3,
+            borderRadius: 9,
+            backgroundColor: theme().bgCode,
+          }}
+        >
+          <PanelTabButton tab="diff" label="Changes" />
+          <PanelTabButton tab="preview" label="Preview" />
+          <PanelTabButton tab="details" label="Details" />
+        </View>
       </View>
 
       {/* Active Tab Body */}
@@ -1222,12 +1251,12 @@ export function RightPanel() {
         }}
       >
         <View style={{ flex: 1, gap: 1 }}>
-          <Text numberOfLines={1} style={{ fontSize: 10, fontWeight: 600, color: theme().accentText }}>
+          <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: 500, fontVariant: "tabular-nums", color: theme().textSecondary }}>
             {tel()
               ? `ctx ${fmtTokens(tel()?.usedTokens)}/${fmtTokens(tel()?.maxTokens)}${pct() !== null ? ` (${pct()}%)` : ""}`
               : "ctx —"}
           </Text>
-          <Text numberOfLines={1} style={{ fontSize: 10, color: theme().success }}>
+          <Text numberOfLines={1} style={{ fontSize: 10, fontVariant: "tabular-nums", color: theme().textMuted }}>
             {tel()?.hasKnownCost ? `$${(tel()?.totalCostUsd ?? 0).toFixed(4)} session` : "cost unknown"}
           </Text>
         </View>
