@@ -39,18 +39,6 @@ export interface ToolCallItem {
   startedAt?: number;
 }
 
-export interface TodoListItem {
-  id?: string;
-  text: string;
-  status: "pending" | "in_progress" | "completed";
-}
-
-export interface ProposedPlanView {
-  title?: string;
-  markdown: string;
-  streaming: boolean;
-}
-
 export interface UserBashView {
   command: string;
   stdout: string;
@@ -91,15 +79,12 @@ export interface ChatMessage {
   timestamp: string;
   content: string;
   turnId?: string;
-  kind?: "text" | "user_bash" | "status" | "plan";
+  kind?: "text" | "user_bash" | "status";
   reasoning?: string;
   reasoningStreaming?: boolean;
   userBash?: UserBashView;
   statusKind?: "compaction" | "recovery" | "info" | "error";
   statusDetail?: string;
-  todoList?: TodoListItem[];
-  todoExplanation?: string;
-  proposedPlan?: ProposedPlanView;
   telemetry?: MessageTelemetry;
   codeBlock?: {
     language: string;
@@ -193,7 +178,6 @@ export interface Thread {
   pikeSessionId?: string;
   pikeSessionLocator?: string;
   thinkingLevel?: ThinkingLevel;
-  planMode?: boolean;
   executionPolicy?: ExecutionPolicyPreset;
   deliveryMode?: "follow_up" | "steer";
   queuedPrompts?: PikeQueuedPromptWire[];

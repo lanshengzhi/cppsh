@@ -7,13 +7,11 @@ import type {
   PikeInteractionCancelledEventFrame,
   PikeInteractionWire,
   PikeMcpServerSnapshotWire,
-  PikeProposedPlanWire,
   PikeQueuedPromptWire,
   PikeReadModelPatchWire,
   PikeReadModelSnapshotWire,
   PikeRecoveryWire,
   PikeStreamingToolCallWire,
-  PikeTodoListWire,
   PikeTurnTelemetryWire,
 } from "./protocol";
 
@@ -37,7 +35,6 @@ export interface ReadModelState {
   followUpMode: string;
   autoCompactionEnabled: boolean;
   autoRetryEnabled: boolean;
-  planMode: boolean;
   persisted: boolean;
   status: "idle" | "running" | "closed";
   activeCursor: string;
@@ -72,8 +69,6 @@ export interface ReadModelState {
   billedCostByTurn: Record<string, number>;
   /** Cumulative session cost (USD) across tracked turns. */
   totalCostUsd: number;
-  todoList: PikeTodoListWire | null;
-  proposedPlan: PikeProposedPlanWire | null;
   turnSettled: boolean;
   compaction?: {
     status: "running" | "completed" | "noop" | "failed";
@@ -125,7 +120,6 @@ export function createInitialReadModel(): ReadModelState {
     followUpMode: "one_at_a_time",
     autoCompactionEnabled: true,
     autoRetryEnabled: true,
-    planMode: false,
     persisted: false,
     status: "idle",
     activeCursor: "",
@@ -153,8 +147,6 @@ export function createInitialReadModel(): ReadModelState {
     mcpServers: [],
     billedCostByTurn: {},
     totalCostUsd: 0,
-    todoList: null,
-    proposedPlan: null,
     turnSettled: true,
   };
 }
@@ -195,7 +187,6 @@ export function applySnapshot(
     followUpMode: snapshot.follow_up_mode,
     autoCompactionEnabled: snapshot.auto_compaction_enabled,
     autoRetryEnabled: snapshot.auto_retry_enabled,
-    planMode: snapshot.plan_mode ?? false,
     persisted: snapshot.persisted,
     status: snapshot.status,
     activeCursor: snapshot.active_cursor,
@@ -228,8 +219,6 @@ export function applySnapshot(
     turnTelemetry: snapshot.turn_telemetry,
     billedCostByTurn,
     totalCostUsd: sumBilledCosts(billedCostByTurn),
-    todoList: snapshot.todo_list ?? null,
-    proposedPlan: snapshot.proposed_plan ?? null,
     turnSettled: snapshot.turn_settled,
   };
 }
@@ -518,37 +507,6 @@ export function applyPatch(
     case "session_closed":
       return { ...base, status: "closed", turnSettled: true, pendingInteractions: [], recovery: {} };
 
-    case "plan_mode_changed":
-      return { ...base, planMode: patch.plan_mode };
-
-    case "todo_list_updated":
-      return {
-        ...base,
-        todoList: { explanation: patch.explanation, items: [...patch.items] },
-      };
-
-    case "proposed_plan_delta":
-      return {
-        ...base,
-        proposedPlan: {
-          plan_id: patch.plan_id,
-          title: patch.title,
-          plan_markdown: patch.plan_markdown,
-          streaming: true,
-        },
-      };
-
-    case "proposed_plan_committed":
-      return {
-        ...base,
-        proposedPlan: {
-          plan_id: patch.plan_id,
-          title: patch.title,
-          plan_markdown: patch.plan_markdown,
-          streaming: false,
-        },
-      };
-
     case "compaction_started":
       return {
         ...base,
@@ -595,9 +553,6 @@ export function applyPatch(
         ...(patch.provider !== undefined ? { provider: patch.provider } : {}),
         ...(patch.model !== undefined ? { model: patch.model } : {}),
         ...(patch.thinking_level !== undefined ? { thinkingLevel: patch.thinking_level } : {}),
-        ...(patch.plan_mode !== undefined ? { planMode: patch.plan_mode } : {}),
-        ...(patch.todo_list !== undefined ? { todoList: patch.todo_list } : {}),
-        ...(patch.proposed_plan !== undefined ? { proposedPlan: patch.proposed_plan } : {}),
         streamingText: "",
         streamingReasoning: "",
         streamingToolCalls: [],

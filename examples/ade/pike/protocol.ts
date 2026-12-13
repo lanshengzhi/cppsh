@@ -39,13 +39,11 @@ export type PikePolicyDisposition = "allow" | "ask" | "deny";
 
 export interface PikeToolPolicyRuleWire {
   disposition?: PikePolicyDisposition;
-  allow_in_plan_mode?: boolean;
 }
 
 export interface PikeMcpServerPolicyRuleWire {
   read_only?: PikePolicyDisposition;
   mutating?: PikePolicyDisposition;
-  allow_in_plan_mode?: boolean;
   tool_rules?: Record<string, PikePolicyDisposition | PikeToolPolicyRuleWire>;
 }
 
@@ -94,7 +92,6 @@ export interface PikeSessionSpecWire {
   cache_retention?: "short" | "long";
   prompt_cache_scope?: "prefix" | "session";
   codemode?: "on" | "off" | "only";
-  plan_mode?: boolean;
   background_tasks?: boolean;
   offline?: boolean;
   execution_policy?: PikeExecutionPolicySpecWire;
@@ -186,24 +183,6 @@ export interface PikeMcpServerSnapshotWire {
   summary?: string;
   error_message?: string;
   authorization_url?: string;
-}
-
-export interface PikeTodoListItemWire {
-  id?: string;
-  text: string;
-  status: "pending" | "in_progress" | "completed";
-}
-
-export interface PikeTodoListWire {
-  explanation?: string;
-  items: PikeTodoListItemWire[];
-}
-
-export interface PikeProposedPlanWire {
-  plan_id: string;
-  title?: string;
-  plan_markdown: string;
-  streaming: boolean;
 }
 
 export interface PikeStructuredQuestionOptionWire {
@@ -330,7 +309,6 @@ export interface PikeReadModelSnapshotWire {
   follow_up_mode: string;
   auto_compaction_enabled: boolean;
   auto_retry_enabled: boolean;
-  plan_mode?: boolean;
   persisted: boolean;
   status: "idle" | "running" | "closed";
   active_cursor: string;
@@ -365,8 +343,6 @@ export interface PikeReadModelSnapshotWire {
   last_mcp_status?: string;
   context_occupancy?: PikeContextOccupancyWire;
   turn_telemetry?: PikeTurnTelemetryWire;
-  todo_list?: PikeTodoListWire | null;
-  proposed_plan?: PikeProposedPlanWire | null;
   turn_settled: boolean;
   quiescent?: boolean;
 }
@@ -463,23 +439,6 @@ export type PikeReadModelPatchWire =
       thinking_level: string;
     }
   | { kind: "session_closed" }
-  | { kind: "plan_mode_changed"; plan_mode: boolean }
-  | { kind: "todo_list_updated"; explanation?: string; items: PikeTodoListItemWire[] }
-  | {
-      kind: "proposed_plan_delta";
-      plan_id: string;
-      title?: string;
-      markdown_delta: string;
-      plan_markdown: string;
-      streaming: true;
-    }
-  | {
-      kind: "proposed_plan_committed";
-      plan_id: string;
-      title?: string;
-      plan_markdown: string;
-      streaming: false;
-    }
   | {
       kind: "compaction_started";
       reason: string;
@@ -519,9 +478,6 @@ export type PikeReadModelPatchWire =
       provider?: string;
       model?: string;
       thinking_level?: string;
-      plan_mode?: boolean;
-      todo_list?: PikeTodoListWire | null;
-      proposed_plan?: PikeProposedPlanWire | null;
       compaction_count?: number;
     }
   | { kind: "user_bash_started"; request_id?: string; command: string }

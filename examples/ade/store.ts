@@ -1059,7 +1059,6 @@ export function createNewThread(
     baseBranch: opts.baseBranch,
     settled: false,
     thinkingLevel: activeThread()?.thinkingLevel ?? "high",
-    planMode: activeThread()?.planMode ?? false,
     executionPolicy: activeThread()?.executionPolicy ?? "approval_required",
     deliveryMode: activeThread()?.deliveryMode ?? "follow_up",
     messages:

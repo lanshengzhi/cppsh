@@ -72,7 +72,7 @@ function makeMockHost() {
       return JSON.stringify({
         pike_version: "0.1.0",
         protocol_version: 1,
-        capabilities: ["host_protocol_v1", "plan_mode", "structured_questions"],
+        capabilities: ["host_protocol_v1"],
         default_model: "mock/mock",
         models: [
           {
@@ -136,7 +136,6 @@ function baseSnapshot(sessionId: string): PikeReadModelSnapshotWire {
     follow_up_mode: "one_at_a_time",
     auto_compaction_enabled: true,
     auto_retry_enabled: true,
-    plan_mode: false,
     persisted: true,
     status: "idle",
     active_cursor: "",
@@ -163,8 +162,6 @@ function baseSnapshot(sessionId: string): PikeReadModelSnapshotWire {
     prompt_runs: 0,
     interrupt_requested: false,
     last_outcome: "",
-    todo_list: null,
-    proposed_plan: null,
     turn_settled: true,
   };
 }
@@ -458,11 +455,9 @@ export function runAllPikeTests(readFixture: (name: string) => string | null): s
     "03_steering_interrupt_and_resume.jsonl",
     "04_mcp_auth_refresh.jsonl",
     "07_daemon_workspace_snapshot_undecided_and_trusted.jsonl",
-    "08_plan_mode_and_read_only_ceiling.jsonl",
-    "09_planning_tools_and_structured_questions.jsonl",
-    "10_branch_rollback_and_restart_durability.jsonl",
-    "11_concurrent_fork_and_context_handoff.jsonl",
-    "12_compaction_and_full_history_hydration.jsonl",
+    "08_branch_rollback_and_restart_durability.jsonl",
+    "09_concurrent_fork_and_context_handoff.jsonl",
+    "10_compaction_and_full_history_hydration.jsonl",
   ];
   for (const name of fixtures) {
     const content = readFixture(name);

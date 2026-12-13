@@ -22,7 +22,6 @@ import {
   resumePikeRun,
   setPikeDeliveryMode,
   setPikeExecutionPolicy,
-  setPikePlanMode,
   setPikeThinkingLevel,
   switchPikeModel,
 } from "../pike/controller";
@@ -900,15 +899,6 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
                   modelPickerOpen.set(false);
                   thinkingPickerOpen.set(false);
                 }}
-              />
-
-              <Button
-                variant={activeThread()?.planMode ? "soft" : "ghost"}
-                size="sm"
-                pill={true}
-                tooltip="Toggle Plan Mode"
-                label={activeThread()?.planMode ? "Plan ON" : "Plan"}
-                onPress={() => void setPikePlanMode(!(activeThread()?.planMode ?? false))}
               />
             </If>
 

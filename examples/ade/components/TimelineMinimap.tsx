@@ -13,7 +13,7 @@ const MAX_TICKS = 24;
 
 function summarizeMessage(m: ChatMessage, idx: number): string {
   const role = m.role === "user" ? "You" : m.author || "Assistant";
-  const raw = (m.content || m.proposedPlan?.title || m.userBash?.command || "")
+  const raw = (m.content || m.userBash?.command || "")
     .replace(/\s+/g, " ")
     .trim();
   const snippet = raw.length > 72 ? `${raw.slice(0, 72)}…` : raw || "(attachment / tool step)";

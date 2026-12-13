@@ -704,7 +704,7 @@ std::string sse_finish(const std::string& reason, int prompt_tokens, int complet
 
 }  // namespace
 
-TEST_CASE("cppsh-ade UI controller end-to-end against real Pike (approval, ask_user, plan, queue/steer/stop/resume)") {
+TEST_CASE("cppsh-ade UI controller end-to-end against real Pike (approval, queue/steer/stop/resume)") {
   const std::string pike_bin = find_pike_binary();
   const std::string bun_bin = find_bun_binary();
   const fs::path repo_root = find_cppsh_repo_root();
@@ -719,38 +719,24 @@ TEST_CASE("cppsh-ade UI controller end-to-end against real Pike (approval, ask_u
   fs::create_directories(ws);
   fs::create_directories(sse_dir);
 
-  // Turn 0: reasoning + update_todo + propose_plan + bash (requires approval).
+  // Turn 0: reasoning + bash (requires approval).
   {
-    const std::string todo_args =
-        R"({"explanation":"M1 plan","items":[{"id":"1","text":"Draft plan","status":"completed"},{"id":"2","text":"Run bash","status":"in_progress"}]})";
-    const std::string plan_args =
-        R"({"title":"M1 Plan","plan_markdown":"# M1 Plan\n- Approve\n- Verify\n"})";
     const std::string bash_args = R"({"command":"printf 'approved-tail-ok'"})";
     std::ofstream(sse_dir / "turn-0.sse")
-        << sse_text_delta("", "Planning the work...")
-        << sse_tool_delta(0, "c_todo", "update_todo", todo_args)
-        << sse_tool_delta(1, "c_plan", "propose_plan", plan_args)
-        << sse_tool_delta(2, "c_bash", "bash", bash_args)
+        << sse_text_delta("", "Checking workspace...")
+        << sse_tool_delta(0, "c_bash", "bash", bash_args)
         << sse_finish("tool_calls", 120, 40);
   }
-  // Turn 1: ask_user structured question.
-  {
-    const std::string ask_args =
-        R"({"questions":[{"id":"q_mode","header":"Mode","question":"Pick mode","options":[{"label":"Fast","description":"Fast","value":"fast"},{"label":"Safe","description":"Safe","value":"safe"}],"allow_custom_answer":false,"required":true}]})";
-    std::ofstream(sse_dir / "turn-1.sse")
-        << sse_tool_delta(0, "c_ask", "ask_user", ask_args)
-        << sse_finish("tool_calls", 150, 20);
-  }
-  // Turn 2: final text for first prompt.
-  std::ofstream(sse_dir / "turn-2.sse")
+  // Turn 1: final text for first prompt.
+  std::ofstream(sse_dir / "turn-1.sse")
       << sse_text_delta("All tasks completed successfully.")
       << sse_finish("stop", 200, 30);
-  // Turn 3: slow bash (auto-approved by session grant) for queue/steer/stop.
-  std::ofstream(sse_dir / "turn-3.sse")
+  // Turn 2: slow bash (auto-approved by session grant) for queue/steer/stop.
+  std::ofstream(sse_dir / "turn-2.sse")
       << sse_tool_delta(0, "c_slow", "bash", R"({"command":"sleep 1.5 && printf 'slow-ok'"})")
       << sse_finish("tool_calls", 220, 25);
-  // Turn 4: resumed turn.
-  std::ofstream(sse_dir / "turn-4.sse")
+  // Turn 3: resumed turn.
+  std::ofstream(sse_dir / "turn-3.sse")
       << sse_text_delta("Resumed after interrupt.")
       << sse_finish("stop", 240, 20);
 
@@ -820,9 +806,8 @@ TEST_CASE("cppsh-ade UI controller end-to-end against real Pike (approval, ask_u
       CHECK(latest_text.find("attached:true:approval_required") != std::string::npos);
       CHECK(latest_text.find("controls:mock/mock:low:approval_required") != std::string::npos);
       CHECK(latest_text.find("approval:tool_approval:bash") != std::string::npos);
-      CHECK(latest_text.find("mid:reasoning=true:plan=true") != std::string::npos);
-      CHECK(latest_text.find("question:structured_question") != std::string::npos);
-      CHECK(latest_text.find("turn1:text=true:bash=done:true:todo=true:telemetry=true") !=
+      CHECK(latest_text.find("mid:reasoning=true") != std::string::npos);
+      CHECK(latest_text.find("turn1:text=true:bash=done:true:telemetry=true") !=
             std::string::npos);
       CHECK(latest_text.find("queue:follow_up:queued follow-up") != std::string::npos);
       CHECK(latest_text.find("stopped:aborted:canResume=true") != std::string::npos);

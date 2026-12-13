@@ -422,7 +422,6 @@ export async function ensurePikeSession(thread: Thread): Promise<PikeSessionChan
       sessionLocator: thread.pikeSessionLocator,
       model: modelId,
       thinking: thread.thinkingLevel ?? "high",
-      planMode: thread.planMode ?? false,
       executionPolicy: { preset: thread.executionPolicy ?? "approval_required" },
       historyProjection: "active_window",
     });
@@ -721,21 +720,6 @@ export async function setPikeExecutionPolicy(preset: ExecutionPolicyPreset): Pro
     pushLog("pike", `Execution policy: ${preset}`);
   } catch (err) {
     showToast(`Policy update failed: ${err instanceof Error ? err.message : String(err)}`);
-  }
-}
-
-export async function setPikePlanMode(planMode: boolean): Promise<void> {
-  const thread = activeThread();
-  if (!thread) return;
-  updateThread(thread.id, (t) => ({ ...t, planMode }));
-  if (transportMode() !== "pike") return;
-  const ch = await ensurePikeSession(thread);
-  if (!ch) return;
-  try {
-    await ch.setPlanMode(planMode);
-    showToast(planMode ? "Plan Mode ON (read-only ceiling)" : "Plan Mode OFF");
-  } catch (err) {
-    showToast(`Plan mode failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 

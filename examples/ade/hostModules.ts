@@ -155,21 +155,6 @@ export async function exportThreadTranscript(thread: Thread): Promise<string | n
       lines.push(m.content, "");
     }
 
-    if (m.kind === "plan") {
-      if (m.todoExplanation) lines.push(m.todoExplanation, "");
-      if ((m.todoList?.length ?? 0) > 0) {
-        for (const item of m.todoList ?? []) {
-          const mark = item.status === "completed" ? "x" : " ";
-          const suffix = item.status === "in_progress" ? " _(in progress)_" : "";
-          lines.push(`- [${mark}] ${item.text}${suffix}`);
-        }
-        lines.push("");
-      }
-      if (m.proposedPlan?.markdown) {
-        lines.push(`### ${m.proposedPlan.title || "Proposed Plan"}`, "", m.proposedPlan.markdown, "");
-      }
-    }
-
     for (const tc of m.toolCalls ?? []) {
       const dur = tc.durationMs > 0 ? ` · ${tc.durationMs} ms` : "";
       lines.push(`<details><summary>Tool: <code>${tc.name}</code> (${tc.status}${dur})</summary>`, "");

@@ -249,26 +249,6 @@ export function projectReadModelToMessages(state: ReadModelState): ChatMessage[]
     });
   }
 
-  if (state.todoList || state.proposedPlan) {
-    out.push({
-      id: `plan-${state.proposedPlan?.plan_id ?? "todo"}`,
-      role: "system",
-      author: state.proposedPlan?.streaming ? "Proposed Plan (streaming)" : "Plan & Tasks",
-      timestamp: nowTimeLabel(),
-      content: "",
-      kind: "plan",
-      todoList: state.todoList?.items,
-      todoExplanation: state.todoList?.explanation,
-      proposedPlan: state.proposedPlan
-        ? {
-            title: state.proposedPlan.title,
-            markdown: state.proposedPlan.plan_markdown,
-            streaming: state.proposedPlan.streaming,
-          }
-        : undefined,
-    });
-  }
-
   if (isRecoveryActive(state.recovery)) {
     out.push({
       // Stable per-turn ID: countdown patches update this row in place instead of spamming new rows.
@@ -375,7 +355,6 @@ export function syncPikeSessionToStore(threadId: string, state: ReadModelState):
       lastTurnId: state.lastTurnId,
       thinkingLevel:
         (state.thinkingLevel as Thread["thinkingLevel"]) ?? t.thinkingLevel ?? "high",
-      planMode: state.planMode,
       executionPolicy: state.executionPolicy?.preset ?? t.executionPolicy ?? "approval_required",
       status: nextStatus,
       settled: justStarted || justSettled ? false : t.settled,

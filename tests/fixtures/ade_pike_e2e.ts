@@ -6,12 +6,10 @@ import {
   interruptPikeRun,
   openNewPikeThread,
   respondToPikeApproval,
-  respondToPikeQuestion,
   resumePikeRun,
   sendPikePrompt,
   setPikeDeliveryMode,
   setPikeExecutionPolicy,
-  setPikePlanMode,
   setPikeThinkingLevel,
   switchPikeModel,
 } from "../../examples/ade/pike/controller";
@@ -50,7 +48,6 @@ function allText(messages: ChatMessage[]): string {
         m.content,
         m.reasoning ?? "",
         ...(m.toolCalls ?? []).map((tc) => `${tc.name}:${tc.args}:${tc.output}:${tc.stderr ?? ""}`),
-        m.proposedPlan?.markdown ?? "",
       ].join("\n")
     )
     .join("\n");
@@ -71,20 +68,16 @@ export async function runAdePikeE2E(cwd: string): Promise<string[]> {
   if (!ch) throw new Error(`ensurePikeSession returned null: ${pikeError()}`);
   log.push(`attached:${ch.state.sessionId.length > 0}:${ch.state.executionPolicy.preset}`);
 
-  // Model / Thinking / Policy / Plan controls
+  // Model / Thinking / Policy controls
   await switchPikeModel("mock/mock");
   await setPikeThinkingLevel("low");
   await setPikeExecutionPolicy("approval_required");
-  await setPikePlanMode(true);
-  await waitFor(() => activeThread()?.planMode === true, "plan mode on");
-  await setPikePlanMode(false);
-  await waitFor(() => activeThread()?.planMode === false, "plan mode off");
   log.push(
     `controls:${activeThread()?.modelId}:${activeThread()?.thinkingLevel}:${activeThread()?.executionPolicy}`
   );
 
-  // Turn 1: reasoning + update_todo + propose_plan + bash (approval_required -> inline approval)
-  await sendPikePrompt("Execute plan with approval");
+  // Turn 1: reasoning + bash (approval_required -> inline approval)
+  await sendPikePrompt("Run bash with approval");
   await waitFor(
     () => activeThread()?.pendingInteractions?.some((i) => i.kind === "tool_approval") ?? false,
     "tool_approval card"
@@ -93,39 +86,18 @@ export async function runAdePikeE2E(cwd: string): Promise<string[]> {
   log.push(`approval:${approval.kind}:${String(approval.payload.tool_name)}`);
 
   const midText = allText(activeThread()!.messages);
-  const midMsgs = activeThread()!.messages;
-  const hasStreamingPlan = midMsgs.some(
-    (m) => m.kind === "plan" && Boolean(m.proposedPlan?.markdown.includes("# M1 Plan"))
-  );
-  log.push(
-    `mid:reasoning=${midText.includes("Planning the work")}:plan=${hasStreamingPlan}`
-  );
+  log.push(`mid:reasoning=${midText.includes("Checking workspace")}`);
 
   // Accept for session so subsequent bash in turn 2 does not prompt again.
   await respondToPikeApproval(approval, "accept_for_session");
-
-  // Turn 2: ask_user structured question card
-  await waitFor(
-    () =>
-      activeThread()?.pendingInteractions?.some((i) => i.kind === "structured_question") ?? false,
-    "structured_question card"
-  );
-  const question = activeThread()!.pendingInteractions!.find(
-    (i) => i.kind === "structured_question"
-  )!;
-  log.push(`question:${question.kind}`);
-  await respondToPikeQuestion(question, [{ question_id: "q_mode", selected_values: ["fast"] }]);
 
   await waitFor(() => activeThread()?.status === "done", "first prompt done");
   const afterTurn1 = allText(activeThread()!.messages);
   const bashTool = activeThread()!
     .messages.flatMap((m) => m.toolCalls ?? [])
     .find((tc) => tc.name === "bash");
-  const committedTodo = activeThread()!.messages.some(
-    (m) => m.kind === "plan" && (m.todoList?.length ?? 0) >= 2
-  );
   log.push(
-    `turn1:text=${afterTurn1.includes("All tasks completed successfully.")}:bash=${bashTool?.status}:${bashTool?.output.includes("approved-tail-ok")}:todo=${committedTodo}:telemetry=${(activeThread()?.telemetry?.usedTokens ?? 0) > 0}`
+    `turn1:text=${afterTurn1.includes("All tasks completed successfully.")}:bash=${bashTool?.status}:${bashTool?.output.includes("approved-tail-ok")}:telemetry=${(activeThread()?.telemetry?.usedTokens ?? 0) > 0}`
   );
 
   // Turn 2: long-running bash (auto-approved via session grant), test Queue + Clear + Steer + Stop + Resume.

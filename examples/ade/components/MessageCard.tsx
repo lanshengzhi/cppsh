@@ -61,7 +61,7 @@ function extractReferencedFiles(msg: ChatMessage): Array<{ path: string; line?: 
 function canBranchFrom(msg: ChatMessage): boolean {
   if (transportMode() !== "pike" || msg.streaming) return false;
   if (msg.role !== "user" && msg.role !== "assistant") return false;
-  return !/^(live-|plan-|recovery-|compacting-|stress-)/.test(msg.id);
+  return !/^(live-|recovery-|compacting-|stress-)/.test(msg.id);
 }
 
 function ThinkingBlock(props: { reasoning: string; streaming?: boolean }) {
@@ -366,83 +366,6 @@ function UserBashCard(props: { message: ChatMessage }) {
   );
 }
 
-function PlanCard(props: { message: ChatMessage }) {
-  const m = () => props.message;
-  return (
-    <View style={[CHAT_LANE_STYLE, { paddingVertical: 6 }]}>
-      <View
-        style={{
-          padding: 14,
-          borderRadius: 12,
-          backgroundColor: theme().bgCard,
-          borderWidth: 1,
-          borderColor: theme().border,
-          gap: 8,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon svg={ICONS.check} size={13} color={theme().accent} />
-          <Text style={{ fontSize: 12.5, fontWeight: 600, color: theme().text }}>
-            {m().proposedPlan?.title || "Plan & Task Checklist"}
-          </Text>
-          <If when={Boolean(m().proposedPlan?.streaming)}>
-            <Text style={{ fontSize: 10.5, fontStyle: "italic", color: theme().accent }}>streaming…</Text>
-          </If>
-        </View>
-        <If when={(m().todoList?.length ?? 0) > 0}>
-          <View style={{ gap: 4 }}>
-            <If when={Boolean(m().todoExplanation)}>
-              <Text style={{ fontSize: 11.5, color: theme().textSecondary }}>{m().todoExplanation}</Text>
-            </If>
-            <Each of={m().todoList ?? []} key={(item, idx) => item.id ?? `todo-${idx}`}>
-              {(item) => (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      color:
-                        item().status === "completed"
-                          ? theme().success
-                          : item().status === "in_progress"
-                            ? theme().accent
-                            : theme().textMuted,
-                    }}
-                  >
-                    {item().status === "completed" ? "☑" : item().status === "in_progress" ? "◐" : "☐"}
-                  </Text>
-                  <Text
-                    style={{
-                      fontSize: 12,
-                      color: item().status === "completed" ? theme().textMuted : theme().text,
-                      textDecorationLine: item().status === "completed" ? "line-through" : "none",
-                      flex: 1,
-                    }}
-                  >
-                    {item().text}
-                  </Text>
-                </View>
-              )}
-            </Each>
-          </View>
-        </If>
-        <If when={Boolean(m().proposedPlan?.markdown)}>
-          <View
-            style={{
-              backgroundColor: theme().bgCode,
-              padding: 10,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme().borderSubtle,
-            }}
-          >
-            <MarkdownView source={() => m().proposedPlan?.markdown ?? ""} fontSize={12} />
-          </View>
-        </If>
-      </View>
-    </View>
-  );
-}
-
 function StatusCard(props: { message: ChatMessage }) {
   const m = () => props.message;
   const color = () =>
@@ -485,7 +408,6 @@ export function MessageCard(props: { message: () => ChatMessage }) {
   const isSystem = () => m().role === "system";
 
   if (m().kind === "user_bash") return <UserBashCard message={m()} />;
-  if (m().kind === "plan") return <PlanCard message={m()} />;
   if (m().kind === "status") return <StatusCard message={m()} />;
 
   const copyWholeMessage = () => {
@@ -504,7 +426,7 @@ export function MessageCard(props: { message: () => ChatMessage }) {
     let prevRecordId: string | null = null;
     for (let i = idx - 1; i >= 0; i--) {
       const cand = t.messages[i];
-      if ((cand.role === "user" || cand.role === "assistant") && !/^(live-|plan-|recovery-|compacting-|stress-)/.test(cand.id)) {
+      if ((cand.role === "user" || cand.role === "assistant") && !/^(live-|recovery-|compacting-|stress-)/.test(cand.id)) {
         prevRecordId = cand.id;
         break;
       }

@@ -39,7 +39,6 @@ import {
   openNewWorktreePikeThread,
   reconnectPikeTransport,
   refreshPikeCatalog,
-  setPikePlanMode,
   setPikeThinkingLevel,
   switchPikeModel,
 } from "../pike/controller";
@@ -147,13 +146,6 @@ export function Overlays(props: { onFocusComposer: () => void }) {
         title: "Open File Preview",
         subtitle: "Read-only workspace file preview with Open in Editor",
         run: () => openRightPanel("preview"),
-      },
-      {
-        id: "toggle-plan",
-        category: "Actions",
-        title: `Toggle Plan Mode (${t?.planMode ? "ON" : "OFF"})`,
-        subtitle: "Read-only planning ceiling for the active Pike session",
-        run: () => void setPikePlanMode(!(t?.planMode ?? false)),
       },
       {
         id: "export-transcript",

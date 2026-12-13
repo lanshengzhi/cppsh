@@ -260,7 +260,7 @@ function App() {
     for (let i = 0; i < msgs.length; i++) {
       const m = msgs[i];
       const hay =
-        `${m.content}\n${m.reasoning ?? ""}\n${m.proposedPlan?.markdown ?? ""}\n` +
+        `${m.content}\n${m.reasoning ?? ""}\n` +
         (m.toolCalls ?? []).map((tc) => `${tc.name} ${tc.args} ${tc.output}`).join("\n");
       if (hay.toLowerCase().includes(q)) hits.push(i);
     }

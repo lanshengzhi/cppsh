@@ -486,10 +486,6 @@ export class PikeSessionChannel {
     return this.sendRequest("set_session_name", { name });
   }
 
-  setPlanMode(planMode: boolean): Promise<{ plan_mode: boolean; changed: boolean }> {
-    return this.sendRequest("set_plan_mode", { plan_mode: planMode });
-  }
-
   setExecutionPolicy(policy: PikeExecutionPolicySpecWire): Promise<unknown> {
     return this.sendRequest("set_execution_policy", { policy });
   }
@@ -743,7 +739,6 @@ export interface OpenPikeSessionInput {
   sessionLocator?: string;
   model?: string;
   thinking?: PikeThinkingLevel;
-  planMode?: boolean;
   executionPolicy?: PikeExecutionPolicySpecWire;
   historyProjection?: PikeHistoryProjection;
 }
@@ -928,7 +923,6 @@ export class PikeClient {
       allow_interactions: true,
       ...(input.model ? { model: input.model } : {}),
       ...(input.thinking ? { thinking: input.thinking } : {}),
-      ...(input.planMode !== undefined ? { plan_mode: input.planMode } : {}),
       execution_policy: input.executionPolicy ?? { preset: "approval_required" },
     };
 
