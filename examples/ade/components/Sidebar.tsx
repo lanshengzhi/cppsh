@@ -15,14 +15,17 @@ import {
   createNewThread,
   deleteThread,
   groupThreadsByLifecycle,
+  paletteOpen,
+  pendingWorktreeCleanup,
   pikeAvailable,
+  pikeDaemonStatus,
+  pikeError,
   pikeWorkspaceSessions,
   projects,
   pushLog,
   removeProject,
   requestWorktreeCleanup,
   selectProject,
-  pendingWorktreeCleanup,
   showToast,
   sidebarWidth,
   theme,
@@ -32,9 +35,11 @@ import {
   toggleSettleThread,
   transportMode,
   workspacePath,
+  wsConnected,
 } from "../store";
+import { toggleTransportMode } from "../transport";
 import type { ProjectEntry, Thread, ThreadLifecycleSection } from "../types";
-import { Button, IconButton } from "../ui/primitives";
+import { Button, IconButton, Kbd } from "../ui/primitives";
 
 function statusColor(status: Thread["status"]): string {
   const t = theme();
@@ -81,34 +86,30 @@ function ThreadRow(props: { thread: Thread; onMenu: (t: Thread, x: number, y: nu
       style={{
         paddingHorizontal: 9,
         paddingVertical: 7,
-        borderRadius: 7,
+        borderRadius: 8,
         backgroundColor: isSelected() ? theme().bgActive : "transparent",
-        borderLeftWidth: isSelected() ? 3 : 0,
-        borderLeftColor: theme().accent,
+        borderWidth: isSelected() && theme().mode === "light" ? 1 : 0,
+        borderColor: theme().border,
         gap: 3,
+        transition: "background-color 110ms ease-out",
         cursor: "pointer",
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-        <Icon
-          svg={
-            item().status === "done"
-              ? ICONS.check
-              : item().status === "error"
-                ? ICONS.alert
-                : item().status === "waiting_approval"
-                  ? ICONS.bell
-                  : ICONS.spark
-          }
-          size={11}
-          color={statusColor(item().status)}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+        <View
+          style={{
+            width: 6,
+            height: 6,
+            borderRadius: 3,
+            backgroundColor: statusColor(item().status),
+          }}
         />
         <Text
           numberOfLines={1}
           ellipsizeMode="tail"
           style={{
             flex: 1,
-            fontSize: 12,
+            fontSize: 12.5,
             fontWeight: isSelected() ? 600 : 400,
             color: item().settled ? theme().textMuted : isSelected() ? theme().text : theme().textSecondary,
           }}
@@ -118,14 +119,14 @@ function ThreadRow(props: { thread: Thread; onMenu: (t: Thread, x: number, y: nu
         <If when={statusBadge(item().status).length > 0}>
           <View
             style={{
-              paddingHorizontal: 4,
+              paddingHorizontal: 5,
               paddingVertical: 1,
-              borderRadius: 3,
+              borderRadius: 999,
               backgroundColor:
                 item().status === "waiting_approval" ? theme().warningSoft : theme().accentSoft,
             }}
           >
-            <Text style={{ fontSize: 8, fontWeight: "bold", color: statusColor(item().status) }}>
+            <Text style={{ fontSize: 8.5, fontWeight: 600, color: statusColor(item().status) }}>
               {statusBadge(item().status)}
             </Text>
           </View>
@@ -140,6 +141,7 @@ function ThreadRow(props: { thread: Thread; onMenu: (t: Thread, x: number, y: nu
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
+          paddingLeft: 13,
           gap: 5,
         }}
       >
@@ -147,31 +149,19 @@ function ThreadRow(props: { thread: Thread; onMenu: (t: Thread, x: number, y: nu
           <Icon
             svg={isWorktree() ? ICONS.worktree : ICONS.gitBranch}
             size={10}
-            color={isWorktree() ? theme().accent : theme().textMuted}
+            color={isWorktree() ? theme().accentText : theme().textTertiary}
           />
           <Text
             numberOfLines={1}
             ellipsizeMode="middle"
-            style={{ fontSize: 10, color: isWorktree() ? theme().accentText : theme().textMuted, flex: 1 }}
+            style={{ fontSize: 10.5, color: isWorktree() ? theme().accentText : theme().textMuted, flex: 1 }}
           >
             {item().branch}
           </Text>
-          <If when={isWorktree()}>
-            <Text
-              style={{
-                fontSize: 8,
-                fontWeight: "bold",
-                color: theme().accentText,
-                backgroundColor: theme().accentSoft,
-                paddingHorizontal: 3,
-                borderRadius: 3,
-              }}
-            >
-              WT
-            </Text>
-          </If>
         </View>
-        <Text style={{ fontSize: 9, color: theme().textMuted }}>{item().updatedAt}</Text>
+        <Text style={{ fontSize: 10, fontVariant: "tabular-nums", color: theme().textTertiary }}>
+          {item().updatedAt}
+        </Text>
       </View>
     </View>
   );
@@ -375,32 +365,66 @@ export function Sidebar() {
       }}
     >
       {/* Header */}
+      {/* Sidebar Chrome Header (t3code style: brand + New Thread + Quick Search) */}
       <View
         style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
           paddingHorizontal: 10,
-          paddingVertical: 9,
-          borderBottomWidth: 1,
-          borderBottomColor: theme().borderSubtle,
+          paddingTop: 10,
+          paddingBottom: 8,
+          gap: 8,
         }}
       >
-        <Text style={{ fontSize: 10, fontWeight: "bold", color: theme().textMuted, letterSpacing: 0.8 }}>
-          PROJECTS & THREADS
-        </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <IconButton svg={ICONS.plus} size="xs" variant="surface" onPress={pickProject} />
-          <Button
-            variant="soft"
-            size="xs"
-            icon={ICONS.plus}
-            label="Thread"
-            onPress={() => {
-              if (transportMode() === "pike" && pikeAvailable()) void openNewPikeThread();
-              else createNewThread({ projectPath: workspacePath() || undefined });
-            }}
-          />
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2 }}>
+            <Icon svg={ICONS.spark} size={14} color={theme().accent} />
+            <Text style={{ fontSize: 12.5, fontWeight: 700, color: theme().text, letterSpacing: 0.2 }}>
+              cppsh ADE
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+            <IconButton
+              svg={ICONS.folder}
+              size="xs"
+              variant="ghost"
+              tooltip="Add project folder"
+              onPress={pickProject}
+            />
+            <IconButton
+              svg={ICONS.plus}
+              size="xs"
+              variant="surface"
+              tooltip="New thread (Ctrl+N)"
+              onPress={() => {
+                if (transportMode() === "pike" && pikeAvailable()) void openNewPikeThread();
+                else createNewThread({ projectPath: workspacePath() || undefined });
+              }}
+            />
+          </View>
+        </View>
+
+        <View
+          onPress={() => paletteOpen.set(true)}
+          hoverStyle={{ backgroundColor: theme().bgHover, borderColor: theme().borderHover }}
+          activeStyle={{ backgroundColor: theme().bgPressed }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            paddingHorizontal: 9,
+            paddingVertical: 6,
+            borderRadius: 8,
+            backgroundColor: theme().bgCard,
+            borderWidth: 1,
+            borderColor: theme().borderSubtle,
+            cursor: "pointer",
+            transition: "background-color 110ms ease-out, border-color 110ms ease-out",
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon svg={ICONS.search} size={12} color={theme().textMuted} />
+            <Text style={{ fontSize: 11.5, color: theme().textMuted }}>Search…</Text>
+          </View>
+          <Kbd label="Ctrl+K" />
         </View>
       </View>
 
@@ -635,17 +659,79 @@ export function Sidebar() {
         </View>
       </Scroll>
 
+      {/* Quiet Sidebar Footer: Live Transport Status + Add Project */}
       <View
         style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
           paddingHorizontal: 10,
-          paddingVertical: 7,
+          paddingVertical: 8,
           borderTopWidth: 1,
           borderTopColor: theme().borderSubtle,
+          gap: 6,
         }}
       >
-        <Text style={{ fontSize: 10, color: theme().textMuted }}>
-          Right-click thread/project · Ctrl+K search
-        </Text>
+        <View
+          onPress={toggleTransportMode}
+          tooltip={{ content: "Switch runtime transport (Pike / Live / Simulator)", placement: "top" }}
+          hoverStyle={{ backgroundColor: theme().bgHover }}
+          activeStyle={{ backgroundColor: theme().bgPressed }}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6,
+            paddingHorizontal: 7,
+            paddingVertical: 4,
+            borderRadius: 7,
+            cursor: "pointer",
+            flex: 1,
+            transition: "background-color 110ms ease-out",
+          }}
+        >
+          <View
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 4,
+              backgroundColor:
+                transportMode() === "pike"
+                  ? pikeDaemonStatus()?.running
+                    ? theme().success
+                    : theme().danger
+                  : transportMode() === "live"
+                    ? wsConnected()
+                      ? theme().success
+                      : theme().warning
+                    : theme().accent,
+            }}
+          />
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{ fontSize: 11, fontWeight: 500, color: theme().textSecondary, flex: 1 }}
+          >
+            {transportMode() === "pike"
+              ? pikeDaemonStatus()?.running
+                ? `Pike ${pikeDaemonStatus()?.managed ? "Daemon" : "External"}`
+                : "Pike Offline"
+              : transportMode() === "live"
+                ? wsConnected()
+                  ? "Live WS+SSE"
+                  : "Live (Offline)"
+                : pikeError()
+                  ? "Simulator"
+                  : "Simulator"}
+          </Text>
+        </View>
+
+        <IconButton
+          svg={ICONS.plus}
+          size="xs"
+          variant="ghost"
+          tooltip={{ content: "Add project folder", placement: "top" }}
+          onPress={pickProject}
+        />
       </View>
     </View>
   );

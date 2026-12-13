@@ -40,7 +40,6 @@ import {
   openNewPikeThread,
   reconnectPikeTransport,
 } from "./pike/controller";
-import { isRecoveryActive, recoveryStatusLabel } from "./pike/sync";
 import {
   activeThread,
   activeThreadId,
@@ -59,6 +58,7 @@ import {
   pikeDaemonStatus,
   pushLog,
   showToast,
+  sidebarOpen,
   sidebarWidth,
   statusToast,
   stickToBottom,
@@ -173,6 +173,14 @@ function App() {
       when: "always",
       handler: () => {
         inspectorOpen.update((v) => !v);
+        persistPrefs();
+      },
+    },
+    {
+      keys: "mod+shift+b",
+      when: "always",
+      handler: () => {
+        sidebarOpen.update((v) => !v);
         persistPrefs();
       },
     },
@@ -403,7 +411,17 @@ function App() {
           position: "relative",
         }}
       >
-        <Titlebar isMaximized={isMaximized} onToggleMaximize={toggleMaximize} />
+        <Titlebar
+          isMaximized={isMaximized}
+          onToggleMaximize={toggleMaximize}
+          findOpen={findOpen}
+          onToggleFind={() => {
+            const next = !findOpen();
+            findOpen.set(next);
+            if (next) queueMicrotask(() => findInputRef()?.focus());
+          }}
+          telemetryLabel={telemetryLabel}
+        />
 
         {/* Non-blocking daemon disconnect & one-click reconnect banner */}
         <If when={showDaemonBanner()}>
@@ -442,14 +460,18 @@ function App() {
 
         {/* 3-Pane Body */}
         <View style={{ flex: 1, flexDirection: "row", overflow: "hidden" }}>
-          <Sidebar />
+          <If when={sidebarOpen()}>
+            <Sidebar />
+          </If>
 
-          <PaneSplitter
-            onDelta={(dx) =>
-              sidebarWidth.update((w) => Math.max(190, Math.min(380, Math.round(w + dx))))
-            }
-            onFinish={persistPrefs}
-          />
+          <If when={sidebarOpen()}>
+            <PaneSplitter
+              onDelta={(dx) =>
+                sidebarWidth.update((w) => Math.max(190, Math.min(380, Math.round(w + dx))))
+              }
+              onFinish={persistPrefs}
+            />
+          </If>
 
           {/* Center Timeline + Composer */}
           <View
@@ -461,62 +483,6 @@ function App() {
               overflow: "hidden",
             }}
           >
-            {/* Active Thread Subheader */}
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                justifyContent: "space-between",
-                paddingHorizontal: 18,
-                paddingVertical: 9,
-                borderBottomWidth: 1,
-                borderBottomColor: theme().borderSubtle,
-                gap: 10,
-              }}
-            >
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={{ fontSize: 13, fontWeight: 600, color: theme().text, flex: 1 }}
-              >
-                {activeThread()?.title ?? "No Active Thread"}
-              </Text>
-              <If when={Boolean(activeThread()?.branch)}>
-                <Badge
-                  tone={activeThread()?.checkoutKind === "worktree" ? "accent" : "neutral"}
-                  icon={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
-                  label={`${activeThread()?.branch ?? ""}${activeThread()?.checkoutKind === "worktree" ? " · worktree" : ""}`}
-                />
-              </If>
-              <If when={isRecoveryActive(activeThread()?.recovery)}>
-                <Badge
-                  tone="warning"
-                  icon={ICONS.refresh}
-                  label={recoveryStatusLabel(activeThread()?.recovery)}
-                />
-              </If>
-              <If when={telemetryLabel().length > 0}>
-                <Text style={{ fontSize: 11, fontWeight: 600, fontVariant: "tabular-nums", color: theme().accentText }}>
-                  {telemetryLabel()}
-                </Text>
-              </If>
-              <Text style={{ fontSize: 11, fontVariant: "tabular-nums", color: theme().textMuted }}>
-                {activeThread()?.messages.length ?? 0} messages
-              </Text>
-              <IconButton
-                svg={ICONS.search}
-                size="xs"
-                variant="ghost"
-                active={findOpen()}
-                tooltip={{ content: "Find in thread (Ctrl+F)", placement: "bottom" }}
-                onPress={() => {
-                  const next = !findOpen();
-                  findOpen.set(next);
-                  if (next) queueMicrotask(() => findInputRef()?.focus());
-                }}
-              />
-            </View>
-
             {/* In-Thread Find Bar (Ctrl+F) wrapped in FocusScope for automatic focus trap + restore */}
             <If when={findOpen()}>
               <FocusScope
@@ -526,7 +492,7 @@ function App() {
                 style={{
                   position: "absolute",
                   right: 18,
-                  top: 46,
+                  top: 10,
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 6,

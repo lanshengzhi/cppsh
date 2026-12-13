@@ -1,8 +1,9 @@
-import { Icon, Text, View } from "cppsh";
+import { Icon, Input, Text, View, signal, type ElementHandle } from "cppsh";
 import { openFolderDialog, windowAction } from "cppsh/desktop";
 import { basename } from "../hostModules";
 import { ICONS } from "../icons";
 import { setPikeWorkspace } from "../pike/controller";
+import { isRecoveryActive, recoveryStatusLabel } from "../pike/sync";
 import {
   activeThread,
   addProject,
@@ -10,22 +11,29 @@ import {
   paletteOpen,
   persistPrefs,
   pikeAvailable,
-  pikeDaemonStatus,
-  pikeError,
   pushLog,
+  renameThread,
   showToast,
+  sidebarOpen,
   terminalOpen,
   theme,
   themeOverride,
-  transportMode,
   workspacePath,
-  wsConnected,
 } from "../store";
+import { Badge, IconButton } from "../ui/primitives";
 import { toggleTerminalDrawer } from "./TerminalDrawer";
-import { toggleTransportMode } from "../transport";
-import { Badge, IconButton, Kbd } from "../ui/primitives";
 
-export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: () => void }) {
+export function Titlebar(props: {
+  isMaximized: () => boolean;
+  onToggleMaximize: () => void;
+  findOpen: () => boolean;
+  onToggleFind: () => void;
+  telemetryLabel: () => string;
+}) {
+  const renaming = signal(false);
+  const renameDraft = signal("");
+  const renameInputRef = signal<ElementHandle | null>(null);
+
   const pickWorkspace = () => {
     void openFolderDialog({
       title: "Select Project Workspace",
@@ -54,199 +62,195 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
     persistPrefs();
   };
 
+  const startRename = () => {
+    const t = activeThread();
+    if (!t) return;
+    renameDraft.set(t.title);
+    renaming.set(true);
+    queueMicrotask(() => renameInputRef()?.focus());
+  };
+
+  const commitRename = () => {
+    const t = activeThread();
+    if (t && renameDraft().trim()) {
+      renameThread(t.id, renameDraft());
+    }
+    renaming.set(false);
+  };
+
+  const projectName = () => {
+    const t = activeThread();
+    const dir = t?.projectPath || workspacePath();
+    return dir ? basename(dir) : "Scratch";
+  };
+
   return (
     <View
       style={{
-        height: 40,
+        height: 44,
         flexDirection: "row",
         alignItems: "center",
         justifyContent: "space-between",
-        paddingHorizontal: 12,
+        paddingHorizontal: 10,
         backgroundColor: theme().bgTitlebar,
         borderBottomWidth: 1,
         borderBottomColor: theme().borderSubtle,
+        gap: 10,
       }}
     >
-      {/* Left: Brand + Workspace Picker */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon svg={ICONS.spark} size={15} color={theme().accent} />
-          <Text
-            style={{
-              fontSize: 13,
-              fontWeight: "bold",
-              color: theme().text,
-              letterSpacing: 0.4,
-            }}
-          >
-            cppsh ADE
-          </Text>
-        </View>
+      {/* Left: Sidebar Toggle + t3code Breadcrumb (Project / Thread Title) */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, overflow: "hidden" }}>
+        <IconButton
+          svg={ICONS.panelLeft}
+          variant="ghost"
+          size="sm"
+          active={sidebarOpen()}
+          tooltip={{ content: "Toggle sidebar (Ctrl+Shift+B)", placement: "bottom" }}
+          onPress={() => {
+            sidebarOpen.update((v) => !v);
+            persistPrefs();
+          }}
+        />
 
+        {/* Project Crumb */}
         <View
           onPress={pickWorkspace}
-          hoverStyle={{ backgroundColor: theme().bgHover, borderColor: theme().borderHover }}
+          tooltip={{ content: workspacePath() || "Switch workspace folder", placement: "bottom" }}
+          hoverStyle={{ backgroundColor: theme().bgHover }}
           activeStyle={{ backgroundColor: theme().bgPressed }}
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 6,
-            paddingHorizontal: 9,
+            gap: 5,
+            paddingHorizontal: 7,
             paddingVertical: 4,
-            borderRadius: 6,
-            backgroundColor: theme().bgCard,
-            borderWidth: 1,
-            borderColor: theme().border,
+            borderRadius: 7,
             cursor: "pointer",
+            transition: "background-color 110ms ease-out",
           }}
         >
           <Icon svg={ICONS.folder} size={13} color={theme().textMuted} />
           <Text
             numberOfLines={1}
             ellipsizeMode="middle"
-            style={{ fontSize: 12, color: theme().textSecondary, maxWidth: 150 }}
+            style={{ fontSize: 12.5, fontWeight: 500, color: theme().textSecondary, maxWidth: 150 }}
           >
-            {workspacePath() ? basename(workspacePath()) : "Scratch"}
+            {projectName()}
           </Text>
         </View>
+
+        <Text style={{ fontSize: 12, color: theme().textTertiary }}>/</Text>
+
+        {/* Thread Title Crumb (click to rename inline) */}
+        <If when={!renaming()}>
+          <View
+            onPress={startRename}
+            tooltip={{ content: "Click to rename thread", placement: "bottom" }}
+            hoverStyle={{ backgroundColor: theme().bgHover }}
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              paddingHorizontal: 7,
+              paddingVertical: 4,
+              borderRadius: 7,
+              cursor: "pointer",
+              maxWidth: 340,
+              transition: "background-color 110ms ease-out",
+            }}
+          >
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="tail"
+              style={{ fontSize: 12.5, fontWeight: 600, color: theme().text }}
+            >
+              {activeThread()?.title ?? "New Thread"}
+            </Text>
+          </View>
+        </If>
+        <If when={renaming()}>
+          <Input
+            ref={renameInputRef}
+            value={renameDraft()}
+            onChangeText={renameDraft.set}
+            onBlur={commitRename}
+            onKeyDown={(ev) => {
+              if (ev.key === "Enter") {
+                ev.preventDefault();
+                commitRename();
+              } else if (ev.key === "Escape") {
+                ev.preventDefault();
+                renaming.set(false);
+              }
+            }}
+            caretColor={theme().caret}
+            selectionColor={theme().selection}
+            style={{
+              width: 240,
+              fontSize: 12.5,
+              fontWeight: 600,
+              color: theme().text,
+              backgroundColor: theme().bgCard,
+              borderWidth: 1,
+              borderColor: theme().borderFocus,
+              borderRadius: 6,
+              paddingHorizontal: 7,
+              paddingVertical: 3,
+            }}
+          />
+        </If>
 
         <If when={Boolean(activeThread()?.branch)}>
           <Badge
             tone={activeThread()?.checkoutKind === "worktree" ? "accent" : "neutral"}
             icon={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
-            label={`${activeThread()?.branch ?? ""}${activeThread()?.checkoutKind === "worktree" ? " (worktree)" : ""}`}
+            label={`${activeThread()?.branch ?? ""}${activeThread()?.checkoutKind === "worktree" ? " · wt" : ""}`}
+          />
+        </If>
+
+        <If when={isRecoveryActive(activeThread()?.recovery)}>
+          <Badge
+            tone="warning"
+            icon={ICONS.refresh}
+            label={recoveryStatusLabel(activeThread()?.recovery)}
           />
         </If>
       </View>
 
-      {/* Center: Command Palette + Transport Toggle */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-        <View
-          onPress={() => paletteOpen.set(true)}
-          hoverStyle={{ backgroundColor: theme().bgHover, borderColor: theme().borderHover }}
-          activeStyle={{ backgroundColor: theme().bgPressed }}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingHorizontal: 12,
-            paddingVertical: 4,
-            borderRadius: 6,
-            backgroundColor: theme().bgCard,
-            borderWidth: 1,
-            borderColor: theme().border,
-            cursor: "pointer",
-          }}
-        >
-          <Icon svg={ICONS.search} size={13} color={theme().textMuted} />
-          <Text style={{ fontSize: 12, color: theme().textMuted }}>Command Palette...</Text>
-          <Kbd label="Ctrl+K" />
-        </View>
-
-        <View
-          onPress={toggleTransportMode}
-          hoverStyle={{
-            backgroundColor:
-              transportMode() === "pike"
-                ? pikeDaemonStatus()?.running
-                  ? theme().successSoftHover
-                  : theme().dangerSoftHover
-                : transportMode() === "live"
-                  ? wsConnected()
-                    ? theme().successSoftHover
-                    : theme().warningSoftHover
-                  : theme().accentSoftHover,
-          }}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 6,
-            paddingHorizontal: 10,
-            paddingVertical: 4,
-            borderRadius: 999,
-            backgroundColor:
-              transportMode() === "pike"
-                ? pikeDaemonStatus()?.running
-                  ? theme().successSoft
-                  : theme().dangerSoft
-                : transportMode() === "live"
-                  ? wsConnected()
-                    ? theme().successSoft
-                    : theme().warningSoft
-                  : theme().accentSoft,
-            borderWidth: 1,
-            borderColor:
-              transportMode() === "pike"
-                ? pikeDaemonStatus()?.running
-                  ? theme().success
-                  : theme().danger
-                : transportMode() === "live"
-                  ? wsConnected()
-                    ? theme().success
-                    : theme().warning
-                  : theme().accent,
-            cursor: "pointer",
-          }}
-        >
-          <Icon
-            svg={ICONS.wifi}
-            size={12}
-            color={
-              transportMode() === "pike"
-                ? pikeDaemonStatus()?.running
-                  ? theme().success
-                  : theme().danger
-                : transportMode() === "live"
-                  ? wsConnected()
-                    ? theme().success
-                    : theme().warning
-                  : theme().accentText
-            }
-          />
+      {/* Right: Quiet Telemetry + Icon-only Controls + Window Actions */}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        <If when={props.telemetryLabel().length > 0}>
           <Text
             style={{
               fontSize: 11,
-              fontWeight: 600,
-              color:
-                transportMode() === "pike"
-                  ? pikeDaemonStatus()?.running
-                    ? theme().success
-                    : theme().danger
-                  : transportMode() === "live"
-                    ? wsConnected()
-                      ? theme().success
-                      : theme().warning
-                    : theme().accentText,
+              fontVariant: "tabular-nums",
+              color: theme().textMuted,
+              marginRight: 6,
             }}
           >
-            {transportMode() === "pike"
-              ? pikeDaemonStatus()?.running
-                ? `Pike ${pikeDaemonStatus()?.managed ? "Daemon" : "External"}`
-                : `Pike Error`
-              : transportMode() === "live"
-                ? wsConnected()
-                  ? "Live WS+SSE"
-                  : "Live (Offline)"
-                : pikeError()
-                  ? "Simulator (Pike offline)"
-                  : "Simulator"}
+            {props.telemetryLabel()}
           </Text>
-        </View>
-      </View>
+        </If>
 
-      {/* Right: Theme, Right Panel, Native Window Actions */}
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
         <IconButton
-          svg={theme().mode === "dark" ? ICONS.sun : ICONS.moon}
-          variant="surface"
+          svg={ICONS.search}
+          variant="ghost"
           size="sm"
-          tooltip={{ content: theme().mode === "dark" ? "Switch to light theme" : "Switch to dark theme", placement: "bottom" }}
-          onPress={toggleTheme}
+          active={props.findOpen()}
+          tooltip={{ content: "Find in thread (Ctrl+F)", placement: "bottom" }}
+          onPress={props.onToggleFind}
+        />
+
+        <IconButton
+          svg={ICONS.spark}
+          variant="ghost"
+          size="sm"
+          tooltip={{ content: "Command palette (Ctrl+K)", placement: "bottom" }}
+          onPress={() => paletteOpen.set(true)}
         />
 
         <IconButton
           svg={ICONS.terminal}
-          variant="surface"
+          variant="ghost"
           size="sm"
           active={terminalOpen()}
           tooltip={{ content: "Toggle terminal (Ctrl+J)", placement: "bottom" }}
@@ -255,41 +259,57 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
 
         <IconButton
           svg={ICONS.panelRight}
-          variant="surface"
+          variant="ghost"
           size="sm"
           active={inspectorOpen()}
-          tooltip={{ content: "Toggle inspector panel (Ctrl+B)", placement: "bottom" }}
+          tooltip={{ content: "Toggle diff & files panel (Ctrl+B)", placement: "bottom" }}
           onPress={() => {
             inspectorOpen.update((v) => !v);
             persistPrefs();
           }}
         />
 
-        <View style={{ width: 1, height: 16, backgroundColor: theme().border, marginHorizontal: 4 }} />
+        <IconButton
+          svg={theme().mode === "dark" ? ICONS.sun : ICONS.moon}
+          variant="ghost"
+          size="sm"
+          tooltip={{
+            content: theme().mode === "dark" ? "Switch to light theme" : "Switch to dark theme",
+            placement: "bottom",
+          }}
+          onPress={toggleTheme}
+        />
+
+        <View
+          style={{
+            width: 1,
+            height: 14,
+            backgroundColor: theme().borderSubtle,
+            marginHorizontal: 4,
+          }}
+        />
 
         <IconButton
           svg={ICONS.minimize}
-          variant="ghost"
           size="sm"
-          color={theme().textMuted}
+          iconSize={12}
           tooltip={{ content: "Minimize", placement: "bottom" }}
-          onPress={() => void windowAction("minimize")}
+          onPress={() => windowAction("minimize")}
         />
         <IconButton
           svg={ICONS.maximize}
-          variant="ghost"
           size="sm"
           iconSize={12}
-          color={props.isMaximized() ? theme().accent : theme().textMuted}
-          tooltip={{ content: props.isMaximized() ? "Restore window" : "Maximize window", placement: "bottom" }}
+          tooltip={{ content: props.isMaximized() ? "Restore" : "Maximize", placement: "bottom" }}
           onPress={props.onToggleMaximize}
         />
         <IconButton
           svg={ICONS.close}
-          variant="danger"
           size="sm"
+          iconSize={12}
+          variant="danger"
           tooltip={{ content: "Close window", placement: "bottom" }}
-          onPress={() => void windowAction("close")}
+          onPress={() => windowAction("close")}
         />
       </View>
     </View>

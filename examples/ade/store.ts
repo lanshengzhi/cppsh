@@ -327,6 +327,7 @@ export function persistWindowBounds(bounds: {
 interface StoredPrefs {
   themeOverride: "auto" | "dark" | "light";
   sidebarWidth: number;
+  sidebarOpen?: boolean;
   inspectorWidth: number;
   inspectorOpen: boolean;
   terminalOpen?: boolean;
@@ -372,6 +373,7 @@ function loadPrefs(): StoredPrefs {
           typeof parsed.sidebarWidth === "number"
             ? Math.max(200, Math.min(380, parsed.sidebarWidth))
             : 256,
+        sidebarOpen: typeof parsed.sidebarOpen === "boolean" ? parsed.sidebarOpen : true,
         inspectorWidth:
           typeof parsed.inspectorWidth === "number"
             ? Math.max(240, Math.min(440, parsed.inspectorWidth))
@@ -400,6 +402,7 @@ function loadPrefs(): StoredPrefs {
   return {
     themeOverride: "dark",
     sidebarWidth: 256,
+    sidebarOpen: true,
     inspectorWidth: 300,
     inspectorOpen: true,
     terminalOpen: false,
@@ -433,6 +436,7 @@ export const threads = signal<Thread[]>(initialThreads);
 export const activeThreadId = signal<string>(initialThreads[0]?.id ?? "");
 export const themeOverride = signal<"auto" | "dark" | "light">(initialPrefs.themeOverride);
 export const sidebarWidth = signal<number>(initialPrefs.sidebarWidth);
+export const sidebarOpen = signal<boolean>(initialPrefs.sidebarOpen ?? true);
 export const inspectorWidth = signal<number>(initialPrefs.inspectorWidth);
 export const inspectorOpen = signal<boolean>(initialPrefs.inspectorOpen);
 export const terminalOpen = signal<boolean>(initialPrefs.terminalOpen ?? false);
@@ -585,6 +589,7 @@ export function persistPrefs(): void {
     const prefs: StoredPrefs = {
       themeOverride: themeOverride(),
       sidebarWidth: Math.round(sidebarWidth()),
+      sidebarOpen: sidebarOpen(),
       inspectorWidth: Math.round(inspectorWidth()),
       inspectorOpen: inspectorOpen(),
       terminalOpen: terminalOpen(),
@@ -967,6 +972,15 @@ export function setThreadStatus(threadId: string, status: Thread["status"]): voi
     invalidateWorkspaceFiles(t ? threadWorkspaceCwd(t) : undefined);
     requestGitDiffRefresh();
   }
+}
+
+export function renameThread(threadId: string, title: string): void {
+  const cleaned = title.trim();
+  if (!cleaned) return;
+  threads.update((prev) =>
+    prev.map((t) => (t.id === threadId ? { ...t, title: cleaned } : t))
+  );
+  persistThreads();
 }
 
 export function seedStressMessages(count = 200): void {
