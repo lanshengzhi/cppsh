@@ -1,11 +1,11 @@
 #include "terminal_widget.hpp"
 
 #include <gdk/gdkkeysyms.h>
-#include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <pango/pangocairo.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -34,11 +34,9 @@ struct TermWidgetState : std::enable_shared_from_this<TermWidgetState> {
   std::shared_ptr<TerminalSession> session;
   std::string session_id;
   std::string cwd;
-  int last_restart_nonce = 0;
-  int last_clear_nonce = 0;
 
-  guint fd_watch_id = 0;
-  int watched_fd = -1;
+  std::atomic<bool> draw_pending{false};
+  std::atomic<int> pending_sb_delta{0};
 
   std::string font_family = "monospace";
   double font_size = 12.5;
@@ -66,9 +64,8 @@ struct TermWidgetState : std::enable_shared_from_this<TermWidgetState> {
   GtkWidget* ctx_popover = nullptr;
 
   ~TermWidgetState() {
-    detach_fd_watch();
     if (session) {
-      session->set_callbacks({});
+      session->set_view_callback({});
     }
     if (font_desc) {
       pango_font_description_free(font_desc);
@@ -82,52 +79,6 @@ struct TermWidgetState : std::enable_shared_from_this<TermWidgetState> {
       gtk_widget_queue_draw(w);
       g_object_unref(w);
     }
-  }
-
-  void detach_fd_watch() {
-    if (fd_watch_id != 0) {
-      g_source_remove(fd_watch_id);
-      fd_watch_id = 0;
-    }
-    watched_fd = -1;
-  }
-
-  void attach_fd_watch() {
-    if (!session) {
-      detach_fd_watch();
-      return;
-    }
-    int fd = session->master_fd();
-    if (fd == watched_fd && fd_watch_id != 0) return;
-    detach_fd_watch();
-    if (fd < 0) return;
-
-    watched_fd = fd;
-    auto* weak = new std::weak_ptr<TermWidgetState>(weak_from_this());
-    fd_watch_id = g_unix_fd_add_full(
-        G_PRIORITY_DEFAULT,
-        fd,
-        static_cast<GIOCondition>(G_IO_IN | G_IO_HUP | G_IO_ERR),
-        [](gint /*fd*/, GIOCondition /*cond*/, gpointer data) -> gboolean {
-          auto* w = static_cast<std::weak_ptr<TermWidgetState>*>(data);
-          auto st = w ? w->lock() : nullptr;
-          if (!st || !st->session) return G_SOURCE_REMOVE;
-          int prev_sb = st->session->scrollback_lines();
-          st->session->read_available();
-          int new_sb = st->session->scrollback_lines();
-          if (st->scroll_offset > 0 && new_sb > prev_sb) {
-            st->scroll_offset = std::min(new_sb, st->scroll_offset + (new_sb - prev_sb));
-          }
-          st->queue_draw();
-          if (st->session->master_fd() < 0) {
-            st->fd_watch_id = 0;
-            st->watched_fd = -1;
-            return G_SOURCE_REMOVE;
-          }
-          return G_SOURCE_CONTINUE;
-        },
-        weak,
-        [](gpointer data) { delete static_cast<std::weak_ptr<TermWidgetState>*>(data); });
   }
 
   void ensure_font_metrics(GtkWidget* widget) {
@@ -178,122 +129,60 @@ struct TermWidgetState : std::enable_shared_from_this<TermWidgetState> {
     if (session && session_id == new_id) {
       if (!new_cwd.empty()) cwd = new_cwd;
       session->set_palette(palette);
-      attach_fd_watch();
       return;
     }
 
     if (session) {
-      session->set_callbacks({});
+      session->set_view_callback({});
     }
-    detach_fd_watch();
 
     session_id = new_id;
     cwd = new_cwd;
     scroll_offset = 0;
     has_selection = false;
     selecting = false;
+    pending_sb_delta.store(0, std::memory_order_relaxed);
 
     TerminalStartOptions opts;
     opts.cwd = cwd;
     opts.rows = last_rows;
     opts.cols = last_cols;
 
-    bool created = false;
-    session = manager->get_or_create(session_id, opts, &created);
+    session = manager->get_or_create(session_id, opts);
     if (!session) return;
 
     session->set_palette(palette);
     session->resize(last_rows, last_cols);
 
     std::weak_ptr<TermWidgetState> weak = weak_from_this();
-    TerminalCallbacks cbs;
-    cbs.on_damage = [weak]() {
-      auto* w = new std::weak_ptr<TermWidgetState>(weak);
-      g_idle_add_full(
-          G_PRIORITY_HIGH_IDLE,
-          [](gpointer data) -> gboolean {
-            auto* wp = static_cast<std::weak_ptr<TermWidgetState>*>(data);
-            if (auto st = wp ? wp->lock() : nullptr) st->queue_draw();
-            return G_SOURCE_REMOVE;
-          },
-          w,
-          [](gpointer data) { delete static_cast<std::weak_ptr<TermWidgetState>*>(data); });
-    };
-    cbs.on_title = [weak](const std::string& title) {
-      struct Box {
-        std::weak_ptr<TermWidgetState> wp;
-        std::string title;
-      };
-      auto* box = new Box{weak, title};
-      g_idle_add_full(
-          G_PRIORITY_DEFAULT_IDLE,
-          [](gpointer data) -> gboolean {
-            auto* b = static_cast<Box*>(data);
-            if (auto st = b->wp.lock()) {
-              cppsh::NativeValue::Object ev;
-              ev["title"] = cppsh::NativeValue(b->title);
-              st->emit_simple("title", std::move(ev));
-            }
-            return G_SOURCE_REMOVE;
-          },
-          box,
-          [](gpointer data) { delete static_cast<Box*>(data); });
-    };
-    cbs.on_exit = [weak](int code) {
-      struct Box {
-        std::weak_ptr<TermWidgetState> wp;
-        int code;
-      };
-      auto* box = new Box{weak, code};
-      g_idle_add_full(
-          G_PRIORITY_DEFAULT_IDLE,
-          [](gpointer data) -> gboolean {
-            auto* b = static_cast<Box*>(data);
-            if (auto st = b->wp.lock()) {
-              cppsh::NativeValue::Object ev;
-              ev["exitCode"] = cppsh::NativeValue(static_cast<double>(b->code));
-              st->emit_simple("exit", std::move(ev));
-              st->queue_draw();
-            }
-            return G_SOURCE_REMOVE;
-          },
-          box,
-          [](gpointer data) { delete static_cast<Box*>(data); });
-    };
-    cbs.on_bell = [weak]() {
-      auto* w = new std::weak_ptr<TermWidgetState>(weak);
-      g_idle_add_full(
-          G_PRIORITY_DEFAULT_IDLE,
-          [](gpointer data) -> gboolean {
-            auto* wp = static_cast<std::weak_ptr<TermWidgetState>*>(data);
-            if (auto st = wp ? wp->lock() : nullptr) {
-              st->emit_simple("bell");
-            }
-            return G_SOURCE_REMOVE;
-          },
-          w,
-          [](gpointer data) { delete static_cast<std::weak_ptr<TermWidgetState>*>(data); });
-    };
-    session->set_callbacks(std::move(cbs));
-
-    // Drain any output buffered while detached.
-    session->read_available();
-    attach_fd_watch();
-
-    if (!created) {
-      // Sync existing title/exit status to newly attached view.
-      std::string t = session->title();
-      if (!t.empty()) {
-        cppsh::NativeValue::Object ev;
-        ev["title"] = cppsh::NativeValue(std::move(t));
-        emit_simple("title", std::move(ev));
+    session->set_view_callback([weak](int sb_delta) {
+      auto st = weak.lock();
+      if (!st) return;
+      if (sb_delta > 0) {
+        st->pending_sb_delta.fetch_add(sb_delta, std::memory_order_relaxed);
       }
-      if (session->has_exited()) {
-        cppsh::NativeValue::Object ev;
-        ev["exitCode"] = cppsh::NativeValue(static_cast<double>(session->exit_code()));
-        emit_simple("exit", std::move(ev));
+      if (!st->draw_pending.exchange(true, std::memory_order_acq_rel)) {
+        auto* w = new std::weak_ptr<TermWidgetState>(weak);
+        g_idle_add_full(
+            G_PRIORITY_HIGH_IDLE,
+            [](gpointer data) -> gboolean {
+              auto* wp = static_cast<std::weak_ptr<TermWidgetState>*>(data);
+              if (auto s = wp ? wp->lock() : nullptr) {
+                s->draw_pending.store(false, std::memory_order_release);
+                int delta = s->pending_sb_delta.exchange(0, std::memory_order_acq_rel);
+                if (delta > 0 && s->scroll_offset > 0 && s->session) {
+                  s->scroll_offset =
+                      std::min(s->session->scrollback_lines(), s->scroll_offset + delta);
+                }
+                s->queue_draw();
+              }
+              return G_SOURCE_REMOVE;
+            },
+            w,
+            [](gpointer data) { delete static_cast<std::weak_ptr<TermWidgetState>*>(data); });
       }
-    }
+    });
+
     queue_draw();
   }
 
@@ -702,10 +591,9 @@ void show_context_menu(const std::shared_ptr<TermWidgetState>& st, GtkWidget* ar
   });
   add_btn("Restart Shell", true, [w = st->weak_from_this()]() {
     if (auto s = w.lock()) {
-      if (s->session) {
+      if (s->manager && !s->session_id.empty()) {
         s->scroll_offset = 0;
-        s->session->restart(s->cwd);
-        s->attach_fd_watch();
+        s->manager->restart(s->session_id, s->cwd);
         s->queue_draw();
       }
     }
@@ -778,28 +666,6 @@ void apply_props(const std::shared_ptr<TermWidgetState>& st,
   if (new_session_id.empty()) new_session_id = "default";
   st->bind_session(new_session_id, new_cwd);
 
-  if (auto it = props.find("restartNonce"); it != props.end() && it->second.is_number()) {
-    int n = static_cast<int>(it->second.as_number());
-    if (n != st->last_restart_nonce) {
-      st->last_restart_nonce = n;
-      if (n > 0 && st->session) {
-        st->scroll_offset = 0;
-        st->session->restart(new_cwd);
-        st->attach_fd_watch();
-      }
-    }
-  }
-  if (auto it = props.find("clearNonce"); it != props.end() && it->second.is_number()) {
-    int n = static_cast<int>(it->second.as_number());
-    if (n != st->last_clear_nonce) {
-      st->last_clear_nonce = n;
-      if (n > 0 && st->session) {
-        st->scroll_offset = 0;
-        st->session->clear_scrollback();
-      }
-    }
-  }
-
   st->queue_draw();
 }
 
@@ -846,15 +712,14 @@ cppsh::linux_platform::NativeWidgetFactory create_terminal_widget_factory(
         [](gpointer data, GClosure*) { delete static_cast<std::weak_ptr<TermWidgetState>*>(data); },
         static_cast<GConnectFlags>(0));
 
-    // Clean up popover & fd watch on destroy
+    // Clean up popover & view callback on destroy
     g_signal_connect_data(
         area,
         "destroy",
         G_CALLBACK(+[](GtkWidget*, gpointer data) {
           auto* wp = static_cast<std::weak_ptr<TermWidgetState>*>(data);
           if (auto s = wp ? wp->lock() : nullptr) {
-            s->detach_fd_watch();
-            if (s->session) s->session->set_callbacks({});
+            if (s->session) s->session->set_view_callback({});
             if (s->ctx_popover) {
               gtk_widget_unparent(s->ctx_popover);
               s->ctx_popover = nullptr;

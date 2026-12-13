@@ -5,6 +5,7 @@
 #include <vterm.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -13,8 +14,13 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+namespace cppsh {
+class Engine;
+}
 
 namespace cppsh::ade {
 
@@ -114,9 +120,15 @@ class TerminalSession {
   void stop();
 
   void set_callbacks(TerminalCallbacks callbacks);
+  /// Optional view observer invoked on screen damage with scrollback line delta.
+  /// Independent of `set_callbacks` so attaching/detaching views never clobbers
+  /// `TerminalManager` lifecycle callbacks.
+  void set_view_callback(std::function<void(int scrollback_delta)> cb);
   void set_palette(const TerminalPalette& palette);
 
   [[nodiscard]] int master_fd() const noexcept;
+  /// Linux pidfd that becomes readable when the child exits (or -1 if unavailable).
+  [[nodiscard]] int pid_fd() const noexcept;
   [[nodiscard]] bool is_running() const noexcept;
   [[nodiscard]] bool has_exited() const noexcept;
   [[nodiscard]] int exit_code() const noexcept;
@@ -180,6 +192,7 @@ class TerminalSession {
   VTermState* state_ = nullptr;
 
   int master_fd_ = -1;
+  int pid_fd_ = -1;
   int child_pid_ = -1;
   int rows_ = 24;
   int cols_ = 80;
@@ -201,6 +214,7 @@ class TerminalSession {
   std::deque<TerminalRow> scrollback_;
 
   TerminalCallbacks callbacks_;
+  std::function<void(int scrollback_delta)> view_callback_;
 
   // Transient notification flags gathered while holding mu_ and dispatched after unlock.
   bool dirty_flag_ = false;
@@ -209,26 +223,54 @@ class TerminalSession {
   bool exit_changed_flag_ = false;
 };
 
-/// Persistent multi-session terminal manager (keeps shells alive across drawer hides/thread switches).
+using TerminalEventSink = std::function<void(const std::string& event, NativeValue payload)>;
+
+/// Persistent multi-session terminal manager with a dedicated background poll thread
+/// that drains PTY output, parses libvterm, and reaps exiting shells off the GTK main thread.
 class TerminalManager {
  public:
-  TerminalManager() = default;
+  TerminalManager();
   ~TerminalManager();
 
   TerminalManager(const TerminalManager&) = delete;
   TerminalManager& operator=(const TerminalManager&) = delete;
 
+  void set_engine(cppsh::Engine* engine);
+  void set_event_sink(TerminalEventSink sink);
+
   std::shared_ptr<TerminalSession> get_or_create(const std::string& session_id,
                                                  const TerminalStartOptions& opts,
                                                  bool* created_out = nullptr);
   std::shared_ptr<TerminalSession> find(const std::string& session_id) const;
+  bool restart(const std::string& session_id, const std::string& cwd = {});
+  bool clear(const std::string& session_id);
   bool close(const std::string& session_id);
   std::vector<std::string> list_ids() const;
   void shutdown_all();
 
  private:
+  class PollerPauseGuard;
+
+  void ensure_poller_started_locked();
+  void wake_poller() noexcept;
+  void poller_loop();
+  void emit_event(const std::string& event, NativeValue payload);
+  void attach_session_callbacks(const std::shared_ptr<TerminalSession>& session);
+
   mutable std::mutex mu_;
+  std::condition_variable paused_cv_;
+  std::condition_variable resume_cv_;
   std::unordered_map<std::string, std::shared_ptr<TerminalSession>> sessions_;
+
+  cppsh::Engine* engine_ = nullptr;
+  TerminalEventSink event_sink_;
+
+  int wake_fd_ = -1;
+  bool poller_running_ = false;
+  bool poller_stop_ = false;
+  bool poller_in_poll_ = false;
+  int pause_count_ = 0;
+  std::thread poller_thread_;
 };
 
 /// Registers the `host/terminal` NativeRegistry module for JS tab/session management.

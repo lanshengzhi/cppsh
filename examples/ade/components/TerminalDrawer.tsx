@@ -21,7 +21,7 @@ import {
   threadWorkspaceCwd,
   workspacePath,
 } from "../store";
-import { Badge, IconButton } from "../ui/primitives";
+import { IconButton } from "../ui/primitives";
 
 interface TerminalTab {
   id: string;
@@ -29,10 +29,6 @@ interface TerminalTab {
   label: string;
   title: string;
   cwd: string;
-  exited: boolean;
-  exitCode: number | null;
-  restartNonce: number;
-  clearNonce: number;
 }
 
 const DARK_ANSI = [
@@ -79,9 +75,85 @@ const activeTabByThread = signal<Record<string, string>>({});
 const terminalHostMod = signal<TerminalHostModule | null>(null);
 const terminalHostChecked = signal(false);
 
+let hostListenersBound = false;
+
+function patchTab(sessionId: string, updater: (t: TerminalTab) => TerminalTab): void {
+  tabsByThread.update((map) => {
+    let changed = false;
+    const next: Record<string, TerminalTab[]> = {};
+    for (const [k, list] of Object.entries(map)) {
+      next[k] = list.map((t) => {
+        if (t.sessionId !== sessionId) return t;
+        changed = true;
+        return updater(t);
+      });
+    }
+    return changed ? next : map;
+  });
+}
+
+function closeTab(tab: TerminalTab): void {
+  const map = tabsByThread();
+  const key =
+    Object.keys(map).find((k) => map[k]?.some((t) => t.sessionId === tab.sessionId)) ??
+    currentThreadKey();
+  const mod = terminalHostMod();
+  if (mod) {
+    try {
+      mod.close(tab.sessionId);
+    } catch {
+      // Ignore close errors
+    }
+  }
+  const list = (tabsByThread()[key] ?? []).filter((t) => t.sessionId !== tab.sessionId);
+  tabsByThread.update((prev) => ({ ...prev, [key]: list }));
+  if (list.length === 0) {
+    activeTabByThread.update((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    if (key === currentThreadKey()) {
+      terminalOpen.set(false);
+      persistPrefs();
+    }
+  } else if (activeTabByThread()[key] === tab.id) {
+    const nextId = list[list.length - 1].id;
+    activeTabByThread.update((prev) => ({ ...prev, [key]: nextId }));
+  }
+}
+
 void loadTerminalHost().then((mod) => {
   terminalHostMod.set(mod);
   terminalHostChecked.set(true);
+  if (mod && typeof mod.on === "function" && !hostListenersBound) {
+    hostListenersBound = true;
+    mod.on("title", (ev) => {
+      const sid = typeof ev?.sessionId === "string" ? ev.sessionId : "";
+      if (!sid) return;
+      const title = typeof ev.title === "string" ? ev.title : "";
+      patchTab(sid, (cur) => ({ ...cur, title }));
+    });
+    mod.on("exit", (ev) => {
+      const sid = typeof ev?.sessionId === "string" ? ev.sessionId : "";
+      if (!sid) return;
+      // Shell exited (`exit` / Ctrl+D): close its tab like a standard terminal,
+      // hiding the drawer when the active thread's last shell exits.
+      const exitedTab = Object.values(tabsByThread())
+        .flat()
+        .find((t) => t.sessionId === sid);
+      if (exitedTab) {
+        closeTab(exitedTab);
+      } else {
+        try {
+          mod.close(sid);
+        } catch {
+          // Ignore close errors
+        }
+      }
+    });
+  }
 });
 
 function currentThreadKey(): string {
@@ -105,10 +177,6 @@ function ensureTabForThread(threadKey: string): TerminalTab {
     label: `Shell ${seq}`,
     title: "",
     cwd: currentCwd(),
-    exited: false,
-    exitCode: null,
-    restartNonce: 0,
-    clearNonce: 0,
   };
   tabsByThread.update((map) => ({ ...map, [threadKey]: [tab] }));
   activeTabByThread.update((map) => ({ ...map, [threadKey]: tab.id }));
@@ -229,73 +297,32 @@ export function TerminalDrawer() {
       label: `Shell ${list.length + 1}`,
       title: "",
       cwd: currentCwd(),
-      exited: false,
-      exitCode: null,
-      restartNonce: 0,
-      clearNonce: 0,
     };
     tabsByThread.update((map) => ({ ...map, [key]: [...(map[key] ?? []), tab] }));
     activeTabByThread.update((map) => ({ ...map, [key]: tab.id }));
   };
 
-  const closeTab = (tab: TerminalTab) => {
-    const key = threadKey();
-    const mod = terminalHostMod();
-    if (mod) {
-      try {
-        mod.close(tab.sessionId);
-      } catch {
-        // Ignore close errors
-      }
-    }
-    const list = (tabsByThread()[key] ?? []).filter((t) => t.id !== tab.id);
-    tabsByThread.update((map) => ({ ...map, [key]: list }));
-    if (list.length === 0) {
-      activeTabByThread.update((map) => {
-        const next = { ...map };
-        delete next[key];
-        return next;
-      });
-      terminalOpen.set(false);
-      persistPrefs();
-    } else if (activeTabByThread()[key] === tab.id) {
-      activeTabByThread.update((map) => ({ ...map, [key]: list[list.length - 1].id }));
-    }
-  };
-
-  const patchTab = (sessionId: string, updater: (t: TerminalTab) => TerminalTab) => {
-    tabsByThread.update((map) => {
-      let changed = false;
-      const next: Record<string, TerminalTab[]> = {};
-      for (const [k, list] of Object.entries(map)) {
-        next[k] = list.map((t) => {
-          if (t.sessionId !== sessionId) return t;
-          changed = true;
-          return updater(t);
-        });
-      }
-      return changed ? next : map;
-    });
-  };
-
   const clearActive = () => {
     const t = activeTab();
     if (!t) return;
-    patchTab(t.sessionId, (cur) => ({ ...cur, clearNonce: cur.clearNonce + 1 }));
+    try {
+      terminalHostMod()?.clear(t.sessionId);
+    } catch {
+      // Ignore clear errors
+    }
     nativeRef()?.focus();
   };
 
   const restartActive = () => {
     const t = activeTab();
     if (!t) return;
-    const cwd = currentCwd();
-    patchTab(t.sessionId, (cur) => ({
-      ...cur,
-      cwd: cwd || cur.cwd,
-      exited: false,
-      exitCode: null,
-      restartNonce: cur.restartNonce + 1,
-    }));
+    const cwd = currentCwd() || t.cwd;
+    patchTab(t.sessionId, (cur) => ({ ...cur, cwd }));
+    try {
+      terminalHostMod()?.restart(t.sessionId, cwd);
+    } catch {
+      // Ignore restart errors
+    }
     nativeRef()?.focus();
   };
 
@@ -313,27 +340,16 @@ export function TerminalDrawer() {
       cursor: isDark ? "#b4cbff" : "#26384e",
       selectionBg: isDark ? "#273552" : "#cbdcf2",
       ansi: isDark ? DARK_ANSI : LIGHT_ANSI,
-      restartNonce: t?.restartNonce ?? 0,
-      clearNonce: t?.clearNonce ?? 0,
     };
   });
 
   const handleNativeEvent = (ev: Record<string, unknown>) => {
     const type = typeof ev.type === "string" ? ev.type : "";
-    const sid = typeof ev.sessionId === "string" ? ev.sessionId : "";
     if (type === "shortcut") {
       const key = typeof ev.key === "string" ? ev.key : "";
       if (key === "ctrl+j" || key === "ctrl+`") {
         toggleTerminalDrawer();
       }
-      return;
-    }
-    if (type === "title" && sid) {
-      const title = typeof ev.title === "string" ? ev.title : "";
-      patchTab(sid, (cur) => ({ ...cur, title }));
-    } else if (type === "exit" && sid) {
-      const code = typeof ev.exitCode === "number" ? ev.exitCode : 0;
-      patchTab(sid, (cur) => ({ ...cur, exited: true, exitCode: code }));
     }
   };
 
@@ -400,11 +416,7 @@ export function TerminalDrawer() {
                         width: 6,
                         height: 6,
                         borderRadius: 3,
-                        backgroundColor: tab().exited
-                          ? tab().exitCode === 0
-                            ? theme().textMuted
-                            : theme().danger
-                          : theme().success,
+                        backgroundColor: theme().success,
                       }}
                     />
                     <Text
@@ -418,12 +430,6 @@ export function TerminalDrawer() {
                     >
                       {displayTitle()}
                     </Text>
-                    <If when={tab().exited}>
-                      <Badge
-                        label={`exit ${tab().exitCode ?? 0}`}
-                        tone={tab().exitCode === 0 ? "neutral" : "danger"}
-                      />
-                    </If>
                     <IconButton
                       svg={ICONS.close}
                       size="xs"

@@ -189,6 +189,7 @@ void shutdown_host(AdeAppState* state) {
   }
 #if CPPSH_ADE_HAS_TERMINAL
   if (state->terminal_manager) {
+    state->terminal_manager->set_engine(nullptr);
     state->terminal_manager->shutdown_all();
   }
 #endif
@@ -231,6 +232,9 @@ void on_activate(GtkApplication* app, gpointer user_data) {
       std::move(sopts), app, GTK_WINDOW(window));
   state->pike_host->set_engine(state->surface->engine());
   state->fs_host->set_engine(state->surface->engine());
+#if CPPSH_ADE_HAS_TERMINAL
+  state->terminal_manager->set_engine(state->surface->engine());
+#endif
   gtk_window_set_child(GTK_WINDOW(window), state->surface->widget());
   state->surface->load_module(state->module_source, state->module_filename);
 

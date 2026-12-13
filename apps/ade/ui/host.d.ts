@@ -118,4 +118,8 @@ declare module "host/terminal" {
   export function write(sessionId: string, data: string): boolean;
   export function clear(sessionId: string): boolean;
   export function restart(sessionId: string, cwd?: string): boolean;
+  export function on(
+    event: "title" | "exit" | "bell" | (string & {}),
+    listener: (payload: { sessionId: string; title?: string; exitCode?: number }) => void,
+  ): () => void;
 }

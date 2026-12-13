@@ -1,10 +1,15 @@
 #include "terminal_session.hpp"
 
+#include "cppsh/engine/engine.hpp"
+
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pty.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/pidfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -253,11 +258,15 @@ bool TerminalSession::start(const TerminalStartOptions& opts) {
   close(slave);
   master_fd_ = master;
   child_pid_ = static_cast<int>(pid);
+  // pidfd becomes readable as soon as the child exits (even before PTY EOF if a
+  // grandchild inherited the slave fds).
+  pid_fd_ = pidfd_open(pid, 0);
   return true;
 }
 
 bool TerminalSession::restart(const std::string& cwd) {
   TerminalStartOptions opts;
+  std::function<void(int)> view_cb;
   {
     std::lock_guard<std::mutex> lock(mu_);
     opts.cwd = cwd.empty() ? cwd_ : cwd;
@@ -267,7 +276,15 @@ bool TerminalSession::restart(const std::string& cwd) {
     opts.cols = cols_;
     opts.max_scrollback = max_scrollback_;
   }
-  return start(opts);
+  bool ok = start(opts);
+  if (ok) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      view_cb = view_callback_;
+    }
+    if (view_cb) view_cb(0);
+  }
+  return ok;
 }
 
 void TerminalSession::stop_process_locked() {
@@ -310,6 +327,10 @@ void TerminalSession::stop_process_locked() {
     }
     child_pid_ = -1;
   }
+  if (pid_fd_ >= 0) {
+    close(pid_fd_);
+    pid_fd_ = -1;
+  }
 }
 
 void TerminalSession::stop() {
@@ -322,8 +343,14 @@ void TerminalSession::set_callbacks(TerminalCallbacks callbacks) {
   callbacks_ = std::move(callbacks);
 }
 
+void TerminalSession::set_view_callback(std::function<void(int scrollback_delta)> cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  view_callback_ = std::move(cb);
+}
+
 void TerminalSession::set_palette(const TerminalPalette& palette) {
   TerminalCallbacks cbs;
+  std::function<void(int)> view_cb;
   bool changed = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -332,14 +359,23 @@ void TerminalSession::set_palette(const TerminalPalette& palette) {
       apply_palette_locked();
       changed = true;
       cbs = callbacks_;
+      view_cb = view_callback_;
     }
   }
-  if (changed && cbs.on_damage) cbs.on_damage();
+  if (changed) {
+    if (cbs.on_damage) cbs.on_damage();
+    if (view_cb) view_cb(0);
+  }
 }
 
 int TerminalSession::master_fd() const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   return master_fd_;
+}
+
+int TerminalSession::pid_fd() const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return pid_fd_;
 }
 
 bool TerminalSession::is_running() const noexcept {
@@ -373,6 +409,10 @@ void TerminalSession::reap_child_locked(bool block) {
   pid_t r = waitpid(static_cast<pid_t>(child_pid_), &status, block ? 0 : WNOHANG);
   if (r == static_cast<pid_t>(child_pid_)) {
     child_pid_ = -1;
+    if (pid_fd_ >= 0) {
+      close(pid_fd_);
+      pid_fd_ = -1;
+    }
     if (WIFEXITED(status)) {
       exit_code_ = WEXITSTATUS(status);
     } else if (WIFSIGNALED(status)) {
@@ -387,6 +427,10 @@ void TerminalSession::reap_child_locked(bool block) {
     }
   } else if (r < 0 && errno == ECHILD) {
     child_pid_ = -1;
+    if (pid_fd_ >= 0) {
+      close(pid_fd_);
+      pid_fd_ = -1;
+    }
     if (!exited_) {
       exited_ = true;
       exit_changed_flag_ = true;
@@ -397,10 +441,12 @@ void TerminalSession::reap_child_locked(bool block) {
 
 bool TerminalSession::read_available() {
   TerminalCallbacks cbs;
+  std::function<void(int)> view_cb;
   bool dirty = false;
   bool title_changed = false;
   bool bell = false;
   bool exited_now = false;
+  int sb_delta = 0;
   std::string new_title;
   int code = 0;
 
@@ -410,6 +456,7 @@ bool TerminalSession::read_available() {
     title_changed_flag_ = false;
     bell_flag_ = false;
     exit_changed_flag_ = false;
+    const int prev_sb = alt_screen_ ? 0 : static_cast<int>(scrollback_.size());
 
     if (master_fd_ >= 0) {
       char buf[16384];
@@ -424,27 +471,18 @@ bool TerminalSession::read_available() {
         } else if (n == 0) {
           close(master_fd_);
           master_fd_ = -1;
-          reap_child_locked(/*block=*/false);
-          if (!exited_) {
-            exited_ = true;
-            exit_changed_flag_ = true;
-            dirty_flag_ = true;
-          }
+          dirty_flag_ = true;
           break;
         } else {
           if (errno == EAGAIN || errno == EWOULDBLOCK) {
             break;
           }
           if (errno == EINTR) continue;
-          // EIO on Linux PTY master means slave side closed (child exited).
+          // EIO on Linux PTY master means slave side closed. Child termination
+          // is reaped non-blockingly below or once pid_fd_ becomes readable.
           close(master_fd_);
           master_fd_ = -1;
-          reap_child_locked(/*block=*/false);
-          if (!exited_) {
-            exited_ = true;
-            exit_changed_flag_ = true;
-            dirty_flag_ = true;
-          }
+          dirty_flag_ = true;
           break;
         }
       }
@@ -454,6 +492,8 @@ bool TerminalSession::read_available() {
       reap_child_locked(/*block=*/false);
     }
 
+    const int new_sb = alt_screen_ ? 0 : static_cast<int>(scrollback_.size());
+    sb_delta = std::max(0, new_sb - prev_sb);
     dirty = dirty_flag_;
     title_changed = title_changed_flag_;
     bell = bell_flag_;
@@ -461,9 +501,13 @@ bool TerminalSession::read_available() {
     if (title_changed) new_title = title_;
     code = exit_code_;
     cbs = callbacks_;
+    view_cb = view_callback_;
   }
 
-  if (dirty && cbs.on_damage) cbs.on_damage();
+  if (dirty) {
+    if (cbs.on_damage) cbs.on_damage();
+    if (view_cb) view_cb(sb_delta);
+  }
   if (title_changed && cbs.on_title) cbs.on_title(new_title);
   if (bell && cbs.on_bell) cbs.on_bell();
   if (exited_now && cbs.on_exit) cbs.on_exit(code);
@@ -542,6 +586,7 @@ void TerminalSession::resize(int rows, int cols) {
   cols = std::max(4, std::min(cols, 500));
 
   TerminalCallbacks cbs;
+  std::function<void(int)> view_cb;
   bool changed = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -560,12 +605,17 @@ void TerminalSession::resize(int rows, int cols) {
     }
     changed = true;
     cbs = callbacks_;
+    view_cb = view_callback_;
   }
-  if (changed && cbs.on_damage) cbs.on_damage();
+  if (changed) {
+    if (cbs.on_damage) cbs.on_damage();
+    if (view_cb) view_cb(0);
+  }
 }
 
 void TerminalSession::clear_scrollback() {
   TerminalCallbacks cbs;
+  std::function<void(int)> view_cb;
   {
     std::lock_guard<std::mutex> lock(mu_);
     scrollback_.clear();
@@ -577,8 +627,10 @@ void TerminalSession::clear_scrollback() {
       vterm_screen_reset(screen_, 0);
     }
     cbs = callbacks_;
+    view_cb = view_callback_;
   }
   if (cbs.on_damage) cbs.on_damage();
+  if (view_cb) view_cb(0);
 }
 
 TerminalCell TerminalSession::convert_cell_locked(const VTermScreenCell& raw) const {
@@ -866,8 +918,203 @@ int TerminalSession::cb_sb_clear(void* user) {
 
 // --- TerminalManager ---
 
+class TerminalManager::PollerPauseGuard {
+ public:
+  explicit PollerPauseGuard(TerminalManager& mgr) : mgr_(mgr) {
+    std::unique_lock<std::mutex> lock(mgr_.mu_);
+    ++mgr_.pause_count_;
+    if (mgr_.poller_in_poll_) {
+      mgr_.wake_poller();
+      mgr_.paused_cv_.wait(lock, [&]() { return !mgr_.poller_in_poll_; });
+    }
+  }
+
+  ~PollerPauseGuard() {
+    {
+      std::lock_guard<std::mutex> lock(mgr_.mu_);
+      --mgr_.pause_count_;
+    }
+    mgr_.resume_cv_.notify_all();
+    mgr_.wake_poller();
+  }
+
+  PollerPauseGuard(const PollerPauseGuard&) = delete;
+  PollerPauseGuard& operator=(const PollerPauseGuard&) = delete;
+
+ private:
+  TerminalManager& mgr_;
+};
+
+TerminalManager::TerminalManager() {
+  wake_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+}
+
 TerminalManager::~TerminalManager() {
   shutdown_all();
+  if (wake_fd_ >= 0) {
+    ::close(wake_fd_);
+    wake_fd_ = -1;
+  }
+}
+
+void TerminalManager::set_engine(cppsh::Engine* engine) {
+  std::lock_guard<std::mutex> lock(mu_);
+  engine_ = engine;
+}
+
+void TerminalManager::set_event_sink(TerminalEventSink sink) {
+  std::lock_guard<std::mutex> lock(mu_);
+  event_sink_ = std::move(sink);
+}
+
+void TerminalManager::wake_poller() noexcept {
+  if (wake_fd_ < 0) return;
+  uint64_t one = 1;
+  ssize_t r = write(wake_fd_, &one, sizeof(one));
+  (void)r;
+}
+
+void TerminalManager::ensure_poller_started_locked() {
+  if (poller_running_ || wake_fd_ < 0) return;
+  poller_stop_ = false;
+  poller_running_ = true;
+  poller_thread_ = std::thread([this]() { poller_loop(); });
+}
+
+void TerminalManager::emit_event(const std::string& event, NativeValue payload) {
+  TerminalEventSink sink;
+  cppsh::Engine* engine = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    sink = event_sink_;
+    engine = engine_;
+  }
+  if (sink) {
+    sink(event, std::move(payload));
+  } else if (engine) {
+    engine->emit_host_event("host/terminal", event, std::move(payload));
+  }
+}
+
+void TerminalManager::attach_session_callbacks(const std::shared_ptr<TerminalSession>& session) {
+  if (!session) return;
+  const std::string sid = session->id();
+  TerminalCallbacks cbs;
+  cbs.on_title = [this, sid](const std::string& title) {
+    NativeValue::Object ev;
+    ev["sessionId"] = NativeValue(sid);
+    ev["title"] = NativeValue(title);
+    emit_event("title", NativeValue(std::move(ev)));
+  };
+  cbs.on_exit = [this, sid](int code) {
+    NativeValue::Object ev;
+    ev["sessionId"] = NativeValue(sid);
+    ev["exitCode"] = NativeValue(static_cast<double>(code));
+    emit_event("exit", NativeValue(std::move(ev)));
+  };
+  cbs.on_bell = [this, sid]() {
+    NativeValue::Object ev;
+    ev["sessionId"] = NativeValue(sid);
+    emit_event("bell", NativeValue(std::move(ev)));
+  };
+  session->set_callbacks(std::move(cbs));
+}
+
+void TerminalManager::poller_loop() {
+  struct WatchedSession {
+    std::shared_ptr<TerminalSession> session;
+    int master_idx = -1;
+    int pid_idx = -1;
+  };
+
+  std::vector<struct pollfd> pfds;
+  std::vector<WatchedSession> watched;
+
+  for (;;) {
+    pfds.clear();
+    watched.clear();
+    bool needs_fallback_timeout = false;
+
+    {
+      std::unique_lock<std::mutex> lock(mu_);
+      resume_cv_.wait(lock, [&]() { return pause_count_ == 0 || poller_stop_; });
+      if (poller_stop_) {
+        poller_in_poll_ = false;
+        paused_cv_.notify_all();
+        return;
+      }
+
+      struct pollfd wfd {};
+      wfd.fd = wake_fd_;
+      wfd.events = POLLIN;
+      pfds.push_back(wfd);
+
+      watched.reserve(sessions_.size());
+      for (const auto& [_, session] : sessions_) {
+        if (!session) continue;
+        int mfd = session->master_fd();
+        int pfd = session->has_exited() ? -1 : session->pid_fd();
+        if (!session->has_exited() && pfd < 0) {
+          needs_fallback_timeout = true;
+        }
+        if (mfd < 0 && pfd < 0) continue;
+
+        WatchedSession ws;
+        ws.session = session;
+        if (mfd >= 0) {
+          ws.master_idx = static_cast<int>(pfds.size());
+          struct pollfd p {};
+          p.fd = mfd;
+          p.events = POLLIN | POLLHUP | POLLERR;
+          pfds.push_back(p);
+        }
+        if (pfd >= 0) {
+          ws.pid_idx = static_cast<int>(pfds.size());
+          struct pollfd p {};
+          p.fd = pfd;
+          p.events = POLLIN | POLLHUP | POLLERR;
+          pfds.push_back(p);
+        }
+        watched.push_back(std::move(ws));
+      }
+
+      poller_in_poll_ = true;
+    }
+
+    int timeout_ms = needs_fallback_timeout ? 25 : -1;
+    int r = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), timeout_ms);
+
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      poller_in_poll_ = false;
+      paused_cv_.notify_all();
+      if (poller_stop_) return;
+    }
+
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      continue;
+    }
+
+    if ((pfds[0].revents & POLLIN) != 0) {
+      uint64_t val = 0;
+      while (read(wake_fd_, &val, sizeof(val)) > 0) {}
+    }
+
+    for (const auto& ws : watched) {
+      bool ready = false;
+      if (ws.master_idx >= 0 && pfds[static_cast<size_t>(ws.master_idx)].revents != 0) {
+        ready = true;
+      }
+      if (ws.pid_idx >= 0 && pfds[static_cast<size_t>(ws.pid_idx)].revents != 0) {
+        ready = true;
+      }
+      if (ready || (r == 0 && needs_fallback_timeout)) {
+        ws.session->read_available();
+      }
+    }
+  }
 }
 
 std::shared_ptr<TerminalSession> TerminalManager::get_or_create(const std::string& session_id,
@@ -877,17 +1124,20 @@ std::shared_ptr<TerminalSession> TerminalManager::get_or_create(const std::strin
   bool created = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
+    ensure_poller_started_locked();
     auto it = sessions_.find(session_id);
     if (it != sessions_.end()) {
       session = it->second;
     } else {
       session = std::make_shared<TerminalSession>(session_id);
+      attach_session_callbacks(session);
       sessions_.emplace(session_id, session);
       created = true;
     }
   }
   if (created) {
     session->start(opts);
+    wake_poller();
   }
   if (created_out) *created_out = created;
   return session;
@@ -899,18 +1149,36 @@ std::shared_ptr<TerminalSession> TerminalManager::find(const std::string& sessio
   return it != sessions_.end() ? it->second : nullptr;
 }
 
+bool TerminalManager::restart(const std::string& session_id, const std::string& cwd) {
+  std::shared_ptr<TerminalSession> session = find(session_id);
+  if (!session) return false;
+  PollerPauseGuard pause(*this);
+  return session->restart(cwd);
+}
+
+bool TerminalManager::clear(const std::string& session_id) {
+  std::shared_ptr<TerminalSession> session = find(session_id);
+  if (!session) return false;
+  session->clear_scrollback();
+  return true;
+}
+
 bool TerminalManager::close(const std::string& session_id) {
   std::shared_ptr<TerminalSession> session;
   {
-    std::lock_guard<std::mutex> lock(mu_);
-    auto it = sessions_.find(session_id);
-    if (it == sessions_.end()) return false;
-    session = std::move(it->second);
-    sessions_.erase(it);
-  }
-  if (session) {
-    session->set_callbacks({});
-    session->stop();
+    PollerPauseGuard pause(*this);
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      auto it = sessions_.find(session_id);
+      if (it == sessions_.end()) return false;
+      session = std::move(it->second);
+      sessions_.erase(it);
+    }
+    if (session) {
+      session->set_callbacks({});
+      session->set_view_callback({});
+      session->stop();
+    }
   }
   return true;
 }
@@ -924,6 +1192,21 @@ std::vector<std::string> TerminalManager::list_ids() const {
 }
 
 void TerminalManager::shutdown_all() {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    poller_stop_ = true;
+    if (poller_running_) {
+      poller_running_ = false;
+      to_join = std::move(poller_thread_);
+    }
+  }
+  resume_cv_.notify_all();
+  wake_poller();
+  if (to_join.joinable()) {
+    to_join.join();
+  }
+
   std::unordered_map<std::string, std::shared_ptr<TerminalSession>> drained;
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -932,6 +1215,7 @@ void TerminalManager::shutdown_all() {
   for (auto& [_, session] : drained) {
     if (session) {
       session->set_callbacks({});
+      session->set_view_callback({});
       session->stop();
     }
   }
@@ -970,21 +1254,14 @@ void register_host_terminal(NativeRegistry& registry, std::shared_ptr<TerminalMa
 
   mod.fn("clear", [manager](std::span<const NativeValue> args) -> NativeValue {
     if (args.empty() || !args[0].is_string()) return NativeValue(false);
-    if (auto s = manager->find(args[0].as_string())) {
-      s->clear_scrollback();
-      return NativeValue(true);
-    }
-    return NativeValue(false);
+    return NativeValue(manager->clear(args[0].as_string()));
   });
 
   mod.fn("restart", [manager](std::span<const NativeValue> args) -> NativeValue {
     if (args.empty() || !args[0].is_string()) return NativeValue(false);
     std::string cwd;
     if (args.size() >= 2 && args[1].is_string()) cwd = args[1].as_string();
-    if (auto s = manager->find(args[0].as_string())) {
-      return NativeValue(s->restart(cwd));
-    }
-    return NativeValue(false);
+    return NativeValue(manager->restart(args[0].as_string(), cwd));
   });
 }
 
