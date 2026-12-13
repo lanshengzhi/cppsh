@@ -32,6 +32,7 @@ import {
 } from "../pike/protocol";
 import {
   activeThread,
+  composerFocused,
   composerText,
   deleteStashedDraft,
   isStreaming,
@@ -812,6 +813,8 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
           onChangeText={handleTextChange}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
+          onFocus={() => composerFocused.set(true)}
+          onBlur={() => composerFocused.set(false)}
           style={{
             minHeight: 42,
             fontSize: 13.5,

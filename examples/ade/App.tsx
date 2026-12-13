@@ -43,6 +43,7 @@ import {
 import {
   activeThread,
   activeThreadId,
+  composerFocused,
   composerText,
   createNewThread,
   daemonConnectionState,
@@ -50,6 +51,7 @@ import {
   initialWindowGeometry,
   inspectorOpen,
   inspectorWidth,
+  jumpToThreadIndex,
   paletteOpen,
   pendingAttachments,
   persistPrefs,
@@ -57,10 +59,13 @@ import {
   pikeAvailable,
   pikeDaemonStatus,
   pushLog,
+  recordActiveDraftText,
+  shortcutsHelpOpen,
   showToast,
   sidebarOpen,
   sidebarWidth,
   statusToast,
+  stepActiveThread,
   stickToBottom,
   theme,
   transportMode,
@@ -195,6 +200,26 @@ function App() {
       handler: () => toggleTerminalDrawer(),
     },
     {
+      keys: "mod+/",
+      when: "always",
+      handler: () => shortcutsHelpOpen.update((v) => !v),
+    },
+    {
+      keys: "alt+arrowup",
+      when: "always",
+      handler: () => stepActiveThread(-1),
+    },
+    {
+      keys: "alt+arrowdown",
+      when: "always",
+      handler: () => stepActiveThread(1),
+    },
+    ...([1, 2, 3, 4, 5, 6, 7, 8, 9] as const).map((n) => ({
+      keys: `mod+${n}`,
+      when: "always" as const,
+      handler: () => jumpToThreadIndex(n - 1),
+    })),
+    {
       keys: "/",
       when: "notEditing",
       handler: () => focusComposerFn(),
@@ -204,6 +229,10 @@ function App() {
       when: "always",
       preventDefault: false,
       handler: () => {
+        if (shortcutsHelpOpen()) {
+          shortcutsHelpOpen.set(false);
+          return;
+        }
         if (paletteOpen()) return;
         if (findOpen()) {
           findOpen.set(false);
@@ -399,11 +428,32 @@ function App() {
       height={initialWindowGeometry.height}
       maximized={initialWindowGeometry.maximized}
       titlebarStyle="custom"
-      titlebarHeight={40}
+      titlebarHeight={44}
       onFileDrop={handleFileDrop}
       onBoundsChange={handleWindowBoundsChange}
     >
       <View
+        onKeyDown={(ev: KeyEvent) => {
+          // t3code Type-to-Focus: typing printable text outside any input/modal focuses Composer
+          if (
+            composerFocused() ||
+            findOpen() ||
+            paletteOpen() ||
+            shortcutsHelpOpen() ||
+            ev.ctrl ||
+            ev.meta ||
+            ev.alt
+          ) {
+            return;
+          }
+          if (ev.key.length === 1 && ev.key !== " ") {
+            ev.preventDefault();
+            const next = composerText() + ev.key;
+            composerText.set(next);
+            recordActiveDraftText(next);
+            focusComposerFn();
+          }
+        }}
         style={{
           flex: 1,
           flexDirection: "column",

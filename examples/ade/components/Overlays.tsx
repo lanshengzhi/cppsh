@@ -26,6 +26,7 @@ import {
   persistPrefs,
   pikeAvailable,
   selectProject,
+  shortcutsHelpOpen,
   showToast,
   theme,
   themeOverride,
@@ -80,6 +81,14 @@ export function Overlays(props: { onFocusComposer: () => void }) {
           else createNewThread({ projectPath: proj || undefined });
           props.onFocusComposer();
         },
+      },
+      {
+        id: "keyboard-shortcuts",
+        category: "Actions",
+        title: "Keyboard Shortcuts",
+        subtitle: "View all navigation, composer, terminal, and panel shortcuts",
+        shortcut: "Ctrl+/",
+        run: () => shortcutsHelpOpen.set(true),
       },
       {
         id: "new-worktree-thread",
@@ -430,6 +439,83 @@ export function Overlays(props: { onFocusComposer: () => void }) {
                 </Each>
               </View>
             </Scroll>
+          </View>
+        </Overlay>
+      </If>
+
+      {/* Keyboard Shortcuts Cheatsheet Overlay (Ctrl+/) */}
+      <If when={shortcutsHelpOpen()}>
+        <Overlay
+          modal={true}
+          dismissOnOutsidePress={true}
+          backdropColor={theme().bgOverlayBackdrop}
+          onDismiss={() => shortcutsHelpOpen.set(false)}
+        >
+          <View
+            style={{
+              width: 560,
+              backgroundColor: theme().bgCard,
+              borderRadius: 14,
+              borderWidth: 1,
+              borderColor: theme().border,
+              padding: 16,
+              gap: 14,
+              boxShadow: theme().shadowModal,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+                <Icon svg={ICONS.spark} size={15} color={theme().accent} />
+                <Text style={{ fontSize: 14, fontWeight: 700, color: theme().text }}>
+                  Keyboard Shortcuts
+                </Text>
+              </View>
+              <Kbd label="Esc" />
+            </View>
+
+            <View style={{ flexDirection: "row", gap: 18 }}>
+              <View style={{ flex: 1, gap: 8 }}>
+                <Text style={{ fontSize: 10, fontWeight: 700, color: theme().textMuted, letterSpacing: 0.7 }}>
+                  NAVIGATION & PANELS
+                </Text>
+                {[
+                  ["Command Palette", "Ctrl+K"],
+                  ["New Thread", "Ctrl+N"],
+                  ["Previous / Next Thread", "Alt+↑ / ↓"],
+                  ["Jump to Thread 1–9", "Ctrl+1..9"],
+                  ["Toggle Sidebar", "Ctrl+Shift+B"],
+                  ["Toggle Diff & Files", "Ctrl+B"],
+                  ["Toggle Terminal", "Ctrl+J"],
+                  ["Find in Thread", "Ctrl+F"],
+                ].map(([label, key]) => (
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={{ fontSize: 12, color: theme().textSecondary }}>{label}</Text>
+                    <Kbd label={key} />
+                  </View>
+                ))}
+              </View>
+
+              <View style={{ flex: 1, gap: 8 }}>
+                <Text style={{ fontSize: 10, fontWeight: 700, color: theme().textMuted, letterSpacing: 0.7 }}>
+                  COMPOSER & TERMINAL
+                </Text>
+                {[
+                  ["Type anywhere to focus", "a–z / /"],
+                  ["Send / Newline", "Enter / Shift+↵"],
+                  ["Prompt History", "↑ / ↓"],
+                  ["Stash Draft", "Ctrl+Shift+S"],
+                  ["File / Skill / Cmd", "@ / $ / /"],
+                  ["Stop Active Run", "Esc"],
+                  ["Terminal Copy / Paste", "Ctrl+Shift+C/V"],
+                  ["Shortcuts Help", "Ctrl+/"],
+                ].map(([label, key]) => (
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <Text style={{ fontSize: 12, color: theme().textSecondary }}>{label}</Text>
+                    <Kbd label={key} />
+                  </View>
+                ))}
+              </View>
+            </View>
           </View>
         </Overlay>
       </If>

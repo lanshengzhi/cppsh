@@ -630,7 +630,28 @@ export function recordActiveDraftText(text: string): void {
 
 export const stickToBottom = signal<boolean>(true);
 export const paletteOpen = signal<boolean>(false);
+export const shortcutsHelpOpen = signal<boolean>(false);
+export const composerFocused = signal<boolean>(false);
 export const windowMaximized = signal<boolean>(initialWindowGeometry.maximized);
+
+export function stepActiveThread(delta: -1 | 1): void {
+  const list = threads();
+  if (list.length <= 1) return;
+  const curIdx = list.findIndex((t) => t.id === activeThreadId());
+  const nextIdx =
+    curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
+  const target = list[nextIdx];
+  if (!target) return;
+  activeThreadId.set(target.id);
+  if (target.projectPath) selectProject(target.projectPath);
+}
+
+export function jumpToThreadIndex(index: number): void {
+  const target = threads()[index];
+  if (!target) return;
+  activeThreadId.set(target.id);
+  if (target.projectPath) selectProject(target.projectPath);
+}
 
 // Pike daemon disconnect / reconnect UX state.
 export type DaemonConnectionState = "connected" | "disconnected" | "reconnecting";
