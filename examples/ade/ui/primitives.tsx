@@ -52,9 +52,9 @@ function buttonMetrics(size: ButtonSize): {
   iconSize: number;
   gap: number;
 } {
-  if (size === "xs") return { px: 7, py: 3, radius: 5, fontSize: 10, iconSize: 10, gap: 4 };
-  if (size === "md") return { px: 12, py: 6, radius: 7, fontSize: 12, iconSize: 12, gap: 6 };
-  return { px: 9, py: 4, radius: 6, fontSize: 11, iconSize: 11, gap: 5 };
+  if (size === "xs") return { px: 7, py: 3, radius: 6, fontSize: 11, iconSize: 11, gap: 4 };
+  if (size === "md") return { px: 12, py: 6, radius: 8, fontSize: 12, iconSize: 13, gap: 6 };
+  return { px: 9, py: 4, radius: 8, fontSize: 11.5, iconSize: 12, gap: 5 };
 }
 
 function buttonColors(variant: ButtonVariant, active: boolean): {
@@ -90,9 +90,9 @@ function buttonColors(variant: ButtonVariant, active: boolean): {
     return {
       bg: t.accentSoft,
       hoverBg: t.accentSoftHover,
-      activeBg: t.bgActiveHover,
-      border: t.accent,
-      hoverBorder: t.accent,
+      activeBg: t.accentSoftHover,
+      border: "transparent",
+      hoverBorder: "transparent",
       fg: t.accentText,
     };
   }
@@ -101,8 +101,8 @@ function buttonColors(variant: ButtonVariant, active: boolean): {
       bg: t.successSoft,
       hoverBg: t.successSoftHover,
       activeBg: t.successSoftHover,
-      border: t.success,
-      hoverBorder: t.success,
+      border: "transparent",
+      hoverBorder: "transparent",
       fg: t.success,
     };
   }
@@ -111,8 +111,8 @@ function buttonColors(variant: ButtonVariant, active: boolean): {
       bg: t.warningSoft,
       hoverBg: t.warningSoftHover,
       activeBg: t.warningSoftHover,
-      border: t.warning,
-      hoverBorder: t.warning,
+      border: "transparent",
+      hoverBorder: "transparent",
       fg: t.warning,
     };
   }
@@ -121,8 +121,8 @@ function buttonColors(variant: ButtonVariant, active: boolean): {
       bg: t.dangerSoft,
       hoverBg: t.dangerSoftHover,
       activeBg: t.dangerSoftHover,
-      border: t.danger,
-      hoverBorder: t.danger,
+      border: "transparent",
+      hoverBorder: "transparent",
       fg: t.danger,
     };
   }
@@ -137,10 +137,10 @@ function buttonColors(variant: ButtonVariant, active: boolean): {
     };
   }
   return {
-    bg: t.bgCardAlt,
+    bg: t.bgCard,
     hoverBg: t.bgHover,
     activeBg: t.bgPressed,
-    border: t.borderSubtle,
+    border: t.border,
     hoverBorder: t.borderHover,
     fg: t.textSecondary,
   };
@@ -267,7 +267,8 @@ export function IconButton(props: IconButtonProps) {
 
   const bg = () => {
     const t = theme();
-    if (active() || variant() === "accent") return t.accentSoft;
+    if (active()) return t.bgActive;
+    if (variant() === "accent") return t.accentSoft;
     if (variant() === "surface") return t.bgCard;
     return "transparent";
   };
@@ -275,21 +276,20 @@ export function IconButton(props: IconButtonProps) {
   const hoverBg = () => {
     const t = theme();
     if (variant() === "danger") return t.dangerSoft;
-    if (active() || variant() === "accent") return t.accentSoftHover;
+    if (variant() === "accent") return t.accentSoftHover;
     return t.bgHover;
   };
 
   const activeBg = () => {
     const t = theme();
     if (variant() === "danger") return t.dangerSoftHover;
-    if (active() || variant() === "accent") return t.bgActiveHover;
+    if (variant() === "accent") return t.accentSoftHover;
     return t.bgPressed;
   };
 
   const borderColor = () => {
     const t = theme();
-    if (active() || variant() === "accent") return t.accent;
-    if (variant() === "surface") return t.borderSubtle;
+    if (variant() === "surface") return t.border;
     return "transparent";
   };
 
@@ -297,8 +297,9 @@ export function IconButton(props: IconButtonProps) {
     if (props.color) return props.color;
     const t = theme();
     if (variant() === "danger") return t.danger;
-    if (active() || variant() === "accent") return t.accentText;
-    return t.textSecondary;
+    if (variant() === "accent") return t.accentText;
+    if (active()) return t.text;
+    return t.textMuted;
   };
 
   return (
@@ -332,9 +333,9 @@ export function IconButton(props: IconButtonProps) {
           alignItems: "center",
           justifyContent: "center",
           padding: pad(),
-          borderRadius: size() === "xs" ? 4 : 6,
+          borderRadius: size() === "xs" ? 5 : 8,
           backgroundColor: bg(),
-          borderWidth: variant() === "surface" || active() || variant() === "accent" ? 1 : 0,
+          borderWidth: variant() === "surface" ? 1 : 0,
           borderColor: borderColor(),
           transition: "background-color 120ms ease-out, border-color 120ms ease-out, opacity 120ms ease-out, outline-color 120ms ease-out",
           focusable: true,
@@ -362,11 +363,11 @@ export function Badge(props: BadgeProps) {
   const tone = () => props.tone ?? "neutral";
   const palette = () => {
     const t = theme();
-    if (tone() === "accent") return { bg: t.accentSoft, border: t.accent, fg: t.accentText };
-    if (tone() === "success") return { bg: t.successSoft, border: t.success, fg: t.success };
-    if (tone() === "warning") return { bg: t.warningSoft, border: t.warning, fg: t.warning };
-    if (tone() === "danger") return { bg: t.dangerSoft, border: t.danger, fg: t.danger };
-    return { bg: t.bgCardAlt, border: t.borderSubtle, fg: t.textSecondary };
+    if (tone() === "accent") return { bg: t.accentSoft, border: "transparent", fg: t.accentText };
+    if (tone() === "success") return { bg: t.successSoft, border: "transparent", fg: t.success };
+    if (tone() === "warning") return { bg: t.warningSoft, border: "transparent", fg: t.warning };
+    if (tone() === "danger") return { bg: t.dangerSoft, border: "transparent", fg: t.danger };
+    return { bg: t.bgHover, border: "transparent", fg: t.textSecondary };
   };
 
   return (
@@ -378,9 +379,9 @@ export function Badge(props: BadgeProps) {
           gap: 4,
           paddingHorizontal: 7,
           paddingVertical: 2,
-          borderRadius: props.pill ? 999 : 5,
+          borderRadius: props.pill ? 999 : 6,
           backgroundColor: palette().bg,
-          borderWidth: 1,
+          borderWidth: 0,
           borderColor: palette().border,
         },
         props.style,
@@ -574,10 +575,10 @@ export function PopoverSurface(props: PopoverSurfaceProps) {
       style={[
         {
           backgroundColor: theme().bgCard,
-          borderRadius: 10,
+          borderRadius: 12,
           borderWidth: 1,
           borderColor: theme().border,
-          padding: 6,
+          padding: 5,
           gap: 2,
           boxShadow: theme().shadowPopover,
         },
