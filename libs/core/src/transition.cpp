@@ -417,4 +417,73 @@ void StyleTransitionState::evaluate_at(double now_ms) {
   current_ = std::move(out);
 }
 
+void FrameTransitionState::reset(const Bounds& frame) noexcept {
+  initialized_ = true;
+  running_ = false;
+  from_ = frame;
+  target_ = frame;
+  current_ = frame;
+  spec_ = LayoutAnimationConfig{};
+  start_ms_ = 0.0;
+}
+
+bool FrameTransitionState::set_target(const Bounds& target,
+                                      const LayoutAnimationConfig& spec,
+                                      double now_ms) {
+  if (!initialized_) {
+    reset(target);
+    return false;
+  }
+
+  if (running_) {
+    evaluate_at(now_ms);
+  }
+
+  if (!spec.active() || current_.approx_equal(target, 0.25f)) {
+    from_ = target;
+    target_ = target;
+    current_ = target;
+    spec_ = spec;
+    running_ = false;
+    return false;
+  }
+
+  if (running_ && target_.approx_equal(target, 0.25f)) {
+    return true;
+  }
+
+  from_ = current_;
+  target_ = target;
+  spec_ = spec;
+  start_ms_ = now_ms;
+  running_ = true;
+  evaluate_at(now_ms);
+  return running_;
+}
+
+bool FrameTransitionState::step(double now_ms) {
+  if (!running_) return false;
+  Bounds prev = current_;
+  evaluate_at(now_ms);
+  return !prev.approx_equal(current_, 0.05f) || !running_;
+}
+
+void FrameTransitionState::evaluate_at(double now_ms) {
+  if (!running_) return;
+  double elapsed = now_ms - start_ms_;
+  if (elapsed >= static_cast<double>(spec_.duration_ms) || spec_.duration_ms <= 0.0f) {
+    current_ = target_;
+    running_ = false;
+    return;
+  }
+  double u = std::clamp(elapsed / static_cast<double>(spec_.duration_ms), 0.0, 1.0);
+  float t = static_cast<float>(eval_easing(spec_.easing, u));
+  current_ = Bounds{
+      lerpf(from_.x, target_.x, t),
+      lerpf(from_.y, target_.y, t),
+      std::max(0.0f, lerpf(from_.width, target_.width, t)),
+      std::max(0.0f, lerpf(from_.height, target_.height, t)),
+  };
+}
+
 }  // namespace cppsh

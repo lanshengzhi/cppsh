@@ -4,6 +4,7 @@
 #include "cppsh/core/desktop.hpp"
 #include "cppsh/core/extension.hpp"
 #include "cppsh/core/style.hpp"
+#include "cppsh/core/transition.hpp"
 #include "cppsh/core/types.hpp"
 
 #include <memory>
@@ -384,6 +385,11 @@ struct OpSetTooltip {
   std::optional<TooltipConfig> tooltip;
 };
 
+struct OpSetLayoutAnimation {
+  NodeId id = kInvalidNodeId;
+  LayoutAnimationConfig config;
+};
+
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -412,6 +418,7 @@ using Op = std::variant<OpCreateElement,
                         OpSetPointerCapture,
                         OpSetFocus,
                         OpSetScrollOffset,
-                        OpSetTooltip>;
+                        OpSetTooltip,
+                        OpSetLayoutAnimation>;
 
 }  // namespace cppsh

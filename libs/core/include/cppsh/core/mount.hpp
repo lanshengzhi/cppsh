@@ -190,6 +190,11 @@ struct MountSetTooltip {
   std::optional<TooltipConfig> tooltip;
 };
 
+struct MountSetLayoutAnimation {
+  NodeId id = kInvalidNodeId;
+  LayoutAnimationConfig config;
+};
+
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -216,7 +221,8 @@ using MountItem = std::variant<MountCreateView,
                                MountSetTextSelection,
                                MountShowMenu,
                                MountCloseMenu,
-                               MountSetTooltip>;
+                               MountSetTooltip,
+                               MountSetLayoutAnimation>;
 
 struct MountBatch {
   uint64_t commit_id = 0;

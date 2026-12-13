@@ -21,6 +21,10 @@ struct CppshViewData {
   cppsh::ViewKind kind = cppsh::ViewKind::View;
   std::shared_ptr<cppsh::linux_platform::SurfaceRenderCache> render_cache;
   cppsh::Bounds frame;
+  bool has_frame = false;
+  cppsh::LayoutAnimationConfig layout_animation;
+  std::unique_ptr<cppsh::FrameTransitionState> frame_transition;
+  guint frame_tick_id = 0;
   cppsh::ViewStyle style;
   bool has_style = false;
   std::unique_ptr<cppsh::StyleTransitionState> style_transition;
@@ -759,6 +763,10 @@ static void cppsh_view_dispose(GObject* object) {
   auto* self = CPPSH_VIEW(object);
   if (self->data) {
     hide_tooltip(self, /*record_warm=*/false);
+    if (self->data->frame_tick_id != 0) {
+      gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->data->frame_tick_id);
+      self->data->frame_tick_id = 0;
+    }
     if (self->data->transition_tick_id != 0) {
       gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->data->transition_tick_id);
       self->data->transition_tick_id = 0;
@@ -2159,19 +2167,96 @@ CppshView* cppsh_view_new(NodeId id,
   return self;
 }
 
+static cppsh::LayoutAnimationConfig resolve_layout_animation(CppshView* self) noexcept {
+  for (GtkWidget* w = GTK_WIDGET(self); w != nullptr; w = gtk_widget_get_parent(w)) {
+    if (!CPPSH_IS_VIEW(w)) break;
+    auto* cv = CPPSH_VIEW(w);
+    if (cv && cv->data && cv->data->layout_animation.active()) {
+      return cv->data->layout_animation;
+    }
+  }
+  return cppsh::LayoutAnimationConfig{};
+}
+
+static gboolean cppsh_view_frame_tick(GtkWidget* widget,
+                                      GdkFrameClock* frame_clock,
+                                      gpointer /*user_data*/) {
+  auto* self = CPPSH_VIEW(widget);
+  auto* d = self ? self->data : nullptr;
+  if (!d || !d->frame_transition || !d->frame_transition->is_running()) {
+    if (d) d->frame_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  const double now_ms =
+      static_cast<double>(frame_clock ? gdk_frame_clock_get_frame_time(frame_clock)
+                                      : g_get_monotonic_time()) /
+      1000.0;
+  if (d->frame_transition->step(now_ms)) {
+    d->frame = d->frame_transition->current();
+    if (GtkWidget* parent = gtk_widget_get_parent(widget)) {
+      gtk_widget_queue_allocate(parent);
+    }
+    gtk_widget_queue_draw(widget);
+  }
+  if (!d->frame_transition->is_running()) {
+    d->frame_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void cppsh_view_set_layout_animation(CppshView* self, LayoutAnimationConfig config) {
+  if (!self || !self->data) return;
+  self->data->layout_animation = config;
+}
+
 void cppsh_view_set_frame(CppshView* self, Bounds frame) {
   if (!self || !self->data) return;
-  bool width_changed = std::fabs(self->data->frame.width - frame.width) > 0.01f;
-  bool height_changed = std::fabs(self->data->frame.height - frame.height) > 0.01f;
-  self->data->frame = frame;
-  if (width_changed && self->data->kind == ViewKind::Text && self->data->prepared_text &&
-      !self->data->prepared_text->has_shaped_runs) {
-    self->data->text_nodes_built = false;
+  auto* d = self->data;
+  bool width_changed = std::fabs(d->frame.width - frame.width) > 0.01f;
+  bool height_changed = std::fabs(d->frame.height - frame.height) > 0.01f;
+
+  if (!d->has_frame) {
+    d->has_frame = true;
+    d->frame = frame;
+    if (d->frame_transition) {
+      d->frame_transition->reset(frame);
+    }
+  } else {
+    cppsh::LayoutAnimationConfig la = resolve_layout_animation(self);
+    if (la.active() || d->frame_transition) {
+      if (!d->frame_transition) {
+        d->frame_transition = std::make_unique<cppsh::FrameTransitionState>();
+        d->frame_transition->reset(d->frame);
+      }
+      GdkFrameClock* clock = gtk_widget_get_frame_clock(GTK_WIDGET(self));
+      const double now_ms =
+          static_cast<double>(clock ? gdk_frame_clock_get_frame_time(clock)
+                                    : g_get_monotonic_time()) /
+          1000.0;
+      bool running = d->frame_transition->set_target(frame, la, now_ms);
+      d->frame = d->frame_transition->current();
+      if (running) {
+        if (d->frame_tick_id == 0) {
+          d->frame_tick_id = gtk_widget_add_tick_callback(
+              GTK_WIDGET(self), cppsh_view_frame_tick, nullptr, nullptr);
+        }
+      } else if (d->frame_tick_id != 0) {
+        gtk_widget_remove_tick_callback(GTK_WIDGET(self), d->frame_tick_id);
+        d->frame_tick_id = 0;
+      }
+    } else {
+      d->frame = frame;
+    }
+  }
+
+  if (width_changed && d->kind == ViewKind::Text && d->prepared_text &&
+      !d->prepared_text->has_shaped_runs) {
+    d->text_nodes_built = false;
   }
   if ((width_changed || height_changed) &&
-      (self->data->kind == ViewKind::Image || self->data->kind == ViewKind::Icon) &&
-      !self->data->loaded_image_source.empty() &&
-      is_svg_source(self->data->loaded_image_source)) {
+      (d->kind == ViewKind::Image || d->kind == ViewKind::Icon) &&
+      !d->loaded_image_source.empty() && is_svg_source(d->loaded_image_source)) {
     cppsh_view_refresh_media(self, /*source_changed=*/false);
   }
   if (GtkWidget* parent = gtk_widget_get_parent(GTK_WIDGET(self))) {

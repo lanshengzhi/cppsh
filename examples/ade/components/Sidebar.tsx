@@ -183,7 +183,7 @@ function LifecycleGroups(props: {
 }) {
   const groups = () => groupThreadsByLifecycle(threadsForProject(props.projectPath));
   return (
-    <View style={{ gap: 4 }}>
+    <View animateLayout={{ duration: 150, easing: "ease-out" }} style={{ gap: 4 }}>
       <Each of={groups()} key={(g) => g.section}>
         {(group) => (
           <View style={{ gap: 2 }}>

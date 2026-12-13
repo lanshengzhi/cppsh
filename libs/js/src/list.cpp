@@ -465,6 +465,180 @@ void JsRuntime::Impl::reconcile_variable_list(ListState* st,
     set_signal_val(st->scroll_y_sig, sy);
     JS_FreeValue(ctx, sy);
   }
+
+  if (st->sticky_indices_accessor_handle != 0) {
+    refresh_sticky_indices(st, total);
+    reconcile_sticky_header(st, data_val, total, st->current_scroll_y, same_data);
+  }
+}
+
+void JsRuntime::Impl::refresh_sticky_indices(ListState* st, uint32_t total) {
+  st->sticky_indices.clear();
+  if (st->sticky_indices_accessor_handle == 0 || total == 0) return;
+  JSValueConst acc = get_retained(st->sticky_indices_accessor_handle);
+  JSValue arr = JS_IsFunction(ctx, acc) ? JS_Call(ctx, acc, JS_UNDEFINED, 0, nullptr)
+                                        : JS_DupValue(ctx, acc);
+  if (JS_IsException(arr)) {
+    report_error(format_js_exception(ctx));
+    JS_FreeValue(ctx, arr);
+    return;
+  }
+  if (JS_IsArray(arr)) {
+    JSValue lv = JS_GetProperty(ctx, arr, atoms.length);
+    uint32_t len = 0;
+    JS_ToUint32(ctx, &len, lv);
+    JS_FreeValue(ctx, lv);
+    st->sticky_indices.reserve(len);
+    for (uint32_t i = 0; i < len; ++i) {
+      JSValue v = JS_GetPropertyUint32(ctx, arr, i);
+      int64_t idx = -1;
+      if (JS_IsNumber(v) && JS_ToInt64(ctx, &idx, v) == 0 && idx >= 0 &&
+          static_cast<uint64_t>(idx) < total) {
+        st->sticky_indices.push_back(static_cast<uint32_t>(idx));
+      }
+      JS_FreeValue(ctx, v);
+    }
+    std::sort(st->sticky_indices.begin(), st->sticky_indices.end());
+    st->sticky_indices.erase(std::unique(st->sticky_indices.begin(), st->sticky_indices.end()),
+                             st->sticky_indices.end());
+  }
+  JS_FreeValue(ctx, arr);
+}
+
+void JsRuntime::Impl::clear_sticky_header(ListState* st) {
+  if (st->sticky_wrapper_id != kInvalidNodeId) {
+    emit_remove_child(st->spacer_id, st->sticky_wrapper_id);
+    dispose_each_row(st->sticky_slot.row);
+    destroy_node_subtree(st->sticky_wrapper_id);
+    st->sticky_wrapper_id = kInvalidNodeId;
+    st->sticky_slot = ListSlot{};
+  }
+  st->active_sticky_index = -1;
+  st->last_sticky_top = -1.0f;
+}
+
+void JsRuntime::Impl::reconcile_sticky_header(ListState* st,
+                                              JSValueConst data_val,
+                                              uint32_t total,
+                                              double scroll_y,
+                                              bool same_data) {
+  if (st->sticky_indices.empty() || total == 0 || !JS_IsArray(data_val)) {
+    clear_sticky_header(st);
+    return;
+  }
+
+  auto item_top = [&](uint32_t idx) -> double {
+    if (st->is_variable_height) return st->heights.prefix_sum(idx);
+    return static_cast<double>(idx) * static_cast<double>(st->item_height);
+  };
+  auto item_height = [&](uint32_t idx) -> double {
+    if (st->is_variable_height) return st->heights.at(idx);
+    return static_cast<double>(st->item_height);
+  };
+
+  auto upper = std::upper_bound(
+      st->sticky_indices.begin(),
+      st->sticky_indices.end(),
+      scroll_y + 0.5,
+      [&](double sy, uint32_t idx) { return sy < item_top(idx); });
+  if (upper == st->sticky_indices.begin()) {
+    clear_sticky_header(st);
+    return;
+  }
+
+  auto active_it = upper - 1;
+  uint32_t active_idx = *active_it;
+  double active_top = item_top(active_idx);
+  if (scroll_y <= active_top + 0.5) {
+    clear_sticky_header(st);
+    return;
+  }
+
+  double header_h = (st->sticky_measured_height > 0.5f)
+                        ? static_cast<double>(st->sticky_measured_height)
+                        : item_height(active_idx);
+  double pinned_top = scroll_y;
+  if (upper != st->sticky_indices.end()) {
+    double next_top = item_top(*upper);
+    double max_pinned = next_top - header_h;
+    if (pinned_top > max_pinned) {
+      pinned_top = max_pinned;
+    }
+  }
+  pinned_top = std::max(active_top, pinned_top);
+  float target_top = static_cast<float>(pinned_top);
+
+  JSValue item = JS_GetPropertyUint32(ctx, data_val, active_idx);
+  if (st->sticky_wrapper_id == kInvalidNodeId) {
+    NodeId wrap_id = alloc_node_id();
+    set_node_tag(wrap_id, Tag::View);
+    ops.push_back(OpCreateElement{wrap_id, Tag::View});
+    Style ws;
+    ws.z_index = 100;
+    ws.explicit_mask |= kExplicitZIndex;
+    ops.push_back(OpSetStyle{wrap_id, ws});
+    ops.push_back(OpSetSlotOffset{wrap_id, target_top, 0.0f});
+    emit_insert_child(st->spacer_id, wrap_id, kInvalidNodeId);
+
+    st->sticky_wrapper_id = wrap_id;
+    st->last_sticky_top = target_top;
+    st->active_sticky_index = static_cast<int64_t>(active_idx);
+
+    ListSlot& slot = st->sticky_slot;
+    slot = ListSlot{};
+    slot.bound_index = static_cast<int64_t>(active_idx);
+    slot.row.owner = graph.create_child_owner(std::nullopt, st->parent_owner);
+    slot.row.item_sig = graph.create_signal();
+    slot.row.index_sig = graph.create_signal();
+    JSValue item_fn = make_signal_js(slot.row.item_sig, item);
+    JSValue idx_v = JS_NewUint32(ctx, active_idx);
+    JSValue index_fn = make_signal_js(slot.row.index_sig, idx_v);
+    JS_FreeValue(ctx, idx_v);
+    slot.row.item_fn_handle = retain(item_fn);
+    slot.row.index_fn_handle = retain(index_fn);
+
+    graph.run_with_owner(slot.row.owner, [&]() {
+      JSValueConst rfn = get_retained(st->render_fn_handle);
+      JSValue args[2] = {item_fn, index_fn};
+      JSValue rendered = JS_Call(ctx, rfn, JS_UNDEFINED, 2, args);
+      if (!JS_IsException(rendered)) {
+        slot.row.result_handle = retain(rendered);
+        NodeId nid = unwrap_node(rendered);
+        if (nid != kInvalidNodeId) {
+          slot.root_node_id = nid;
+          emit_insert_child(wrap_id, nid, kInvalidNodeId);
+        }
+      } else {
+        report_error(format_js_exception(ctx));
+      }
+      JS_FreeValue(ctx, rendered);
+    });
+    JS_FreeValue(ctx, item_fn);
+    JS_FreeValue(ctx, index_fn);
+  } else {
+    if (std::fabs(st->last_sticky_top - target_top) > 0.01f) {
+      st->last_sticky_top = target_top;
+      ops.push_back(OpSetSlotOffset{st->sticky_wrapper_id, target_top, 0.0f});
+    }
+    bool idx_changed = (st->active_sticky_index != static_cast<int64_t>(active_idx));
+    if (idx_changed || !same_data) {
+      st->active_sticky_index = static_cast<int64_t>(active_idx);
+      st->sticky_slot.bound_index = static_cast<int64_t>(active_idx);
+      graph.batch([&]() {
+        if (!js_strict_equal(ctx, get_signal_val(st->sticky_slot.row.item_sig), item)) {
+          set_signal_val(st->sticky_slot.row.item_sig, item);
+          graph.notify_signal(st->sticky_slot.row.item_sig);
+        }
+        JSValue idx_v = JS_NewUint32(ctx, active_idx);
+        if (!js_strict_equal(ctx, get_signal_val(st->sticky_slot.row.index_sig), idx_v)) {
+          set_signal_val(st->sticky_slot.row.index_sig, idx_v);
+          graph.notify_signal(st->sticky_slot.row.index_sig);
+        }
+        JS_FreeValue(ctx, idx_v);
+      });
+    }
+  }
+  JS_FreeValue(ctx, item);
 }
 
 bool JsRuntime::Impl::sync_variable_list_layouts(
@@ -516,6 +690,20 @@ bool JsRuntime::Impl::sync_variable_list_layouts(
         height_changed = true;
         if (should_anchor && idx < anchor_idx) {
           anchor_dy += dh;
+        }
+      }
+    }
+
+    if (st->sticky_wrapper_id != kInvalidNodeId) {
+      if (auto sf = get_frame(st->sticky_wrapper_id); sf.has_value() && sf->height > 0.5f) {
+        if (std::fabs(st->sticky_measured_height - sf->height) > 0.5f) {
+          st->sticky_measured_height = sf->height;
+          if (st->last_data_handle != 0) {
+            reconcile_sticky_header(
+                st, get_retained(st->last_data_handle), static_cast<uint32_t>(total),
+                st->current_scroll_y, /*same_data=*/true);
+            any_changed = true;
+          }
         }
       }
     }
@@ -689,6 +877,18 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
       JS_FreeValue(ctx, sb_desc.getter);
       JS_FreeValue(ctx, sb_desc.setter);
     }
+
+    JSPropertyDescriptor st_desc{};
+    if (JS_GetOwnProperty(ctx, &st_desc, props, self->atoms.stickyHeaderIndices) > 0) {
+      if ((st_desc.flags & JS_PROP_GETSET) && JS_IsFunction(ctx, st_desc.getter)) {
+        st->sticky_indices_accessor_handle = self->retain(st_desc.getter);
+      } else if (!JS_IsUndefined(st_desc.value) && !JS_IsNull(st_desc.value)) {
+        st->sticky_indices_accessor_handle = self->retain(st_desc.value);
+      }
+      JS_FreeValue(ctx, st_desc.value);
+      JS_FreeValue(ctx, st_desc.getter);
+      JS_FreeValue(ctx, st_desc.setter);
+    }
   }
 
   double init_vh =
@@ -732,12 +932,18 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
       self->dispose_each_row(slot.row);
     }
     st_ptr->pool.clear();
+    if (st_ptr->sticky_wrapper_id != kInvalidNodeId) {
+      self->dispose_each_row(st_ptr->sticky_slot.row);
+      self->destroy_node_subtree(st_ptr->sticky_wrapper_id);
+      st_ptr->sticky_wrapper_id = kInvalidNodeId;
+    }
     self->free_signal(st_ptr->scroll_y_sig);
     self->free_signal(st_ptr->viewport_h_sig);
     self->release(st_ptr->data_accessor_handle);
     self->release(st_ptr->render_fn_handle);
     self->release(st_ptr->key_fn_handle);
     self->release(st_ptr->stick_to_bottom_accessor_handle);
+    self->release(st_ptr->sticky_indices_accessor_handle);
     self->release(st_ptr->last_data_handle);
   });
 
@@ -857,6 +1063,10 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
 
       if (same_data && start_idx == st->last_start && end_idx == st->last_end &&
           total == st->last_total) {
+        if (st->sticky_indices_accessor_handle != 0) {
+          self->refresh_sticky_indices(st, total);
+          self->reconcile_sticky_header(st, data_val, total, scroll_y, /*same_data=*/true);
+        }
         JS_FreeValue(self->ctx, data_val);
         return;
       }
@@ -973,6 +1183,10 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
         }
       });
 
+      if (st->sticky_indices_accessor_handle != 0) {
+        self->refresh_sticky_indices(st, total);
+        self->reconcile_sticky_header(st, data_val, total, scroll_y, same_data);
+      }
       JS_FreeValue(self->ctx, data_val);
     });
   }

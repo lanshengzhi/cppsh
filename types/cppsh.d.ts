@@ -110,6 +110,14 @@ declare module "cppsh" {
 
   export type TooltipProp = string | TooltipOptions | null | undefined;
 
+  export interface LayoutAnimationConfig {
+    /** Frame interpolation duration in milliseconds (default 180ms). */
+    duration?: number;
+    easing?: "linear" | "ease-in" | "ease-out" | "ease-in-out";
+  }
+
+  export type AnimateLayoutProp = boolean | number | LayoutAnimationConfig;
+
   export type KeymapWhen = "always" | "editing" | "notEditing";
 
   export interface KeymapBinding {
@@ -370,6 +378,8 @@ declare module "cppsh" {
   export interface CommonEvents extends StateStyleProps {
     /** Native delayed tooltip shown on hover (500ms default + 300ms warm scrub grace period). */
     tooltip?: TooltipProp;
+    /** Smoothly interpolates descendant frame moves/resizes on the platform frame clock without per-frame Yoga. */
+    animateLayout?: AnimateLayoutProp;
     onPress?: () => void;
     onHoverIn?: () => void;
     onHoverOut?: () => void;
@@ -585,6 +595,8 @@ declare module "cppsh" {
     overscan?: number;
     estimatedViewportHeight?: number;
     stickToBottom?: boolean;
+    /** Data indices of section headers that pin to the top of the list viewport with push-up collision. */
+    stickyHeaderIndices?: number[];
     showsIndicator?: boolean;
     smoothWheel?: boolean;
     key?: (item: T, index: number) => string | number;

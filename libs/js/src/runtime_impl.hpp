@@ -249,6 +249,7 @@ struct JsRuntime::Impl {
     uint32_t render_fn_handle = 0;
     uint32_t key_fn_handle = 0;
     uint32_t stick_to_bottom_accessor_handle = 0;
+    uint32_t sticky_indices_accessor_handle = 0;
     std::optional<OwnerId> parent_owner;
     float item_height = 48.0f;
     bool is_variable_height = false;
@@ -278,6 +279,14 @@ struct JsRuntime::Impl {
     double pending_target_view_pos = 0.0;
     bool pending_target_nearest = false;
     double pending_target_offset = 0.0;
+
+    // Sticky header state (zero cost when stickyHeaderIndices is unset)
+    std::vector<uint32_t> sticky_indices;
+    NodeId sticky_wrapper_id = kInvalidNodeId;
+    ListSlot sticky_slot;
+    int64_t active_sticky_index = -1;
+    float last_sticky_top = -1.0f;
+    float sticky_measured_height = 0.0f;
   };
 
   struct ErrorBoundaryState {
@@ -832,6 +841,13 @@ struct JsRuntime::Impl {
   static JSValue js_list_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   void reconcile_variable_data(ListState* st, JSValueConst new_data, uint32_t new_total);
   void reconcile_variable_list(ListState* st, JSValueConst data_val, uint32_t total, bool same_data);
+  void refresh_sticky_indices(ListState* st, uint32_t total);
+  void reconcile_sticky_header(ListState* st,
+                               JSValueConst data_val,
+                               uint32_t total,
+                               double scroll_y,
+                               bool same_data);
+  void clear_sticky_header(ListState* st);
   bool sync_variable_list_layouts(const std::function<std::optional<Bounds>(NodeId)>& get_frame);
   void handle_variable_list_scroll(ListState* st, const ScrollMetrics& metrics);
 

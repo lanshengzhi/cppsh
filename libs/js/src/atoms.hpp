@@ -122,7 +122,10 @@ struct AtomTable {
   JSAtom itemHeight = JS_ATOM_NULL;
   JSAtom estimatedItemHeight = JS_ATOM_NULL;
   JSAtom stickToBottom = JS_ATOM_NULL;
+  JSAtom stickyHeaderIndices = JS_ATOM_NULL;
   JSAtom overscan = JS_ATOM_NULL;
+  JSAtom duration = JS_ATOM_NULL;
+  JSAtom easing = JS_ATOM_NULL;
   JSAtom estimatedViewportHeight = JS_ATOM_NULL;
   JSAtom fallback = JS_ATOM_NULL;
   JSAtom value = JS_ATOM_NULL;
@@ -323,7 +326,10 @@ struct AtomTable {
     itemHeight = intern("itemHeight");
     estimatedItemHeight = intern("estimatedItemHeight");
     stickToBottom = intern("stickToBottom");
+    stickyHeaderIndices = intern("stickyHeaderIndices");
     overscan = intern("overscan");
+    duration = intern("duration");
+    easing = intern("easing");
     estimatedViewportHeight = intern("estimatedViewportHeight");
     fallback = intern("fallback");
     value = intern("value");

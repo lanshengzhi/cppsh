@@ -1463,6 +1463,10 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         if (auto it = views.find(tt->id); it != views.end()) {
           cppsh_view_set_tooltip(CPPSH_VIEW(it->second), tt->tooltip);
         }
+      } else if (const auto* la = std::get_if<MountSetLayoutAnimation>(&item)) {
+        if (auto it = views.find(la->id); it != views.end()) {
+          cppsh_view_set_layout_animation(CPPSH_VIEW(it->second), la->config);
+        }
       } else if (const auto* title = std::get_if<MountSetWindowTitle>(&item)) {
         if (primary_window) {
           gtk_window_set_title(primary_window, title->title.c_str());

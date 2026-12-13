@@ -207,6 +207,9 @@ class Core {
     std::optional<TooltipConfig> tooltip;
     std::optional<TooltipConfig> last_emitted_tooltip;
     bool tooltip_dirty = false;
+    LayoutAnimationConfig layout_animation;
+    LayoutAnimationConfig last_emitted_layout_animation;
+    bool layout_animation_dirty = false;
     bool hovered = false;
     bool pressed = false;
     bool focused = false;

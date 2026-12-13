@@ -135,6 +135,7 @@ void cppsh_view_update_native_props(CppshView* self,
                                     const std::unordered_map<std::string, NativeValue>& props);
 void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbacks callbacks);
 void cppsh_view_set_tooltip(CppshView* self, std::optional<TooltipConfig> tooltip);
+void cppsh_view_set_layout_animation(CppshView* self, LayoutAnimationConfig config);
 void cppsh_view_set_focus_callbacks(CppshView* self,
                                     std::function<void(NodeId)> on_focus,
                                     std::function<void(NodeId)> on_blur);

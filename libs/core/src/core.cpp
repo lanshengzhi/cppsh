@@ -1460,6 +1460,24 @@ void Core::apply_op(const Op& op) {
     }
     return;
   }
+
+  if (const auto* la = std::get_if<OpSetLayoutAnimation>(&op)) {
+    Node* node = get_node(la->id);
+    if (!node || node->kind != NodeKind::Element) return;
+    if (!node->interaction && !la->config.active()) return;
+    bool had_interaction = node->interaction != nullptr;
+    auto& ix = ensure_interaction(*node);
+    if (!had_interaction) {
+      ix.base_style = node->style;
+    }
+    if (ix.layout_animation == la->config) return;
+    ix.layout_animation = la->config;
+    ix.layout_animation_dirty = true;
+    if (node->is_native_view) {
+      mark_dirty_node(node->id);
+    }
+    return;
+  }
 }
 
 void Core::apply_effective_style(Node& node, const Style& next) {
@@ -1835,6 +1853,9 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
     if (node.interaction && node.interaction->tooltip.has_value()) {
       node.interaction->tooltip_dirty = true;
     }
+    if (node.interaction && node.interaction->layout_animation.active()) {
+      node.interaction->layout_animation_dirty = true;
+    }
     if (node.tag == Tag::Scroll || node.tag == Tag::Input || node.tag == Tag::Overlay ||
         node.tag == Tag::Window) {
       node.extra_dirty = true;
@@ -1886,6 +1907,14 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
     if (node.interaction->tooltip != node.interaction->last_emitted_tooltip) {
       node.interaction->last_emitted_tooltip = node.interaction->tooltip;
       batch.items.push_back(MountSetTooltip{node.id, node.interaction->tooltip});
+    }
+  }
+
+  if (node.interaction && node.interaction->layout_animation_dirty) {
+    node.interaction->layout_animation_dirty = false;
+    if (node.interaction->layout_animation != node.interaction->last_emitted_layout_animation) {
+      node.interaction->last_emitted_layout_animation = node.interaction->layout_animation;
+      batch.items.push_back(MountSetLayoutAnimation{node.id, node.interaction->layout_animation});
     }
   }
 

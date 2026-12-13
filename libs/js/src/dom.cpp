@@ -438,6 +438,44 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     return;
   }
 
+  if (key == "animateLayout") {
+    LayoutAnimationConfig cfg;
+    if (JS_IsBool(val)) {
+      if (JS_ToBool(ctx, val) > 0) {
+        cfg.duration_ms = 180.0f;
+        cfg.easing = EasingKind::EaseOut;
+      }
+    } else if (JS_IsNumber(val)) {
+      double d = 0.0;
+      if (JS_ToFloat64(ctx, &d, val) == 0 && std::isfinite(d) && d > 0.0) {
+        cfg.duration_ms = static_cast<float>(std::clamp(d, 0.0, 5000.0));
+        cfg.easing = EasingKind::EaseOut;
+      }
+    } else if (JS_IsObject(val) && !JS_IsNull(val)) {
+      cfg.duration_ms = 180.0f;
+      cfg.easing = EasingKind::EaseOut;
+      JSValue dv = JS_GetProperty(ctx, val, atoms.duration);
+      if (JS_IsNumber(dv)) {
+        double d = 180.0;
+        if (JS_ToFloat64(ctx, &d, dv) == 0 && std::isfinite(d)) {
+          cfg.duration_ms = static_cast<float>(std::clamp(d, 0.0, 5000.0));
+        }
+      }
+      JS_FreeValue(ctx, dv);
+      JSValue ev = JS_GetProperty(ctx, val, atoms.easing);
+      if (JS_IsString(ev)) {
+        std::string e = js_to_std_string(ctx, ev);
+        if (e == "linear") cfg.easing = EasingKind::Linear;
+        else if (e == "ease-in" || e == "easeIn") cfg.easing = EasingKind::EaseIn;
+        else if (e == "ease-in-out" || e == "easeInOut") cfg.easing = EasingKind::EaseInOut;
+        else cfg.easing = EasingKind::EaseOut;
+      }
+      JS_FreeValue(ctx, ev);
+    }
+    ops.push_back(OpSetLayoutAnimation{id, cfg});
+    return;
+  }
+
   if (auto fsit = focus_scopes.find(id); fsit != focus_scopes.end()) {
     if (key == "trapped") {
       bool next = (JS_IsUndefined(val) || JS_IsNull(val)) ? true : (JS_ToBool(ctx, val) > 0);

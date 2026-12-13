@@ -447,6 +447,15 @@ function GitDiffTab() {
     return rows;
   });
 
+  const diffStickyIndices = computed<number[]>(() => {
+    const rows = diffRows();
+    const indices: number[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      if (rows[i].kind === "file") indices.push(i);
+    }
+    return indices;
+  });
+
   const cwd = () => threadWorkspaceCwd(activeThread());
   const mode = () => gitDiffMode();
 
@@ -770,6 +779,7 @@ function GitDiffTab() {
         ref={diffListRef}
         data={diffRows()}
         estimatedItemHeight={17}
+        stickyHeaderIndices={diffStickyIndices()}
         overscan={12}
         key={(r) => r.key}
         style={{ flex: 1 }}
