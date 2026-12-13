@@ -1,6 +1,7 @@
 import {
   Clipboard,
   computed,
+  effect,
   Icon,
   Input,
   Scroll,
@@ -32,14 +33,20 @@ import {
 import {
   activeThread,
   composerText,
+  deleteStashedDraft,
   isStreaming,
   MODEL_OPTIONS,
   normalizePath,
   pendingAttachments,
   pushLog,
+  recordActiveDraftText,
+  restoreStashedDraft,
   showToast,
   SKILLS,
   SLASH_COMMANDS,
+  stashCurrentDraft,
+  stashedDrafts,
+  syncThreadDraft,
   theme,
   threadWorkspaceCwd,
   transportMode,
@@ -164,11 +171,36 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
   const modelBtnRef = signal<ElementHandle | null>(null);
   const thinkingBtnRef = signal<ElementHandle | null>(null);
   const policyBtnRef = signal<ElementHandle | null>(null);
+  const stashBtnRef = signal<ElementHandle | null>(null);
   const selectedCompletionIdx = signal(0);
   const caretRect = signal<CaretRect | null>(null);
   const modelPickerOpen = signal(false);
   const thinkingPickerOpen = signal(false);
   const policyPickerOpen = signal(false);
+  const stashPickerOpen = signal(false);
+
+  // Shell-style prompt history recall (↑ / ↓)
+  let historyIdx = -1;
+  let savedDraftBeforeHistory = "";
+
+  const promptHistory = computed<string[]>(() => {
+    const msgs = activeThread()?.messages ?? [];
+    const out: string[] = [];
+    for (const m of msgs) {
+      if (m.role === "user" && m.content.trim().length > 0) {
+        out.push(m.content);
+      }
+    }
+    return out;
+  });
+
+  // Automatically save & restore per-thread drafts when switching threads
+  effect(() => {
+    const tid = activeThread()?.id ?? "";
+    syncThreadDraft(tid);
+    historyIdx = -1;
+    savedDraftBeforeHistory = "";
+  });
 
   if (props.onRegisterFocus) {
     props.onRegisterFocus(() => {
@@ -234,7 +266,9 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
   };
 
   const handleTextChange = (next: string) => {
+    historyIdx = -1;
     composerText.set(next);
+    recordActiveDraftText(next);
     selectedCompletionIdx.set(0);
     if (extractCompletionQuery(next)) {
       caretRect.set(inputRef.current?.getCaretRect() ?? null);
@@ -244,11 +278,22 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
   const submitCurrent = () => {
     const text = composerText();
     if (!text.trim() && pendingAttachments().length === 0) return;
+    historyIdx = -1;
+    savedDraftBeforeHistory = "";
     composerText.set("");
+    recordActiveDraftText("");
     void sendPrompt(text || "Please review the attached input.");
   };
 
   const handleKeyDown = (ev: KeyEvent) => {
+    // Ctrl+Shift+S -> stash current draft
+    if ((ev.ctrl || ev.meta) && ev.shift && !ev.alt && (ev.key === "s" || ev.key === "S")) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      stashCurrentDraft();
+      return;
+    }
+
     const items = completions();
     if (items.length > 0) {
       if (ev.key === "ArrowDown") {
@@ -275,8 +320,54 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
         ev.stopPropagation();
         // Clear trailing trigger token
         const q = activeQuery();
-        if (q) composerText.set(composerText().slice(0, q.start));
+        if (q) {
+          const trimmed = composerText().slice(0, q.start);
+          composerText.set(trimmed);
+          recordActiveDraftText(trimmed);
+        }
         return;
+      }
+    }
+
+    // Shell-style Up / Down prompt history recall when caret is on first / last line
+    if (!ev.ctrl && !ev.meta && !ev.alt && !ev.shift) {
+      if (ev.key === "ArrowUp") {
+        const hist = promptHistory();
+        if (hist.length > 0) {
+          const text = composerText();
+          const sel = inputRef.current?.getSelection();
+          const onFirstLine = !sel || !text.slice(0, sel.start).includes("\n");
+          if (text.length === 0 || onFirstLine) {
+            const nextIdx = historyIdx + 1;
+            if (nextIdx < hist.length) {
+              ev.preventDefault();
+              ev.stopPropagation();
+              if (historyIdx === -1) savedDraftBeforeHistory = text;
+              historyIdx = nextIdx;
+              const recalled = hist[hist.length - 1 - historyIdx];
+              composerText.set(recalled);
+              recordActiveDraftText(recalled);
+              queueMicrotask(() => inputRef.current?.setSelection(recalled.length, recalled.length));
+              return;
+            }
+          }
+        }
+      } else if (ev.key === "ArrowDown" && historyIdx >= 0) {
+        const text = composerText();
+        const sel = inputRef.current?.getSelection();
+        const onLastLine = !sel || !text.slice(sel.end).includes("\n");
+        if (onLastLine) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          historyIdx -= 1;
+          const hist = promptHistory();
+          const nextText =
+            historyIdx >= 0 ? hist[hist.length - 1 - historyIdx] : savedDraftBeforeHistory;
+          composerText.set(nextText);
+          recordActiveDraftText(nextText);
+          queueMicrotask(() => inputRef.current?.setSelection(nextText.length, nextText.length));
+          return;
+        }
       }
     }
 
@@ -537,6 +628,64 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
         </PopoverSurface>
       </If>
 
+      {/* Anchored Stashed Drafts Popover (t3code ComposerStashMenu) */}
+      <If when={stashPickerOpen()}>
+        <PopoverSurface
+          anchor={stashBtnRef()}
+          placement="top-start"
+          offset={6}
+          onDismiss={() => stashPickerOpen.set(false)}
+          style={{ width: 320 }}
+        >
+          <SectionLabel label={`STASHED DRAFTS (${stashedDrafts().length})`} />
+          <Scroll style={{ maxHeight: 220, gap: 3 }}>
+            <Each of={stashedDrafts()} key={(d) => d.id}>
+              {(draft) => (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 8,
+                    paddingVertical: 6,
+                    borderRadius: 7,
+                    backgroundColor: theme().bgCardAlt,
+                  }}
+                >
+                  <View
+                    onPress={() => {
+                      stashPickerOpen.set(false);
+                      restoreStashedDraft(draft().id);
+                      queueMicrotask(() => inputRef.current?.focus());
+                    }}
+                    hoverStyle={{ opacity: 0.85 }}
+                    style={{ flex: 1, gap: 2, cursor: "pointer" }}
+                  >
+                    <Text
+                      numberOfLines={2}
+                      ellipsizeMode="tail"
+                      style={{ fontSize: 11.5, color: theme().text }}
+                    >
+                      {draft().text}
+                    </Text>
+                    <Text style={{ fontSize: 9.5, color: theme().textMuted }}>
+                      {draft().createdAt}{draft().threadTitle ? ` · ${draft().threadTitle}` : ""}
+                    </Text>
+                  </View>
+                  <IconButton
+                    svg={ICONS.close}
+                    size="xs"
+                    variant="ghost"
+                    tooltip="Delete stashed draft"
+                    onPress={() => deleteStashedDraft(draft().id)}
+                  />
+                </View>
+              )}
+            </Each>
+          </Scroll>
+        </PopoverSurface>
+      </If>
+
       {/* Floating Rounded t3code Composer Surface */}
       <View
         focusWithinStyle={{
@@ -771,6 +920,35 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
               tooltip="Paste clipboard image"
               onPress={pasteClipboardImage}
             />
+
+            <If when={composerText().trim().length > 0}>
+              <IconButton
+                svg={ICONS.archive}
+                variant="ghost"
+                size="sm"
+                tooltip="Stash draft (Ctrl+Shift+S)"
+                onPress={() => stashCurrentDraft()}
+              />
+            </If>
+
+            <If when={stashedDrafts().length > 0}>
+              <Button
+                ref={stashBtnRef}
+                variant="ghost"
+                size="xs"
+                pill={true}
+                active={stashPickerOpen()}
+                icon={ICONS.archive}
+                label={`Stash (${stashedDrafts().length})`}
+                tooltip="Restore a stashed draft"
+                onPress={() => {
+                  stashPickerOpen.update((v) => !v);
+                  modelPickerOpen.set(false);
+                  thinkingPickerOpen.set(false);
+                  policyPickerOpen.set(false);
+                }}
+              />
+            </If>
           </View>
 
           {/* Right: Queue/Steer + Resume + Pill Primary Send / Stop */}

@@ -22,6 +22,49 @@ const STORAGE_KEY_THREADS = "cppsh.ade.threads.v1";
 const STORAGE_KEY_PREFS = "cppsh.ade.prefs.v1";
 const STORAGE_KEY_PROJECTS = "cppsh.ade.projects.v1";
 const STORAGE_KEY_WINDOW = "cppsh.ade.window.v1";
+const STORAGE_KEY_DRAFTS = "cppsh.ade.drafts.v1";
+const STORAGE_KEY_STASH = "cppsh.ade.stash.v1";
+
+export interface StashedDraft {
+  id: string;
+  text: string;
+  createdAt: string;
+  threadTitle?: string;
+}
+
+function loadDraftsMap(): Record<string, string> {
+  try {
+    const raw = Storage.get(STORAGE_KEY_DRAFTS);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        const out: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === "string" && v.length > 0) out[k] = v;
+        }
+        return out;
+      }
+    }
+  } catch {
+    // Ignore corrupt drafts storage
+  }
+  return {};
+}
+
+function loadStashedDrafts(): StashedDraft[] {
+  try {
+    const raw = Storage.get(STORAGE_KEY_STASH);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StashedDraft[];
+      if (Array.isArray(parsed)) {
+        return parsed.filter((d) => d && typeof d.id === "string" && typeof d.text === "string");
+      }
+    }
+  } catch {
+    // Ignore corrupt stash storage
+  }
+  return [];
+}
 
 const DEFAULT_MODEL_OPTIONS: ModelOption[] = [
   { id: "claude-sonnet-4", label: "Claude Sonnet", provider: "claude", reasoning: "balanced" },
@@ -476,8 +519,115 @@ export const transportLogs = signal<TransportLogEntry[]>([
   },
 ]);
 
-export const composerText = signal<string>("");
+const draftsByThread: Record<string, string> = loadDraftsMap();
+const attachmentsByThread: Record<string, MessageAttachment[]> = {};
+let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function schedulePersistDrafts(): void {
+  if (draftSaveTimer !== null) clearTimeout(draftSaveTimer);
+  draftSaveTimer = setTimeout(() => {
+    draftSaveTimer = null;
+    try {
+      Storage.set(STORAGE_KEY_DRAFTS, JSON.stringify(draftsByThread));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, 250);
+}
+
+export const composerText = signal<string>(
+  initialThreads[0]?.id ? (draftsByThread[initialThreads[0].id] ?? "") : ""
+);
 export const pendingAttachments = signal<MessageAttachment[]>([]);
+export const stashedDrafts = signal<StashedDraft[]>(loadStashedDrafts());
+
+function persistStashedDrafts(): void {
+  try {
+    Storage.set(STORAGE_KEY_STASH, JSON.stringify(stashedDrafts()));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function stashCurrentDraft(): boolean {
+  const text = composerText().trim();
+  if (!text) return false;
+  const entry: StashedDraft = {
+    id: crypto.randomUUID(),
+    text: composerText(),
+    createdAt: nowTimeLabel(),
+    threadTitle: activeThread()?.title,
+  };
+  stashedDrafts.update((prev) => [entry, ...prev].slice(0, 20));
+  persistStashedDrafts();
+  composerText.set("");
+  const tid = activeThreadId();
+  if (tid) {
+    delete draftsByThread[tid];
+    schedulePersistDrafts();
+  }
+  showToast("Draft stashed");
+  return true;
+}
+
+export function restoreStashedDraft(id: string): void {
+  const target = stashedDrafts().find((d) => d.id === id);
+  if (!target) return;
+  const current = composerText().trim();
+  stashedDrafts.update((prev) => {
+    const rest = prev.filter((d) => d.id !== id);
+    if (!current) return rest;
+    return [
+      {
+        id: crypto.randomUUID(),
+        text: composerText(),
+        createdAt: nowTimeLabel(),
+        threadTitle: activeThread()?.title,
+      },
+      ...rest,
+    ].slice(0, 20);
+  });
+  persistStashedDrafts();
+  composerText.set(target.text);
+  const tid = activeThreadId();
+  if (tid) {
+    draftsByThread[tid] = target.text;
+    schedulePersistDrafts();
+  }
+}
+
+export function deleteStashedDraft(id: string): void {
+  stashedDrafts.update((prev) => prev.filter((d) => d.id !== id));
+  persistStashedDrafts();
+}
+
+let trackedDraftThreadId = initialThreads[0]?.id ?? "";
+
+/** Syncs composer draft text & attachments whenever the active thread switches. */
+export function syncThreadDraft(nextThreadId: string): void {
+  if (nextThreadId === trackedDraftThreadId) return;
+  if (trackedDraftThreadId) {
+    const curText = composerText();
+    if (curText.length > 0) draftsByThread[trackedDraftThreadId] = curText;
+    else delete draftsByThread[trackedDraftThreadId];
+    const curAtts = pendingAttachments();
+    if (curAtts.length > 0) attachmentsByThread[trackedDraftThreadId] = curAtts;
+    else delete attachmentsByThread[trackedDraftThreadId];
+    schedulePersistDrafts();
+  }
+  trackedDraftThreadId = nextThreadId;
+  composerText.set(nextThreadId ? (draftsByThread[nextThreadId] ?? "") : "");
+  pendingAttachments.set(nextThreadId ? (attachmentsByThread[nextThreadId] ?? []) : []);
+}
+
+export function recordActiveDraftText(text: string): void {
+  const tid = trackedDraftThreadId || activeThreadId();
+  if (!tid) return;
+  if (text.length > 0) draftsByThread[tid] = text;
+  else delete draftsByThread[tid];
+  schedulePersistDrafts();
+}
+
 export const stickToBottom = signal<boolean>(true);
 export const paletteOpen = signal<boolean>(false);
 export const windowMaximized = signal<boolean>(initialWindowGeometry.maximized);
