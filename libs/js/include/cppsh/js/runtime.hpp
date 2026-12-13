@@ -111,6 +111,18 @@ struct JsHostServices {
   std::function<void(uint64_t ws_id, WsFrame frame)> ws_send;
   std::function<void(uint64_t ws_id, uint16_t code, std::string reason)> ws_close;
   std::function<std::optional<Bounds>(NodeId id, const InputProps* latest_props)> query_caret_rect;
+  std::function<std::optional<std::pair<uint32_t, uint32_t>>(NodeId id)> query_input_selection;
+  std::function<bool(NodeId id,
+                     uint32_t start_utf16,
+                     uint32_t end_utf16,
+                     const InputProps* latest_props)>
+      set_input_selection;
+  std::function<std::optional<std::string>(NodeId id,
+                                           std::string_view text,
+                                           std::optional<uint32_t> replace_start_utf16,
+                                           std::optional<uint32_t> replace_end_utf16,
+                                           const InputProps* latest_props)>
+      insert_input_text;
   std::function<std::optional<NodeMeasure>(NodeId id)> query_node_measure;
   std::function<std::optional<ScrollMetrics>(NodeId id)> query_scroll_metrics;
   std::function<bool(NodeId id)> query_scroll_horizontal;
@@ -171,6 +183,7 @@ class JsRuntime {
   JsEvalResult dispatch_menu_select(uint64_t menu_id, std::string_view item_id);
   JsEvalResult dispatch_menu_close(uint64_t menu_id);
   JsEvalResult dispatch_selection_change(const SelectionChangeEvent& event);
+  JsEvalResult dispatch_input_selection_change(const InputSelectionChangeEvent& event);
 
   [[nodiscard]] NodeId pointer_capture_target(int32_t pointer_id) const noexcept;
 

@@ -9,6 +9,7 @@ import {
   View,
   type CaretRect,
   type ElementHandle,
+  type InputHighlight,
   type KeyEvent,
   type PasteEvent,
 } from "cppsh";
@@ -88,6 +89,53 @@ function extractCompletionQuery(
   return { trigger, query, start };
 }
 
+function computeComposerHighlights(text: string): InputHighlight[] {
+  if (!text) return [];
+  const t = theme();
+  const out: InputHighlight[] = [];
+  // Highlight @file/path mentions, $skill tags, and leading /slash commands natively via Pango.
+  const re = /(^|\s)(@[^\s@]+|\$[A-Za-z0-9_.-]+|\/[A-Za-z0-9_-]+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const token = m[2];
+    const start = m.index + m[1].length;
+    const end = start + token.length;
+    if (token.startsWith("/") && start !== 0) continue;
+    if (token.startsWith("@")) {
+      out.push({
+        start,
+        end,
+        color: t.accentText,
+        backgroundColor: t.accentSoft,
+        fontWeight: 600,
+        borderRadius: 4,
+        paddingHorizontal: 2,
+      });
+    } else if (token.startsWith("$")) {
+      out.push({
+        start,
+        end,
+        color: t.success,
+        backgroundColor: t.successSoft,
+        fontWeight: 600,
+        borderRadius: 4,
+        paddingHorizontal: 2,
+      });
+    } else {
+      out.push({
+        start,
+        end,
+        color: t.warning,
+        backgroundColor: t.warningSoft,
+        fontWeight: 600,
+        borderRadius: 4,
+        paddingHorizontal: 2,
+      });
+    }
+  }
+  return out;
+}
+
 const requestedFileCaches = new Set<string>();
 
 function ensureWorkspaceFilesLoaded(cwd: string): void {
@@ -164,14 +212,25 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
     }));
   });
 
+  const composerHighlights = computed<InputHighlight[]>(() =>
+    computeComposerHighlights(composerText())
+  );
+
   const applyCompletion = (item: CompletionItem) => {
     const q = activeQuery();
     if (!q) return;
     const text = composerText();
-    const next = text.slice(0, q.start) + item.insertText;
-    composerText.set(next);
     selectedCompletionIdx.set(0);
-    inputRef.current?.focus();
+    if (inputRef.current) {
+      // Goes through InputEditor undo stack so Ctrl+Z cleanly reverts the completion.
+      inputRef.current.insertText(item.insertText, {
+        replaceStart: q.start,
+        replaceEnd: text.length,
+      });
+      inputRef.current.focus();
+    } else {
+      composerText.set(text.slice(0, q.start) + item.insertText);
+    }
   };
 
   const handleTextChange = (next: string) => {
@@ -596,6 +655,7 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
           placeholderTextColor={theme().textMuted}
           selectionColor={theme().selection}
           caretColor={theme().caret}
+          highlights={composerHighlights()}
           onChangeText={handleTextChange}
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
@@ -629,6 +689,7 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
               ref={modelBtnRef}
               variant="soft"
               size="sm"
+              tooltip="Switch model"
               label={selectedModel()?.label ?? activeThread()?.modelId ?? "Select model"}
               trailingText="▾"
               onPress={() => {

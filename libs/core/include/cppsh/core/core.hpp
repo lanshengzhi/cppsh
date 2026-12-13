@@ -100,11 +100,23 @@ class Core {
   void handle_span_hover(NodeId text_node, Points local_x, Points local_y, bool inside);
   // Consumes any pending selection-change event produced during the latest turn (Engine thread).
   [[nodiscard]] std::optional<SelectionChangeEvent> take_pending_selection_event();
+  [[nodiscard]] std::vector<InputSelectionChangeEvent> take_pending_input_selection_events();
 
   [[nodiscard]] std::optional<Bounds> node_caret_rect(
       NodeId id,
       const InputProps* override_props = nullptr);
   [[nodiscard]] std::optional<std::string> input_text(NodeId id) const;
+  [[nodiscard]] std::optional<std::pair<uint32_t, uint32_t>> input_selection(
+      NodeId id) const noexcept;
+  bool set_input_selection(NodeId id,
+                           uint32_t start_utf16,
+                           uint32_t end_utf16,
+                           const InputProps* override_props = nullptr);
+  InputEditResult insert_input_text(NodeId id,
+                                    std::string_view text,
+                                    std::optional<uint32_t> replace_start_utf16 = std::nullopt,
+                                    std::optional<uint32_t> replace_end_utf16 = std::nullopt,
+                                    const InputProps* override_props = nullptr);
 
  private:
   enum class NodeKind : uint8_t {
@@ -147,6 +159,8 @@ class Core {
     bool color_dirty = false;
     bool render_dirty = true;
     bool scroll_to_caret = false;
+    bool has_reported_selection = false;
+    std::pair<uint32_t, uint32_t> last_reported_selection{0, 0};
   };
 
   struct ImageExtra {
@@ -190,6 +204,9 @@ class Core {
   struct InteractionExtra {
     Style base_style;
     std::shared_ptr<const StateStyleSet> state_styles;
+    std::optional<TooltipConfig> tooltip;
+    std::optional<TooltipConfig> last_emitted_tooltip;
+    bool tooltip_dirty = false;
     bool hovered = false;
     bool pressed = false;
     bool focused = false;
@@ -419,6 +436,7 @@ class Core {
   std::vector<MountSetTextSelection> pending_selection_updates_;
   std::vector<MountItem> pending_menu_ops_;
   std::optional<SelectionChangeEvent> pending_selection_event_;
+  std::vector<InputSelectionChangeEvent> pending_input_selection_events_;
   SelectionState selection_;
   uint32_t selectable_container_count_ = 0;
   uint64_t commit_counter_ = 0;

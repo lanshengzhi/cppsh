@@ -48,6 +48,35 @@ struct SelectionChangeEvent {
   bool dragging = false;
 };
 
+struct InputSelectionChangeEvent {
+  NodeId id = kInvalidNodeId;
+  uint32_t start = 0;  // UTF-16 code unit offset (inclusive)
+  uint32_t end = 0;    // UTF-16 code unit offset (exclusive)
+
+  constexpr bool operator==(const InputSelectionChangeEvent&) const = default;
+};
+
+struct InputHighlight {
+  uint32_t start = 0;  // UTF-16 code unit offset (inclusive)
+  uint32_t end = 0;    // UTF-16 code unit offset (exclusive)
+  std::optional<Color> color;
+  std::optional<Color> background_color;
+  std::optional<FontWeight> font_weight;
+  bool underline = false;
+  Points border_radius = 0.0f;
+  Points padding_x = 0.0f;
+
+  bool operator==(const InputHighlight&) const = default;
+};
+
+struct TooltipConfig {
+  std::string content;
+  uint32_t delay_ms = 500;
+  PopoverPlacement placement = PopoverPlacement::Top;
+
+  bool operator==(const TooltipConfig&) const = default;
+};
+
 struct InputProps {
   std::string value;
   std::string placeholder;
@@ -69,6 +98,8 @@ struct InputProps {
   std::string font_family;
   Edges padding;
   bool has_on_paste = false;
+  bool has_on_selection_change = false;
+  std::vector<InputHighlight> highlights;
 
   bool operator==(const InputProps&) const = default;
 };
@@ -348,6 +379,11 @@ struct OpSetScrollOffset {
   bool animated = false;
 };
 
+struct OpSetTooltip {
+  NodeId id = kInvalidNodeId;
+  std::optional<TooltipConfig> tooltip;
+};
+
 using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
@@ -375,6 +411,7 @@ using Op = std::variant<OpCreateElement,
                         OpAnimation,
                         OpSetPointerCapture,
                         OpSetFocus,
-                        OpSetScrollOffset>;
+                        OpSetScrollOffset,
+                        OpSetTooltip>;
 
 }  // namespace cppsh

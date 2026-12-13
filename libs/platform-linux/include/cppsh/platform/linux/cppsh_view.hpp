@@ -91,6 +91,9 @@ class SurfaceRenderCache {
   [[nodiscard]] size_t font_count() const noexcept { return fonts_.size(); }
   [[nodiscard]] size_t texture_count() const noexcept { return textures_.size(); }
 
+  // Per-surface warm tooltip grace timestamp (monotonic microseconds).
+  gint64 last_tooltip_hide_us = 0;
+
  private:
   std::unordered_map<std::string, PangoFont*> fonts_;
   std::unordered_map<std::string, GdkTexture*> textures_;
@@ -131,6 +134,7 @@ void cppsh_view_attach_native_widget(
 void cppsh_view_update_native_props(CppshView* self,
                                     const std::unordered_map<std::string, NativeValue>& props);
 void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbacks callbacks);
+void cppsh_view_set_tooltip(CppshView* self, std::optional<TooltipConfig> tooltip);
 void cppsh_view_set_focus_callbacks(CppshView* self,
                                     std::function<void(NodeId)> on_focus,
                                     std::function<void(NodeId)> on_blur);

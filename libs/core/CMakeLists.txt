@@ -4,6 +4,7 @@ add_library(cppsh_core STATIC
   src/reactive.cpp
   src/animation.cpp
   src/transition.cpp
+  src/keymap.cpp
   src/input_editor.cpp
   src/core.cpp
 )

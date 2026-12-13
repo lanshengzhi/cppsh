@@ -185,6 +185,11 @@ struct MountCloseMenu {
   uint64_t menu_id = 0;
 };
 
+struct MountSetTooltip {
+  NodeId id = kInvalidNodeId;
+  std::optional<TooltipConfig> tooltip;
+};
+
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -210,7 +215,8 @@ using MountItem = std::variant<MountCreateView,
                                MountSetTextSelectable,
                                MountSetTextSelection,
                                MountShowMenu,
-                               MountCloseMenu>;
+                               MountCloseMenu,
+                               MountSetTooltip>;
 
 struct MountBatch {
   uint64_t commit_id = 0;

@@ -8,6 +8,7 @@ import {
   type PopoverPlacement,
   type Style,
   type StyleProp,
+  type TooltipProp,
 } from "cppsh";
 import { ICONS } from "../icons";
 import { theme } from "../store";
@@ -36,6 +37,7 @@ export interface ButtonProps {
   disabled?: boolean;
   focusable?: boolean;
   pill?: boolean;
+  tooltip?: TooltipProp;
   ref?: ElementRef;
   style?: StyleProp;
   onPress?: () => void;
@@ -176,6 +178,7 @@ export function Button(props: ButtonProps) {
     <View
       ref={props.ref}
       disabled={disabled()}
+      tooltip={props.tooltip}
       onPress={props.onPress}
       hoverStyle={{
         backgroundColor: colors().hoverBg,
@@ -246,6 +249,7 @@ export interface IconButtonProps {
   active?: boolean;
   disabled?: boolean;
   color?: string;
+  tooltip?: TooltipProp;
   ref?: ElementRef;
   style?: StyleProp;
   onPress?: () => void;
@@ -301,6 +305,7 @@ export function IconButton(props: IconButtonProps) {
     <View
       ref={props.ref}
       disabled={disabled()}
+      tooltip={props.tooltip}
       onPress={props.onPress}
       hoverStyle={{
         backgroundColor: hoverBg(),

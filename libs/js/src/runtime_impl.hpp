@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cppsh/core/keymap.hpp"
 #include "cppsh/js/runtime.hpp"
 
 #include "atoms.hpp"
@@ -387,9 +388,36 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, uint32_t> pointer_move_handlers;
   std::unordered_map<NodeId, uint32_t> pointer_up_handlers;
   std::unordered_map<NodeId, uint32_t> context_menu_handlers;
+  struct FocusScopeEntry {
+    NodeId scope_id = kInvalidNodeId;
+    bool trapped = true;
+    bool restore_focus = true;
+    bool auto_focus = true;
+    bool active = false;
+    bool provisional_focus = false;
+    NodeId saved_focus = kInvalidNodeId;
+  };
+
+  struct KeymapBinding {
+    Keystroke stroke;
+    KeymapWhen when = KeymapWhen::Always;
+    uint32_t handler_handle = 0;
+    bool prevent_default = true;
+  };
+
+  struct KeymapRegistration {
+    uint64_t id = 0;
+    std::vector<KeymapBinding> bindings;
+  };
+
   std::unordered_map<NodeId, uint32_t> file_drop_handlers;
   std::unordered_map<NodeId, uint32_t> selection_change_handlers;
+  std::unordered_map<NodeId, uint32_t> input_selection_change_handlers;
   std::unordered_map<int32_t, NodeId> pointer_captures;
+  std::unordered_map<NodeId, FocusScopeEntry> focus_scopes;
+  std::vector<NodeId> active_focus_scopes;
+  uint64_t next_keymap_id = 1;
+  std::vector<KeymapRegistration> keymaps;
 
   std::unordered_map<NodeId, TextProps> text_props;
   std::unordered_map<NodeId, SelectableProps> selectable_props;
@@ -514,7 +542,7 @@ struct JsRuntime::Impl {
         kids.push_back(child);
       }
       set_node_parent(child, parent);
-      if (live_overlay_count > 0) {
+      if (live_overlay_count > 0 || !focus_scopes.empty()) {
         on_subtree_attached(child);
       }
     }
@@ -522,7 +550,7 @@ struct JsRuntime::Impl {
   }
 
   void emit_remove_child(NodeId parent, NodeId child) {
-    if (!modal_overlays.empty()) {
+    if (!modal_overlays.empty() || !active_focus_scopes.empty()) {
       on_subtree_detached(child);
     }
     if (parent != kInvalidNodeId && parent < node_children.size()) {
@@ -725,10 +753,18 @@ struct JsRuntime::Impl {
   void collect_focusable_descendants(NodeId root_id, std::vector<NodeId>& out) const;
   void activate_modal_overlay(NodeId ov_id);
   void deactivate_modal_overlay(NodeId ov_id);
+  void activate_focus_scope(NodeId scope_id);
+  void deactivate_focus_scope(NodeId scope_id);
+  void remove_keymap(uint64_t keymap_id);
   void on_subtree_attached(NodeId child);
   void on_subtree_detached(NodeId child);
   void check_provisional_modal_focus(NodeId id);
   JsEvalResult advance_tab_focus(NodeId target, bool backward, bool report_errors);
+  static JSValue js_node_get_selection(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_set_selection(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_insert_text(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_register_keymap(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_keymap_dispose(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic, JSValue* data);
   static JSValue js_node_set_pointer_capture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_node_release_pointer_capture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_node_has_pointer_capture(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -788,6 +824,7 @@ struct JsRuntime::Impl {
   static JSValue js_rt_each(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_host_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
   static JSValue js_popover_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_focus_scope_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_if_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_each_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 

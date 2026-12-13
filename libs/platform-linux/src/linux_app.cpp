@@ -1459,6 +1459,10 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       } else if (const auto* cm = std::get_if<MountCloseMenu>(&item)) {
         if (cm->menu_id == 0) close_all_popup_menus();
         else close_popup_menu(cm->menu_id);
+      } else if (const auto* tt = std::get_if<MountSetTooltip>(&item)) {
+        if (auto it = views.find(tt->id); it != views.end()) {
+          cppsh_view_set_tooltip(CPPSH_VIEW(it->second), tt->tooltip);
+        }
       } else if (const auto* title = std::get_if<MountSetWindowTitle>(&item)) {
         if (primary_window) {
           gtk_window_set_title(primary_window, title->title.c_str());

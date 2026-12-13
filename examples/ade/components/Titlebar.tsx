@@ -238,6 +238,7 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
           svg={theme().mode === "dark" ? ICONS.sun : ICONS.moon}
           variant="surface"
           size="sm"
+          tooltip={{ content: theme().mode === "dark" ? "Switch to light theme" : "Switch to dark theme", placement: "bottom" }}
           onPress={toggleTheme}
         />
 
@@ -246,6 +247,7 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
           variant="surface"
           size="sm"
           active={inspectorOpen()}
+          tooltip={{ content: "Toggle inspector panel (Ctrl+B)", placement: "bottom" }}
           onPress={() => {
             inspectorOpen.update((v) => !v);
             persistPrefs();
@@ -259,6 +261,7 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
           variant="ghost"
           size="sm"
           color={theme().textMuted}
+          tooltip={{ content: "Minimize", placement: "bottom" }}
           onPress={() => void windowAction("minimize")}
         />
         <IconButton
@@ -267,12 +270,14 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
           size="sm"
           iconSize={12}
           color={props.isMaximized() ? theme().accent : theme().textMuted}
+          tooltip={{ content: props.isMaximized() ? "Restore window" : "Maximize window", placement: "bottom" }}
           onPress={props.onToggleMaximize}
         />
         <IconButton
           svg={ICONS.close}
           variant="danger"
           size="sm"
+          tooltip={{ content: "Close window", placement: "bottom" }}
           onPress={() => void windowAction("close")}
         />
       </View>

@@ -3,10 +3,12 @@ import {
   Clipboard,
   computed,
   effect,
+  FocusScope,
   Icon,
   Input,
   List,
   mount,
+  registerKeymap,
   Selectable,
   Selection,
   signal,
@@ -138,50 +140,67 @@ function App() {
     void disposePikeTransport();
   });
 
-  const handleGlobalKeyDown = (ev: KeyEvent) => {
-    if ((ev.ctrl || ev.meta) && (ev.key === "k" || ev.key === "K")) {
-      ev.preventDefault();
-      paletteOpen.update((v) => !v);
-      return;
-    }
-    if ((ev.ctrl || ev.meta) && (ev.key === "n" || ev.key === "N")) {
-      ev.preventDefault();
-      if (transportMode() === "pike" && pikeAvailable()) {
-        void openNewPikeThread(workspacePath() || undefined);
-      } else {
-        createNewThread({ projectPath: workspacePath() || undefined });
-      }
-      focusComposerFn();
-      return;
-    }
-    if ((ev.ctrl || ev.meta) && (ev.key === "f" || ev.key === "F")) {
-      ev.preventDefault();
-      findOpen.set(true);
-      queueMicrotask(() => findInputRef()?.focus());
-      return;
-    }
-    if ((ev.ctrl || ev.meta) && (ev.key === "b" || ev.key === "B")) {
-      ev.preventDefault();
-      inspectorOpen.update((v) => !v);
-      persistPrefs();
-      return;
-    }
-    if (ev.key === "Escape" && !paletteOpen()) {
-      if (findOpen()) {
-        findOpen.set(false);
-        findQuery.set("");
-        findCursor.set(0);
+  // Declarative app-level keymap (automatically cleaned up with App owner; respects editing vs notEditing).
+  registerKeymap([
+    {
+      keys: "mod+k",
+      when: "always",
+      handler: () => paletteOpen.update((v) => !v),
+    },
+    {
+      keys: "mod+n",
+      when: "always",
+      handler: () => {
+        if (transportMode() === "pike" && pikeAvailable()) {
+          void openNewPikeThread(workspacePath() || undefined);
+        } else {
+          createNewThread({ projectPath: workspacePath() || undefined });
+        }
         focusComposerFn();
-        return;
-      }
-      if (activeSelection()) {
-        Selection.clear();
-        activeSelection.set(null);
-        return;
-      }
-      abortActiveStream();
-    }
-  };
+      },
+    },
+    {
+      keys: "mod+f",
+      when: "always",
+      handler: () => {
+        findOpen.set(true);
+        queueMicrotask(() => findInputRef()?.focus());
+      },
+    },
+    {
+      keys: "mod+b",
+      when: "always",
+      handler: () => {
+        inspectorOpen.update((v) => !v);
+        persistPrefs();
+      },
+    },
+    {
+      keys: "/",
+      when: "notEditing",
+      handler: () => focusComposerFn(),
+    },
+    {
+      keys: "escape",
+      when: "always",
+      preventDefault: false,
+      handler: () => {
+        if (paletteOpen()) return;
+        if (findOpen()) {
+          findOpen.set(false);
+          findQuery.set("");
+          findCursor.set(0);
+          return;
+        }
+        if (activeSelection()) {
+          Selection.clear();
+          activeSelection.set(null);
+          return;
+        }
+        abortActiveStream();
+      },
+    },
+  ]);
 
   const findMatches = computed<number[]>(() => {
     const q = findQuery().trim().toLowerCase();
@@ -362,7 +381,6 @@ function App() {
       maximized={initialWindowGeometry.maximized}
       titlebarStyle="custom"
       titlebarHeight={40}
-      onKeyDown={handleGlobalKeyDown}
       onFileDrop={handleFileDrop}
       onBoundsChange={handleWindowBoundsChange}
     >
@@ -479,6 +497,7 @@ function App() {
                 size="xs"
                 variant="ghost"
                 active={findOpen()}
+                tooltip={{ content: "Find in thread (Ctrl+F)", placement: "bottom" }}
                 onPress={() => {
                   const next = !findOpen();
                   findOpen.set(next);
@@ -487,9 +506,12 @@ function App() {
               />
             </View>
 
-            {/* In-Thread Find Bar (Ctrl+F) */}
+            {/* In-Thread Find Bar (Ctrl+F) wrapped in FocusScope for automatic focus trap + restore */}
             <If when={findOpen()}>
-              <View
+              <FocusScope
+                trapped={true}
+                restoreFocus={true}
+                autoFocus={true}
                 style={{
                   position: "absolute",
                   right: 18,
@@ -558,13 +580,14 @@ function App() {
                   svg={ICONS.close}
                   size="xs"
                   variant="ghost"
+                  tooltip="Close find (Esc)"
                   onPress={() => {
                     findOpen.set(false);
                     findQuery.set("");
                     findCursor.set(0);
                   }}
                 />
-              </View>
+              </FocusScope>
             </If>
 
             {/* Variable-height Virtualized <List> inside <Selectable> */}

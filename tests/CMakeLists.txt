@@ -23,6 +23,7 @@ add_executable(cppsh_tests
   test_selection_and_span.cpp
   test_scroll_and_measure.cpp
   test_visual_polish.cpp
+  test_input_keymap_focus_scope.cpp
   test_ade_host.cpp
   test_pike_host.cpp
 )

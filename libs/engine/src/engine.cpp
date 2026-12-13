@@ -199,8 +199,16 @@ void deliver_selection_events(Core& core, JsRuntime& js, MountBatch& batch) {
   // Selection changes are produced and consumed entirely on the Engine thread (no GTK round-trip).
   for (int iter = 0; iter < 8; ++iter) {
     auto ev = core.take_pending_selection_event();
-    if (!ev.has_value()) break;
-    auto res = js.dispatch_selection_change(*ev);
+    auto inp_evs = core.take_pending_input_selection_events();
+    if (!ev.has_value() && inp_evs.empty()) break;
+    if (ev.has_value()) {
+      auto res = js.dispatch_selection_change(*ev);
+      (void)res;
+    }
+    for (const auto& iev : inp_evs) {
+      auto res = js.dispatch_input_selection_change(iev);
+      (void)res;
+    }
     auto ops = js.take_ops();
     if (!ops.empty()) {
       core.apply(ops);
@@ -210,7 +218,6 @@ void deliver_selection_events(Core& core, JsRuntime& js, MountBatch& batch) {
         batch.items.push_back(std::move(item));
       }
     }
-    (void)res;
   }
 }
 
@@ -377,6 +384,22 @@ JsHostServices HeadlessEngine::make_services() {
   };
   svc.query_caret_rect = [this](NodeId id, const InputProps* latest_props) {
     return core_.node_caret_rect(id, latest_props);
+  };
+  svc.query_input_selection = [this](NodeId id) { return core_.input_selection(id); };
+  svc.set_input_selection = [this](NodeId id,
+                                   uint32_t s,
+                                   uint32_t e,
+                                   const InputProps* latest_props) {
+    return core_.set_input_selection(id, s, e, latest_props);
+  };
+  svc.insert_input_text = [this](NodeId id,
+                                 std::string_view text,
+                                 std::optional<uint32_t> rs,
+                                 std::optional<uint32_t> re,
+                                 const InputProps* latest_props) -> std::optional<std::string> {
+    auto res = core_.insert_input_text(id, text, rs, re, latest_props);
+    if (!res.text_changed) return std::nullopt;
+    return core_.input_text(id);
   };
   svc.query_node_measure = [this](NodeId id) { return core_.node_measure(id); };
   svc.query_scroll_metrics = [this](NodeId id) { return core_.node_scroll_metrics(id); };
@@ -1380,6 +1403,22 @@ void Engine::thread_main() {
     };
     svc.query_caret_rect = [&core](NodeId id, const InputProps* latest_props) {
       return core.node_caret_rect(id, latest_props);
+    };
+    svc.query_input_selection = [&core](NodeId id) { return core.input_selection(id); };
+    svc.set_input_selection = [&core](NodeId id,
+                                      uint32_t s,
+                                      uint32_t e,
+                                      const InputProps* latest_props) {
+      return core.set_input_selection(id, s, e, latest_props);
+    };
+    svc.insert_input_text = [&core](NodeId id,
+                                    std::string_view text,
+                                    std::optional<uint32_t> rs,
+                                    std::optional<uint32_t> re,
+                                    const InputProps* latest_props) -> std::optional<std::string> {
+      auto res = core.insert_input_text(id, text, rs, re, latest_props);
+      if (!res.text_changed) return std::nullopt;
+      return core.input_text(id);
     };
     svc.query_node_measure = [&core](NodeId id) { return core.node_measure(id); };
     svc.query_scroll_metrics = [&core](NodeId id) { return core.node_scroll_metrics(id); };

@@ -106,6 +106,187 @@ JSValue JsRuntime::Impl::js_node_measure(JSContext* ctx,
   return obj;
 }
 
+JSValue JsRuntime::Impl::js_node_get_selection(JSContext* ctx,
+                                               JSValueConst this_val,
+                                               int /*argc*/,
+                                               JSValueConst* /*argv*/) {
+  auto* self = from_ctx(ctx);
+  if (!self) return JS_NULL;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id) || self->get_node_tag(id) != Tag::Input) {
+    return JS_NULL;
+  }
+  if (!self->services.query_input_selection) return JS_NULL;
+  auto sel = self->services.query_input_selection(id);
+  if (!sel.has_value()) return JS_NULL;
+
+  JSValue obj = JS_NewObject(ctx);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.start, JS_NewUint32(ctx, sel->first), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.end, JS_NewUint32(ctx, sel->second), JS_PROP_C_W_E);
+  return obj;
+}
+
+JSValue JsRuntime::Impl::js_node_set_selection(JSContext* ctx,
+                                               JSValueConst this_val,
+                                               int argc,
+                                               JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  if (!self || argc < 1) return JS_UNDEFINED;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id) || self->get_node_tag(id) != Tag::Input) {
+    return JS_UNDEFINED;
+  }
+  int64_t start_i = 0;
+  if (JS_ToInt64(ctx, &start_i, argv[0]) != 0) return JS_UNDEFINED;
+  int64_t end_i = start_i;
+  if (argc >= 2 && !JS_IsUndefined(argv[1]) && !JS_IsNull(argv[1])) {
+    JS_ToInt64(ctx, &end_i, argv[1]);
+  }
+  uint32_t s = static_cast<uint32_t>(std::max<int64_t>(0, start_i));
+  uint32_t e = static_cast<uint32_t>(std::max<int64_t>(0, end_i));
+  if (self->services.set_input_selection) {
+    auto it = self->input_props.find(id);
+    const InputProps* latest = (it != self->input_props.end()) ? &it->second : nullptr;
+    self->services.set_input_selection(id, s, e, latest);
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_node_insert_text(JSContext* ctx,
+                                             JSValueConst this_val,
+                                             int argc,
+                                             JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  if (!self || argc < 1) return JS_UNDEFINED;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id) || self->get_node_tag(id) != Tag::Input) {
+    return JS_UNDEFINED;
+  }
+  std::string text = (JS_IsNull(argv[0]) || JS_IsUndefined(argv[0])) ? std::string{}
+                                                                      : js_to_std_string(ctx, argv[0]);
+  std::optional<uint32_t> replace_start;
+  std::optional<uint32_t> replace_end;
+  if (argc >= 2 && JS_IsObject(argv[1]) && !JS_IsNull(argv[1])) {
+    JSValue sv = JS_GetProperty(ctx, argv[1], self->atoms.replaceStart);
+    if (JS_IsNumber(sv)) {
+      int64_t v = 0;
+      if (JS_ToInt64(ctx, &v, sv) == 0) {
+        replace_start = static_cast<uint32_t>(std::max<int64_t>(0, v));
+      }
+    }
+    JS_FreeValue(ctx, sv);
+    JSValue ev = JS_GetProperty(ctx, argv[1], self->atoms.replaceEnd);
+    if (JS_IsNumber(ev)) {
+      int64_t v = 0;
+      if (JS_ToInt64(ctx, &v, ev) == 0) {
+        replace_end = static_cast<uint32_t>(std::max<int64_t>(0, v));
+      }
+    }
+    JS_FreeValue(ctx, ev);
+  }
+
+  if (self->services.insert_input_text) {
+    auto it = self->input_props.find(id);
+    const InputProps* latest = (it != self->input_props.end()) ? &it->second : nullptr;
+    if (auto updated =
+            self->services.insert_input_text(id, text, replace_start, replace_end, latest)) {
+      self->input_props[id].value = *updated;
+      // Sync pending OpSetInputProps so any subsequent core.apply(ops) won't overwrite the edit!
+      self->ops.push_back(OpSetInputProps{id, self->input_props[id]});
+      if (auto cit = self->change_text_handlers.find(id); cit != self->change_text_handlers.end()) {
+        JSValueConst fn = self->get_retained(cit->second);
+        if (JS_IsFunction(ctx, fn)) {
+          JSValue fn_dup = JS_DupValue(ctx, fn);
+          JSValue arg = JS_NewStringLen(ctx, updated->data(), updated->size());
+          JSValue res = JS_UNDEFINED;
+          self->graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &arg); });
+          JS_FreeValue(ctx, arg);
+          JS_FreeValue(ctx, fn_dup);
+          if (JS_IsException(res)) {
+            self->report_error(format_js_exception(ctx));
+          } else {
+            JS_FreeValue(ctx, res);
+          }
+        }
+      }
+    }
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_keymap_dispose(JSContext* ctx,
+                                           JSValueConst /*this_val*/,
+                                           int /*argc*/,
+                                           JSValueConst* /*argv*/,
+                                           int /*magic*/,
+                                           JSValue* data) {
+  auto* self = from_ctx(ctx);
+  if (!self) return JS_UNDEFINED;
+  double id_d = 0.0;
+  if (JS_ToFloat64(ctx, &id_d, data[0]) == 0 && id_d > 0.0) {
+    self->remove_keymap(static_cast<uint64_t>(id_d));
+  }
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_register_keymap(JSContext* ctx,
+                                            JSValueConst /*this_val*/,
+                                            int argc,
+                                            JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  if (!self || argc < 1 || !JS_IsArray(argv[0])) return JS_UNDEFINED;
+
+  KeymapRegistration reg;
+  reg.id = self->next_keymap_id++;
+
+  JSValue lv = JS_GetProperty(ctx, argv[0], self->atoms.length);
+  uint32_t len = 0;
+  JS_ToUint32(ctx, &len, lv);
+  JS_FreeValue(ctx, lv);
+
+  for (uint32_t i = 0; i < len; ++i) {
+    JSValue item = JS_GetPropertyUint32(ctx, argv[0], i);
+    if (JS_IsObject(item) && !JS_IsNull(item)) {
+      JSValue kv = JS_GetProperty(ctx, item, self->atoms.keys);
+      JSValue hv = JS_GetProperty(ctx, item, self->atoms.handler);
+      JSValue wv = JS_GetProperty(ctx, item, self->atoms.when);
+      JSValue pv = JS_GetProperty(ctx, item, self->atoms.preventDefault);
+
+      if (JS_IsString(kv) && JS_IsFunction(ctx, hv)) {
+        if (auto ks = Keystroke::parse(js_to_std_string(ctx, kv))) {
+          KeymapBinding b;
+          b.stroke = std::move(*ks);
+          if (JS_IsString(wv)) {
+            b.when = Keystroke::parse_when(js_to_std_string(ctx, wv));
+          }
+          if (!JS_IsUndefined(pv)) {
+            b.prevent_default = (JS_ToBool(ctx, pv) > 0);
+          }
+          b.handler_handle = self->retain(hv);
+          reg.bindings.push_back(std::move(b));
+        }
+      }
+
+      JS_FreeValue(ctx, kv);
+      JS_FreeValue(ctx, hv);
+      JS_FreeValue(ctx, wv);
+      JS_FreeValue(ctx, pv);
+    }
+    JS_FreeValue(ctx, item);
+  }
+
+  uint64_t km_id = reg.id;
+  if (!reg.bindings.empty()) {
+    self->keymaps.push_back(std::move(reg));
+    self->graph.on_cleanup([self, km_id]() { self->remove_keymap(km_id); });
+  }
+
+  JSValue id_val = JS_NewFloat64(ctx, static_cast<double>(km_id));
+  JSValue dispose_fn = JS_NewCFunctionData(ctx, &Impl::js_keymap_dispose, 0, 0, 1, &id_val);
+  JS_FreeValue(ctx, id_val);
+  return dispose_fn;
+}
+
 JSValue JsRuntime::Impl::js_node_scroll_to(JSContext* ctx,
                                            JSValueConst this_val,
                                            int argc,
@@ -588,10 +769,76 @@ void JsRuntime::Impl::deactivate_modal_overlay(NodeId ov_id) {
   }
 }
 
+void JsRuntime::Impl::activate_focus_scope(NodeId scope_id) {
+  auto it = focus_scopes.find(scope_id);
+  if (it == focus_scopes.end() || !it->second.trapped) return;
+  auto& entry = it->second;
+  if (entry.active) return;
+
+  entry.active = true;
+  if (std::find(active_focus_scopes.begin(), active_focus_scopes.end(), scope_id) ==
+      active_focus_scopes.end()) {
+    active_focus_scopes.push_back(scope_id);
+  }
+
+  bool already_inside = (focused_node != kInvalidNodeId &&
+                         (focused_node == scope_id || is_descendant_of(focused_node, scope_id)));
+  if (!already_inside) {
+    entry.saved_focus = focused_node;
+    if (entry.auto_focus) {
+      std::vector<NodeId> focusables;
+      collect_focusable_descendants(scope_id, focusables);
+      if (!focusables.empty()) {
+        entry.provisional_focus = false;
+        set_focus_internal(focusables.front(), /*emit_op=*/true, /*report_errors=*/true);
+      } else {
+        entry.provisional_focus = true;
+      }
+    }
+  } else {
+    entry.saved_focus = kInvalidNodeId;
+    entry.provisional_focus = false;
+  }
+}
+
+void JsRuntime::Impl::deactivate_focus_scope(NodeId scope_id) {
+  auto it = focus_scopes.find(scope_id);
+  if (it == focus_scopes.end() || !it->second.active) return;
+
+  bool was_top = (!active_focus_scopes.empty() && active_focus_scopes.back() == scope_id);
+  NodeId saved = it->second.saved_focus;
+  bool restore = it->second.restore_focus;
+  it->second.active = false;
+  it->second.provisional_focus = false;
+  it->second.saved_focus = kInvalidNodeId;
+  std::erase(active_focus_scopes, scope_id);
+
+  if (!was_top || !restore) return;
+  if (saved != kInvalidNodeId && has_node_tag(saved) && is_attached_to_root(saved) &&
+      !is_descendant_of(saved, scope_id) && saved != scope_id) {
+    set_focus_internal(saved, /*emit_op=*/true, /*report_errors=*/true);
+  } else if (focused_node != kInvalidNodeId &&
+             (focused_node == scope_id || is_descendant_of(focused_node, scope_id))) {
+    set_focus_internal(kInvalidNodeId, /*emit_op=*/true, /*report_errors=*/true);
+  }
+}
+
+void JsRuntime::Impl::remove_keymap(uint64_t keymap_id) {
+  for (auto it = keymaps.begin(); it != keymaps.end(); ++it) {
+    if (it->id == keymap_id) {
+      for (auto& b : it->bindings) {
+        release(b.handler_handle);
+      }
+      keymaps.erase(it);
+      return;
+    }
+  }
+}
+
 void JsRuntime::Impl::on_subtree_attached(NodeId child) {
   if (!is_attached_to_root(child)) return;
 
-  // Activate any modal overlays inside this newly attached subtree.
+  // Activate any modal overlays or trapped FocusScopes inside this newly attached subtree.
   std::vector<NodeId> stack;
   stack.push_back(child);
   while (!stack.empty()) {
@@ -605,6 +852,9 @@ void JsRuntime::Impl::on_subtree_attached(NodeId child) {
           nonmodal_overlays.end()) {
         nonmodal_overlays.push_back(cur);
       }
+    }
+    if (auto fsit = focus_scopes.find(cur); fsit != focus_scopes.end() && fsit->second.trapped) {
+      activate_focus_scope(cur);
     }
     if (cur < node_children.size()) {
       const auto& kids = node_children[cur];
@@ -626,12 +876,38 @@ void JsRuntime::Impl::on_subtree_attached(NodeId child) {
       }
     }
   }
+
+  if (!active_focus_scopes.empty()) {
+    NodeId top_fs = active_focus_scopes.back();
+    if (auto fsit = focus_scopes.find(top_fs);
+        fsit != focus_scopes.end() && fsit->second.provisional_focus && child != top_fs &&
+        is_descendant_of(child, top_fs)) {
+      std::vector<NodeId> focusables;
+      collect_focusable_descendants(top_fs, focusables);
+      if (!focusables.empty()) {
+        fsit->second.provisional_focus = false;
+        set_focus_internal(focusables.front(), /*emit_op=*/true, /*report_errors=*/true);
+      }
+    }
+  }
 }
 
 void JsRuntime::Impl::on_subtree_detached(NodeId child) {
   if (!nonmodal_overlays.empty()) {
     std::erase_if(nonmodal_overlays,
                   [&](NodeId ov) { return ov == child || is_descendant_of(ov, child); });
+  }
+  if (!active_focus_scopes.empty()) {
+    std::vector<NodeId> to_deact;
+    for (size_t i = active_focus_scopes.size(); i-- > 0;) {
+      NodeId sid = active_focus_scopes[i];
+      if (sid == child || is_descendant_of(sid, child)) {
+        to_deact.push_back(sid);
+      }
+    }
+    for (NodeId sid : to_deact) {
+      deactivate_focus_scope(sid);
+    }
   }
   if (modal_overlays.empty()) return;
   // Deactivate from top of stack down so nested modals unwind cleanly.
@@ -648,11 +924,22 @@ void JsRuntime::Impl::on_subtree_detached(NodeId child) {
 }
 
 void JsRuntime::Impl::check_provisional_modal_focus(NodeId id) {
-  if (modal_overlays.empty() || !modal_overlays.back().provisional_focus) return;
-  NodeId top_ov = modal_overlays.back().overlay_id;
-  if (id != top_ov && is_descendant_of(id, top_ov)) {
-    modal_overlays.back().provisional_focus = false;
-    set_focus_internal(id, /*emit_op=*/true, /*report_errors=*/true);
+  if (!modal_overlays.empty() && modal_overlays.back().provisional_focus) {
+    NodeId top_ov = modal_overlays.back().overlay_id;
+    if (id != top_ov && is_descendant_of(id, top_ov)) {
+      modal_overlays.back().provisional_focus = false;
+      set_focus_internal(id, /*emit_op=*/true, /*report_errors=*/true);
+      return;
+    }
+  }
+  if (!active_focus_scopes.empty()) {
+    NodeId top_fs = active_focus_scopes.back();
+    if (auto fsit = focus_scopes.find(top_fs);
+        fsit != focus_scopes.end() && fsit->second.provisional_focus && id != top_fs &&
+        is_descendant_of(id, top_fs)) {
+      fsit->second.provisional_focus = false;
+      set_focus_internal(id, /*emit_op=*/true, /*report_errors=*/true);
+    }
   }
 }
 
@@ -660,6 +947,11 @@ JsEvalResult JsRuntime::Impl::advance_tab_focus(NodeId target, bool backward, bo
   NodeId scope_root = kInvalidNodeId;
   if (!modal_overlays.empty()) {
     scope_root = modal_overlays.back().overlay_id;
+    if (!active_focus_scopes.empty() && is_descendant_of(active_focus_scopes.back(), scope_root)) {
+      scope_root = active_focus_scopes.back();
+    }
+  } else if (!active_focus_scopes.empty()) {
+    scope_root = active_focus_scopes.back();
   } else {
     NodeId cur = target;
     for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
@@ -862,6 +1154,10 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
   export_host("Overlay", Tag::Overlay);
   JS_SetModuleExport(
       ctx, m, "Popover", JS_NewCFunction(ctx, &Impl::js_popover_component, "Popover", 1));
+  JS_SetModuleExport(
+      ctx, m, "FocusScope", JS_NewCFunction(ctx, &Impl::js_focus_scope_component, "FocusScope", 1));
+  JS_SetModuleExport(
+      ctx, m, "registerKeymap", JS_NewCFunction(ctx, &Impl::js_register_keymap, "registerKeymap", 1));
   export_host("Native", Tag::Native);
   export_host("Selectable", Tag::Selectable);
 
@@ -986,6 +1282,8 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
                             "Icon",
                             "Overlay",
                             "Popover",
+                            "FocusScope",
+                            "registerKeymap",
                             "Native",
                             "Selectable",
                             "List",
@@ -1111,6 +1409,24 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
   JS_DefinePropertyValueStr(
       ctx,
       node_proto,
+      "getSelection",
+      JS_NewCFunction(ctx, &Impl::js_node_get_selection, "getSelection", 0),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "setSelection",
+      JS_NewCFunction(ctx, &Impl::js_node_set_selection, "setSelection", 2),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "insertText",
+      JS_NewCFunction(ctx, &Impl::js_node_insert_text, "insertText", 2),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
       "measure",
       JS_NewCFunction(ctx, &Impl::js_node_measure, "measure", 0),
       JS_PROP_C_W_E);
@@ -1212,6 +1528,9 @@ JsRuntime::Impl::~Impl() {
   shutdown_fetch_api();
   modal_overlays.clear();
   nonmodal_overlays.clear();
+  focus_scopes.clear();
+  active_focus_scopes.clear();
+  keymaps.clear();
   overlay_pre_open_focus.clear();
   focused_node = kInvalidNodeId;
   if (mount_owner.has_value()) {
@@ -1890,6 +2209,54 @@ JsEvalResult JsRuntime::Impl::dispatch_key_event(NodeId node_id,
   JSValue dp_v = JS_GetPropertyUint32(ctx, state_arr, 1);
   bool default_prevented = JS_ToBool(ctx, dp_v) > 0;
   JS_FreeValue(ctx, dp_v);
+
+  // Declarative keymap dispatch (LIFO order, respecting `when: "always" | "editing" | "notEditing"`).
+  if (out.ok && is_down && !default_prevented && !keymaps.empty()) {
+    const bool is_editing = (focused_node != kInvalidNodeId && has_node_tag(focused_node) &&
+                             get_node_tag(focused_node) == Tag::Input);
+    std::vector<uint64_t> km_ids;
+    km_ids.reserve(keymaps.size());
+    for (size_t i = keymaps.size(); i-- > 0;) {
+      km_ids.push_back(keymaps[i].id);
+    }
+    bool matched = false;
+    for (uint64_t km_id : km_ids) {
+      if (matched || !out.ok) break;
+      auto kit = std::find_if(keymaps.begin(), keymaps.end(), [km_id](const KeymapRegistration& r) {
+        return r.id == km_id;
+      });
+      if (kit == keymaps.end()) continue;
+      for (const auto& b : kit->bindings) {
+        if (b.when == KeymapWhen::Editing && !is_editing) continue;
+        if (b.when == KeymapWhen::NotEditing && is_editing) continue;
+        if (!b.stroke.matches(key_event)) continue;
+
+        if (b.prevent_default) {
+          JS_SetPropertyUint32(ctx, state_arr, 1, JS_TRUE);
+          default_prevented = true;
+        }
+        JSValueConst fn = get_retained(b.handler_handle);
+        if (JS_IsFunction(ctx, fn)) {
+          JSValue fn_dup = JS_DupValue(ctx, fn);
+          JSValue res = JS_UNDEFINED;
+          graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 1, &ev); });
+          JS_FreeValue(ctx, fn_dup);
+          if (JS_IsException(res)) {
+            out.ok = false;
+            out.error = format_js_exception(ctx);
+          } else {
+            JS_FreeValue(ctx, res);
+          }
+        }
+        matched = true;
+        break;
+      }
+    }
+    JSValue dp2 = JS_GetPropertyUint32(ctx, state_arr, 1);
+    default_prevented = default_prevented || (JS_ToBool(ctx, dp2) > 0);
+    JS_FreeValue(ctx, dp2);
+  }
+
   out.default_prevented = default_prevented;
 
   JS_FreeValue(ctx, target_js);
@@ -2182,6 +2549,29 @@ JsEvalResult JsRuntime::dispatch_selection_change(const SelectionChangeEvent& ev
   JS_DefinePropertyValue(impl_->ctx, ev, atoms.dragging, JS_NewBool(impl_->ctx, event.dragging ? 1 : 0), JS_PROP_C_W_E);
   JS_DefinePropertyValue(impl_->ctx, ev, atoms.bounds, JS_DupValue(impl_->ctx, bounds), JS_PROP_C_W_E);
   JS_DefinePropertyValue(impl_->ctx, ev, atoms.pageBounds, bounds, JS_PROP_C_W_E);
+
+  JSValue fn_dup = JS_DupValue(impl_->ctx, fn);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn_dup, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(impl_->ctx, fn_dup);
+  JS_FreeValue(impl_->ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_input_selection_change(const InputSelectionChangeEvent& event) {
+  auto it = impl_->input_selection_change_handlers.find(event.id);
+  if (it == impl_->input_selection_change_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(it->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  const auto& atoms = impl_->atoms;
+  JSValue ev = JS_NewObject(impl_->ctx);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, atoms.start, JS_NewUint32(impl_->ctx, event.start), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, atoms.end, JS_NewUint32(impl_->ctx, event.end), JS_PROP_C_W_E);
 
   JSValue fn_dup = JS_DupValue(impl_->ctx, fn);
   JSValue res = JS_UNDEFINED;

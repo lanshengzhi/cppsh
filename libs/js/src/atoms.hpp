@@ -174,6 +174,23 @@ struct AtomTable {
   JSAtom dragging = JS_ATOM_NULL;
   JSAtom bounds = JS_ATOM_NULL;
   JSAtom pageBounds = JS_ATOM_NULL;
+  JSAtom start = JS_ATOM_NULL;
+  JSAtom end = JS_ATOM_NULL;
+  JSAtom replaceStart = JS_ATOM_NULL;
+  JSAtom replaceEnd = JS_ATOM_NULL;
+  JSAtom content = JS_ATOM_NULL;
+  JSAtom delay = JS_ATOM_NULL;
+  JSAtom placement = JS_ATOM_NULL;
+  JSAtom trapped = JS_ATOM_NULL;
+  JSAtom restoreFocus = JS_ATOM_NULL;
+  JSAtom autoFocus = JS_ATOM_NULL;
+  JSAtom keys = JS_ATOM_NULL;
+  JSAtom handler = JS_ATOM_NULL;
+  JSAtom backgroundColor = JS_ATOM_NULL;
+  JSAtom fontWeight = JS_ATOM_NULL;
+  JSAtom underline = JS_ATOM_NULL;
+  JSAtom borderRadius = JS_ATOM_NULL;
+  JSAtom paddingHorizontal = JS_ATOM_NULL;
 
   void init(JSContext* ctx) {
     struct Entry {
@@ -357,6 +374,23 @@ struct AtomTable {
     dragging = intern("dragging");
     bounds = intern("bounds");
     pageBounds = intern("pageBounds");
+    start = intern("start");
+    end = intern("end");
+    replaceStart = intern("replaceStart");
+    replaceEnd = intern("replaceEnd");
+    content = intern("content");
+    delay = intern("delay");
+    placement = intern("placement");
+    trapped = intern("trapped");
+    restoreFocus = intern("restoreFocus");
+    autoFocus = intern("autoFocus");
+    keys = intern("keys");
+    handler = intern("handler");
+    backgroundColor = intern("backgroundColor");
+    fontWeight = intern("fontWeight");
+    underline = intern("underline");
+    borderRadius = intern("borderRadius");
+    paddingHorizontal = intern("paddingHorizontal");
   }
 
   void destroy(JSContext* ctx) {

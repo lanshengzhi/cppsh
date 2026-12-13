@@ -27,9 +27,10 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   // parent_children teardown and nested owner cleanup visit the same subtree.
   if (!is_node_alive(id)) return;
   bool was_overlay = has_node_tag(id) && get_node_tag(id) == Tag::Overlay;
-  if (!modal_overlays.empty()) {
+  if (!modal_overlays.empty() || !active_focus_scopes.empty()) {
     on_subtree_detached(id);
   }
+  focus_scopes.erase(id);
   overlay_pre_open_focus.erase(id);
   if (was_overlay && live_overlay_count > 0) {
     --live_overlay_count;
@@ -58,6 +59,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   release_handler(context_menu_handlers, id);
   release_handler(file_drop_handlers, id);
   release_handler(selection_change_handlers, id);
+  release_handler(input_selection_change_handlers, id);
   for (auto it = pointer_captures.begin(); it != pointer_captures.end();) {
     if (it->second == id) {
       ops.push_back(OpSetPointerCapture{id, it->first, false});
@@ -357,7 +359,7 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     for (const auto& ab : anim_bindings) {
       ops.push_back(OpAnimation{AnimOpBind{ab.anim_id, id, ab.prop, ab.range}});
     }
-    if (focusable && !modal_overlays.empty()) {
+    if (focusable && (!modal_overlays.empty() || !active_focus_scopes.empty())) {
       check_provisional_modal_focus(id);
     }
     return;
@@ -402,8 +404,82 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     return;
   }
 
+  if (key == "tooltip") {
+    std::optional<TooltipConfig> cfg;
+    if (JS_IsString(val)) {
+      std::string text = js_to_std_string(ctx, val);
+      if (!text.empty()) {
+        cfg = TooltipConfig{std::move(text), 500, PopoverPlacement::Top};
+      }
+    } else if (JS_IsObject(val) && !JS_IsNull(val)) {
+      JSValue cv = JS_GetProperty(ctx, val, atoms.content);
+      std::string text = JS_IsString(cv) ? js_to_std_string(ctx, cv) : std::string{};
+      JS_FreeValue(ctx, cv);
+      if (!text.empty()) {
+        TooltipConfig tc;
+        tc.content = std::move(text);
+        JSValue dv = JS_GetProperty(ctx, val, atoms.delay);
+        if (JS_IsNumber(dv)) {
+          double d = 500.0;
+          if (JS_ToFloat64(ctx, &d, dv) == 0 && std::isfinite(d)) {
+            tc.delay_ms = static_cast<uint32_t>(std::clamp(d, 0.0, 10000.0));
+          }
+        }
+        JS_FreeValue(ctx, dv);
+        JSValue pv = JS_GetProperty(ctx, val, atoms.placement);
+        if (JS_IsString(pv)) {
+          tc.placement = parse_popover_placement(js_to_std_string(ctx, pv), PopoverPlacement::Top);
+        }
+        JS_FreeValue(ctx, pv);
+        cfg = std::move(tc);
+      }
+    }
+    ops.push_back(OpSetTooltip{id, std::move(cfg)});
+    return;
+  }
+
+  if (auto fsit = focus_scopes.find(id); fsit != focus_scopes.end()) {
+    if (key == "trapped") {
+      bool next = (JS_IsUndefined(val) || JS_IsNull(val)) ? true : (JS_ToBool(ctx, val) > 0);
+      if (fsit->second.trapped != next) {
+        fsit->second.trapped = next;
+        if (is_attached_to_root(id)) {
+          if (next) activate_focus_scope(id);
+          else deactivate_focus_scope(id);
+        }
+      }
+      return;
+    }
+    if (key == "restoreFocus") {
+      fsit->second.restore_focus =
+          (JS_IsUndefined(val) || JS_IsNull(val)) ? true : (JS_ToBool(ctx, val) > 0);
+      return;
+    }
+    if (key == "autoFocus") {
+      fsit->second.auto_focus =
+          (JS_IsUndefined(val) || JS_IsNull(val)) ? true : (JS_ToBool(ctx, val) > 0);
+      return;
+    }
+  }
+
   if (key == "onSelectionChange") {
     bool is_fn = JS_IsFunction(ctx, val);
+    Tag t = get_node_tag(id);
+    if (t == Tag::Input) {
+      if (is_fn) {
+        auto it = input_selection_change_handlers.find(id);
+        if (it != input_selection_change_handlers.end()) set_retained(it->second, val);
+        else input_selection_change_handlers[id] = retain(val);
+      } else {
+        release_handler(input_selection_change_handlers, id);
+      }
+      auto& ip = input_props[id];
+      if (ip.has_on_selection_change != is_fn) {
+        ip.has_on_selection_change = is_fn;
+        ops.push_back(OpSetInputProps{id, ip});
+      }
+      return;
+    }
     if (is_fn) {
       auto it = selection_change_handlers.find(id);
       if (it != selection_change_handlers.end()) set_retained(it->second, val);
@@ -411,7 +487,6 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     } else {
       release_handler(selection_change_handlers, id);
     }
-    Tag t = get_node_tag(id);
     if (t == Tag::Selectable) {
       auto& sp = selectable_props[id];
       if (sp.has_on_selection_change != is_fn) {
@@ -689,6 +764,80 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
           ip.caret_color = *c;
           changed = true;
         }
+      }
+    } else if (key == "highlights") {
+      std::vector<InputHighlight> parsed;
+      if (JS_IsArray(val)) {
+        JSValue lv = JS_GetProperty(ctx, val, atoms.length);
+        uint32_t len = 0;
+        JS_ToUint32(ctx, &len, lv);
+        JS_FreeValue(ctx, lv);
+        parsed.reserve(len);
+        for (uint32_t i = 0; i < len; ++i) {
+          JSValue item = JS_GetPropertyUint32(ctx, val, i);
+          if (JS_IsObject(item) && !JS_IsNull(item)) {
+            InputHighlight h;
+            JSValue sv = JS_GetProperty(ctx, item, atoms.start);
+            JSValue ev = JS_GetProperty(ctx, item, atoms.end);
+            uint32_t st_i = 0, en_i = 0;
+            bool ok_s = JS_IsNumber(sv) && (JS_ToUint32(ctx, &st_i, sv) == 0);
+            bool ok_e = JS_IsNumber(ev) && (JS_ToUint32(ctx, &en_i, ev) == 0);
+            JS_FreeValue(ctx, sv);
+            JS_FreeValue(ctx, ev);
+            if (ok_s && ok_e && en_i > st_i) {
+              h.start = st_i;
+              h.end = en_i;
+              JSValue cv = JS_GetProperty(ctx, item, atoms.color);
+              if (JS_IsString(cv)) h.color = Color::parse(js_to_std_string(ctx, cv));
+              JS_FreeValue(ctx, cv);
+              JSValue bgv = JS_GetProperty(ctx, item, atoms.backgroundColor);
+              if (JS_IsString(bgv)) h.background_color = Color::parse(js_to_std_string(ctx, bgv));
+              JS_FreeValue(ctx, bgv);
+              JSValue fwv = JS_GetProperty(ctx, item, atoms.fontWeight);
+              if (JS_IsString(fwv)) {
+                std::string fw = js_to_std_string(ctx, fwv);
+                if (fw == "bold" || fw == "700") h.font_weight = FontWeight::Bold;
+                else if (fw == "600" || fw == "semibold") h.font_weight = FontWeight::SemiBold;
+                else if (fw == "500" || fw == "medium") h.font_weight = FontWeight::Medium;
+                else if (fw == "normal" || fw == "400") h.font_weight = FontWeight::Normal;
+              } else if (JS_IsNumber(fwv)) {
+                double f = 400.0;
+                if (JS_ToFloat64(ctx, &f, fwv) == 0) {
+                  if (f >= 700.0) h.font_weight = FontWeight::Bold;
+                  else if (f >= 600.0) h.font_weight = FontWeight::SemiBold;
+                  else if (f >= 500.0) h.font_weight = FontWeight::Medium;
+                  else h.font_weight = FontWeight::Normal;
+                }
+              }
+              JS_FreeValue(ctx, fwv);
+              JSValue uv = JS_GetProperty(ctx, item, atoms.underline);
+              if (!JS_IsUndefined(uv)) h.underline = (JS_ToBool(ctx, uv) > 0);
+              JS_FreeValue(ctx, uv);
+              JSValue brv = JS_GetProperty(ctx, item, atoms.borderRadius);
+              if (JS_IsNumber(brv)) {
+                double r = 0.0;
+                if (JS_ToFloat64(ctx, &r, brv) == 0 && std::isfinite(r) && r > 0.0) {
+                  h.border_radius = static_cast<Points>(r);
+                }
+              }
+              JS_FreeValue(ctx, brv);
+              JSValue pxv = JS_GetProperty(ctx, item, atoms.paddingHorizontal);
+              if (JS_IsNumber(pxv)) {
+                double px = 0.0;
+                if (JS_ToFloat64(ctx, &px, pxv) == 0 && std::isfinite(px) && px > 0.0) {
+                  h.padding_x = static_cast<Points>(px);
+                }
+              }
+              JS_FreeValue(ctx, pxv);
+              parsed.push_back(std::move(h));
+            }
+          }
+          JS_FreeValue(ctx, item);
+        }
+      }
+      if (ip.highlights != parsed) {
+        ip.highlights = std::move(parsed);
+        changed = true;
       }
     }
     if (changed) ops.push_back(OpSetInputProps{id, ip});
@@ -1728,6 +1877,76 @@ JSValue JsRuntime::Impl::js_popover_component(JSContext* ctx,
   JSValue res = js_host_component(ctx, JS_UNDEFINED, 1, &props, static_cast<int>(Tag::Overlay));
   JS_FreeValue(ctx, props);
   return res;
+}
+
+JSValue JsRuntime::Impl::js_focus_scope_component(JSContext* ctx,
+                                                  JSValueConst /*this_val*/,
+                                                  int argc,
+                                                  JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  NodeId id = self->alloc_node_id();
+  self->set_node_tag(id, Tag::View);
+  self->ops.push_back(OpCreateElement{id, Tag::View});
+  self->focus_scopes[id] = FocusScopeEntry{id, true, true, true, false, false, kInvalidNodeId};
+
+  if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
+    JSValue props_obj = argv[0];
+    JSPropertyEnum* props = nullptr;
+    uint32_t count = 0;
+    JSValue deferred_ref = JS_UNDEFINED;
+    bool has_deferred_ref = false;
+    if (JS_GetOwnPropertyNames(
+            ctx, &props, &count, props_obj, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+      for (uint32_t i = 0; i < count; ++i) {
+        JSAtom atom = props[i].atom;
+        const char* kstr = JS_AtomToCString(ctx, atom);
+        std::string key = kstr ? kstr : "";
+        if (kstr) JS_FreeCString(ctx, kstr);
+
+        JSPropertyDescriptor desc{};
+        if (JS_GetOwnProperty(ctx, &desc, props_obj, atom) > 0) {
+          if ((desc.flags & JS_PROP_GETSET) && JS_IsFunction(ctx, desc.getter)) {
+            if (key == "children") {
+              self->insert_dynamic_child(id, desc.getter);
+            } else {
+              uint32_t getter_h = self->retain(desc.getter);
+              self->graph.on_cleanup([self, getter_h]() mutable { self->release(getter_h); });
+              self->graph.create_effect([self, id, key, getter_h]() {
+                JSValueConst fn = self->get_retained(getter_h);
+                if (!JS_IsFunction(self->ctx, fn)) return;
+                JSValue v = JS_Call(self->ctx, fn, JS_UNDEFINED, 0, nullptr);
+                if (JS_IsException(v)) {
+                  self->report_error(format_js_exception(self->ctx));
+                  JS_FreeValue(self->ctx, v);
+                  return;
+                }
+                self->apply_prop(id, key, v);
+                JS_FreeValue(self->ctx, v);
+              });
+            }
+          } else {
+            if (key == "ref") {
+              deferred_ref = JS_DupValue(ctx, desc.value);
+              has_deferred_ref = true;
+            } else {
+              self->apply_prop(id, key, desc.value);
+            }
+          }
+          JS_FreeValue(ctx, desc.value);
+          JS_FreeValue(ctx, desc.getter);
+          JS_FreeValue(ctx, desc.setter);
+        }
+        JS_FreeAtom(ctx, atom);
+      }
+      js_free(ctx, props);
+    }
+    if (has_deferred_ref) {
+      self->apply_prop(id, "ref", deferred_ref);
+      JS_FreeValue(ctx, deferred_ref);
+    }
+  }
+
+  return self->wrap_node(id);
 }
 
 JSValue JsRuntime::Impl::js_if_component(JSContext* ctx,

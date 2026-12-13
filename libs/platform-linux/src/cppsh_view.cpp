@@ -87,6 +87,11 @@ struct CppshViewData {
   GtkWidget* native_widget = nullptr;
   std::function<void(const std::unordered_map<std::string, cppsh::NativeValue>&)> on_native_props;
 
+  // Native delayed tooltip (500ms default + 300ms warm grace period)
+  std::optional<cppsh::TooltipConfig> tooltip;
+  guint tooltip_timer_id = 0;
+  GtkWidget* tooltip_popover = nullptr;
+
   // Gestures & Controllers & Resize
   GtkGesture* click_gesture = nullptr;
   GtkGesture* active_gesture = nullptr;
@@ -317,6 +322,10 @@ static void cppsh_view_size_allocate(GtkWidget* widget, int width, int height, i
         cppsh::linux_platform::is_svg_source(d->loaded_image_source)) {
       cppsh_view_refresh_media(self, /*source_changed=*/false);
     }
+  }
+
+  if (d->tooltip_popover && gtk_widget_get_visible(d->tooltip_popover)) {
+    gtk_popover_present(GTK_POPOVER(d->tooltip_popover));
   }
 
   for (GtkWidget* child = gtk_widget_get_first_child(widget); child != nullptr;
@@ -743,9 +752,13 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
   }
 }
 
+static void hide_tooltip(CppshView* self, bool record_warm);
+static void schedule_tooltip(CppshView* self);
+
 static void cppsh_view_dispose(GObject* object) {
   auto* self = CPPSH_VIEW(object);
   if (self->data) {
+    hide_tooltip(self, /*record_warm=*/false);
     if (self->data->transition_tick_id != 0) {
       gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->data->transition_tick_id);
       self->data->transition_tick_id = 0;
@@ -973,9 +986,99 @@ static void on_click_released(GtkGestureClick* gesture,
   }
 }
 
+static GtkPositionType tooltip_position_from_placement(cppsh::PopoverPlacement p) noexcept {
+  switch (p) {
+    case cppsh::PopoverPlacement::BottomStart:
+    case cppsh::PopoverPlacement::Bottom:
+    case cppsh::PopoverPlacement::BottomEnd:
+      return GTK_POS_BOTTOM;
+    case cppsh::PopoverPlacement::LeftStart:
+    case cppsh::PopoverPlacement::Left:
+    case cppsh::PopoverPlacement::LeftEnd:
+      return GTK_POS_LEFT;
+    case cppsh::PopoverPlacement::RightStart:
+    case cppsh::PopoverPlacement::Right:
+    case cppsh::PopoverPlacement::RightEnd:
+      return GTK_POS_RIGHT;
+    case cppsh::PopoverPlacement::TopStart:
+    case cppsh::PopoverPlacement::Top:
+    case cppsh::PopoverPlacement::TopEnd:
+      return GTK_POS_TOP;
+  }
+  return GTK_POS_TOP;
+}
+
+static void hide_tooltip(CppshView* self, bool record_warm) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  if (d->tooltip_timer_id != 0) {
+    g_source_remove(d->tooltip_timer_id);
+    d->tooltip_timer_id = 0;
+  }
+  if (d->tooltip_popover) {
+    bool was_visible = gtk_widget_get_visible(d->tooltip_popover) != FALSE;
+    gtk_popover_popdown(GTK_POPOVER(d->tooltip_popover));
+    gtk_widget_unparent(d->tooltip_popover);
+    d->tooltip_popover = nullptr;
+    if (was_visible && record_warm && d->render_cache) {
+      d->render_cache->last_tooltip_hide_us = g_get_monotonic_time();
+    }
+  }
+}
+
+static gboolean on_tooltip_timeout(gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self || !self->data) return G_SOURCE_REMOVE;
+  auto* d = self->data;
+  d->tooltip_timer_id = 0;
+  if (!d->tooltip.has_value() || d->tooltip->content.empty() ||
+      !gtk_widget_get_mapped(GTK_WIDGET(self))) {
+    return G_SOURCE_REMOVE;
+  }
+  hide_tooltip(self, /*record_warm=*/false);
+
+  GtkWidget* pop = gtk_popover_new();
+  gtk_popover_set_autohide(GTK_POPOVER(pop), FALSE);
+  gtk_popover_set_has_arrow(GTK_POPOVER(pop), TRUE);
+  gtk_popover_set_position(GTK_POPOVER(pop), tooltip_position_from_placement(d->tooltip->placement));
+  gtk_widget_set_can_target(pop, FALSE);
+  gtk_widget_set_focusable(pop, FALSE);
+
+  GtkWidget* label = gtk_label_new(d->tooltip->content.c_str());
+  gtk_widget_set_margin_start(label, 6);
+  gtk_widget_set_margin_end(label, 6);
+  gtk_widget_set_margin_top(label, 3);
+  gtk_widget_set_margin_bottom(label, 3);
+  gtk_popover_set_child(GTK_POPOVER(pop), label);
+  gtk_widget_set_parent(pop, GTK_WIDGET(self));
+  d->tooltip_popover = pop;
+  gtk_popover_popup(GTK_POPOVER(pop));
+  return G_SOURCE_REMOVE;
+}
+
+static void schedule_tooltip(CppshView* self) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  if (!d->tooltip.has_value() || d->tooltip->content.empty()) return;
+  if (d->tooltip_timer_id != 0) {
+    g_source_remove(d->tooltip_timer_id);
+    d->tooltip_timer_id = 0;
+  }
+  uint32_t delay = d->tooltip->delay_ms;
+  constexpr gint64 kWarmGraceUs = 300000;  // 300ms warm tooltip scrub grace period
+  if (d->render_cache && d->render_cache->last_tooltip_hide_us > 0 &&
+      (g_get_monotonic_time() - d->render_cache->last_tooltip_hide_us) < kWarmGraceUs) {
+    delay = std::min<uint32_t>(delay, 50);
+  }
+  d->tooltip_timer_id = g_timeout_add(delay, on_tooltip_timeout, self);
+}
+
 static void on_motion_enter(GtkEventControllerMotion*, double x, double y, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
   if (!self->data) return;
+  if (self->data->tooltip.has_value()) {
+    schedule_tooltip(self);
+  }
   if (self->data->event_mask.has(cppsh::EventMask::kNativeHover) &&
       self->data->callbacks.on_native_hover) {
     self->data->callbacks.on_native_hover(self->data->node_id, true);
@@ -1003,6 +1106,7 @@ static void on_motion_move(GtkEventControllerMotion*, double x, double y, gpoint
 static void on_motion_leave(GtkEventControllerMotion*, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
   if (!self->data) return;
+  hide_tooltip(self, /*record_warm=*/true);
   if (self->data->event_mask.has(cppsh::EventMask::kNativeHover) &&
       self->data->callbacks.on_native_hover) {
     self->data->callbacks.on_native_hover(self->data->node_id, false);
@@ -1025,7 +1129,9 @@ static void on_motion_leave(GtkEventControllerMotion*, gpointer user_data) {
 
 static void on_active_gesture_pressed(GtkGestureClick*, int, double, double, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
-  if (!self->data || !self->data->callbacks.on_native_active) return;
+  if (!self->data) return;
+  hide_tooltip(self, /*record_warm=*/false);
+  if (!self->data->callbacks.on_native_active) return;
   self->data->active_pressed = true;
   self->data->callbacks.on_native_active(self->data->node_id, true);
 }
@@ -2460,7 +2566,8 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
 
   // Hover (Motion controller)
   bool wants_hover = mask.has(EventMask::kHoverIn) || mask.has(EventMask::kHoverOut) ||
-                     mask.has(EventMask::kNativeHover) || mask.has(EventMask::kSpanHover);
+                     mask.has(EventMask::kNativeHover) || mask.has(EventMask::kSpanHover) ||
+                     d->tooltip.has_value();
   if (wants_hover && !d->motion_ctrl) {
     GtkEventController* mctrl = gtk_event_controller_motion_new();
     g_signal_connect(mctrl, "enter", G_CALLBACK(on_motion_enter), self);
@@ -2489,6 +2596,31 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
   } else if (d->drop_target) {
     gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->drop_target));
     d->drop_target = nullptr;
+  }
+}
+
+void cppsh_view_set_tooltip(CppshView* self, std::optional<TooltipConfig> tooltip) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  if (d->tooltip == tooltip) return;
+  d->tooltip = std::move(tooltip);
+  if (!d->tooltip.has_value()) {
+    hide_tooltip(self, /*record_warm=*/false);
+  }
+  bool wants_hover = d->event_mask.has(EventMask::kHoverIn) ||
+                     d->event_mask.has(EventMask::kHoverOut) ||
+                     d->event_mask.has(EventMask::kNativeHover) ||
+                     d->event_mask.has(EventMask::kSpanHover) || d->tooltip.has_value();
+  if (wants_hover && !d->motion_ctrl) {
+    GtkEventController* mctrl = gtk_event_controller_motion_new();
+    g_signal_connect(mctrl, "enter", G_CALLBACK(on_motion_enter), self);
+    g_signal_connect(mctrl, "motion", G_CALLBACK(on_motion_move), self);
+    g_signal_connect(mctrl, "leave", G_CALLBACK(on_motion_leave), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), mctrl);
+    d->motion_ctrl = mctrl;
+  } else if (!wants_hover && d->motion_ctrl) {
+    gtk_widget_remove_controller(GTK_WIDGET(self), d->motion_ctrl);
+    d->motion_ctrl = nullptr;
   }
 }
 

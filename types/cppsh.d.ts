@@ -78,6 +78,50 @@ declare module "cppsh" {
     animated?: boolean;
   }
 
+  export interface InputSelection {
+    start: number;
+    end: number;
+  }
+
+  export interface InsertTextOptions {
+    replaceStart?: number;
+    replaceEnd?: number;
+  }
+
+  export interface InputHighlight {
+    /** Inclusive UTF-16 start offset in the input value. */
+    start: number;
+    /** Exclusive UTF-16 end offset in the input value. */
+    end: number;
+    color?: string;
+    backgroundColor?: string;
+    fontWeight?: "normal" | "bold" | 400 | 500 | 600 | 700;
+    underline?: boolean;
+    borderRadius?: number;
+    paddingHorizontal?: number;
+  }
+
+  export interface TooltipOptions {
+    content: string;
+    /** Hover delay in milliseconds (default 500ms; 300ms warm scrub grace period). */
+    delay?: number;
+    placement?: PopoverPlacement;
+  }
+
+  export type TooltipProp = string | TooltipOptions | null | undefined;
+
+  export type KeymapWhen = "always" | "editing" | "notEditing";
+
+  export interface KeymapBinding {
+    /** Accelerator string, e.g. `"mod+k"`, `"ctrl+shift+p"`, `"escape"`, `"alt+up"`. */
+    keys: string;
+    /** Restricts when this shortcut fires (`"always"` by default; `"notEditing"` skips when an `<Input>` is focused). */
+    when?: KeymapWhen;
+    /** Calls `ev.preventDefault()` automatically on match (default `true`). */
+    preventDefault?: boolean;
+    handler: (event: KeyEvent) => void;
+  }
+
   export interface ElementHandle {
     focus(): void;
     blur(): void;
@@ -85,6 +129,12 @@ declare module "cppsh" {
     releasePointerCapture(pointerId?: number): void;
     hasPointerCapture(pointerId?: number): boolean;
     getCaretRect(): CaretRect | null;
+    /** Returns the current UTF-16 selection range for an `<Input>`, or `null`. */
+    getSelection(): InputSelection | null;
+    /** Programmatically moves the caret / selection on an `<Input>` (UTF-16 offsets). */
+    setSelection(start: number, end?: number): void;
+    /** Inserts or replaces text on an `<Input>` through the native undo stack and fires `onChangeText`. */
+    insertText(text: string, options?: InsertTextOptions): void;
     measure(): MeasureResult | null;
     scrollTo(options: ScrollToOptions | number): void;
     scrollToEnd(options?: ScrollToEndOptions): void;
@@ -318,6 +368,8 @@ declare module "cppsh" {
   }
 
   export interface CommonEvents extends StateStyleProps {
+    /** Native delayed tooltip shown on hover (500ms default + 300ms warm scrub grace period). */
+    tooltip?: TooltipProp;
     onPress?: () => void;
     onHoverIn?: () => void;
     onHoverOut?: () => void;
@@ -414,9 +466,23 @@ declare module "cppsh" {
     maxHeight?: number;
     selectionColor?: string;
     caretColor?: string;
+    /** Native Pango inline highlights (e.g. `@file` mentions, `$skill` tags) inside `<Input>`. */
+    highlights?: InputHighlight[];
     onChangeText?: (text: string) => void;
+    onSelectionChange?: (selection: InputSelection) => void;
     onSubmit?: (text: string) => void;
     onPaste?: (event: PasteEvent) => void;
+  }
+
+  export interface FocusScopeProps extends CommonEvents {
+    style?: StyleProp;
+    /** Traps Tab / Shift+Tab focus cycling inside this subtree while true (default `true`). */
+    trapped?: boolean;
+    /** Restores focus to the previously focused element when unmounted or untrapped (default `true`). */
+    restoreFocus?: boolean;
+    /** Automatically focuses the first focusable descendant when activated (default `true`). */
+    autoFocus?: boolean;
+    children?: JSX.Children;
   }
 
   export interface ImageProps extends CommonEvents {
@@ -543,6 +609,10 @@ declare module "cppsh" {
   export function Overlay(props: OverlayProps): JSX.Element;
   /** Non-modal anchored overlay with automatic flipping/clamping and pass-through outside clicks. */
   export function Popover(props: PopoverProps): JSX.Element;
+  /** Declarative focus trap & restoration scope (composes cleanly with dialogs, popovers, and panels). */
+  export function FocusScope(props: FocusScopeProps): JSX.Element;
+  /** Registers declarative keyboard shortcuts bound to the current reactive owner; returns a manual dispose function. */
+  export function registerKeymap(bindings: KeymapBinding[]): () => void;
   export function Native(props: NativeProps): JSX.Element;
   export function Selectable(props: SelectableProps): JSX.Element;
   export function List<T>(props: ListProps<T>): JSX.Element;

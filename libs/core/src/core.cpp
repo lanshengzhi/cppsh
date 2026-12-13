@@ -328,6 +328,8 @@ void Core::reset() {
   focused_node_ = kInvalidNodeId;
   keyboard_focus_modality_ = false;
   pending_selection_updates_.clear();
+  pending_selection_event_.reset();
+  pending_input_selection_events_.clear();
   selection_ = SelectionState{};
   selectable_container_count_ = 0;
   has_unmounted_nodes_ = false;
@@ -1140,8 +1142,10 @@ void Core::apply_op(const Op& op) {
          ix.props.font_family != merged.font_family ||
          (merged.multiline && merged.auto_grow &&
           (external_text_changed || ix.props.placeholder != merged.placeholder)));
+    bool highlights_changed = (ix.props.highlights != merged.highlights);
     bool text_or_metrics_changed =
-        size_changed || external_text_changed || ix.props.placeholder != merged.placeholder ||
+        size_changed || external_text_changed || highlights_changed ||
+        ix.props.placeholder != merged.placeholder ||
         ix.props.secure_text_entry != merged.secure_text_entry ||
         ix.props.text_align != merged.text_align;
     bool input_color_changed =
@@ -1436,6 +1440,24 @@ void Core::apply_op(const Op& op) {
   if (const auto* foc = std::get_if<OpSetFocus>(&op)) {
     pending_focus_ = foc->id;
     set_focused_node(foc->id);
+    return;
+  }
+
+  if (const auto* tt = std::get_if<OpSetTooltip>(&op)) {
+    Node* node = get_node(tt->id);
+    if (!node || node->kind != NodeKind::Element) return;
+    if (!node->interaction && !tt->tooltip.has_value()) return;
+    bool had_interaction = node->interaction != nullptr;
+    auto& ix = ensure_interaction(*node);
+    if (!had_interaction) {
+      ix.base_style = node->style;
+    }
+    if (ix.tooltip == tt->tooltip) return;
+    ix.tooltip = tt->tooltip;
+    ix.tooltip_dirty = true;
+    if (node->is_native_view) {
+      mark_dirty_node(node->id);
+    }
     return;
   }
 }
@@ -1810,6 +1832,9 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
     if (!node.event_mask.empty()) {
       node.event_mask_dirty = true;
     }
+    if (node.interaction && node.interaction->tooltip.has_value()) {
+      node.interaction->tooltip_dirty = true;
+    }
     if (node.tag == Tag::Scroll || node.tag == Tag::Input || node.tag == Tag::Overlay ||
         node.tag == Tag::Window) {
       node.extra_dirty = true;
@@ -1853,6 +1878,14 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
     if (eff_mask != node.last_event_mask) {
       node.last_event_mask = eff_mask;
       batch.items.push_back(MountSetEventMask{node.id, eff_mask});
+    }
+  }
+
+  if (node.interaction && node.interaction->tooltip_dirty) {
+    node.interaction->tooltip_dirty = false;
+    if (node.interaction->tooltip != node.interaction->last_emitted_tooltip) {
+      node.interaction->last_emitted_tooltip = node.interaction->tooltip;
+      batch.items.push_back(MountSetTooltip{node.id, node.interaction->tooltip});
     }
   }
 
@@ -1970,6 +2003,15 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
         ix.last_render_state = st;
         ix.has_last_render_state = true;
         batch.items.push_back(MountSetInputState{node.id, std::move(st)});
+      }
+    }
+    if (ix.props.has_on_selection_change) {
+      auto sel = ix.editor.selection_utf16();
+      if (!ix.has_reported_selection || ix.last_reported_selection != sel) {
+        ix.has_reported_selection = true;
+        ix.last_reported_selection = sel;
+        pending_input_selection_events_.push_back(
+            InputSelectionChangeEvent{node.id, sel.first, sel.second});
       }
     }
   } else if (node.tag == Tag::Image) {
@@ -2307,6 +2349,75 @@ std::optional<SelectionChangeEvent> Core::take_pending_selection_event() {
   auto ev = std::move(*pending_selection_event_);
   pending_selection_event_.reset();
   return ev;
+}
+
+std::vector<InputSelectionChangeEvent> Core::take_pending_input_selection_events() {
+  std::vector<InputSelectionChangeEvent> out;
+  out.swap(pending_input_selection_events_);
+  return out;
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> Core::input_selection(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return std::nullopt;
+  const auto* ix = get_extra<InputExtra>(*node);
+  if (!ix) return std::pair<uint32_t, uint32_t>{0, 0};
+  return ix->editor.selection_utf16();
+}
+
+bool Core::set_input_selection(NodeId id,
+                               uint32_t start_utf16,
+                               uint32_t end_utf16,
+                               const InputProps* override_props) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return false;
+  auto& ix = ensure_extra<InputExtra>(*node);
+  if (override_props && ix.editor.sync_external_value(override_props->value)) {
+    ix.props.value = ix.editor.text();
+    ix.layout_dirty = true;
+    ix.render_dirty = true;
+  }
+  if (!ix.editor.set_selection_utf16(start_utf16, end_utf16)) return false;
+  ix.render_dirty = true;
+  ix.scroll_to_caret = true;
+  mark_dirty_node(node->id);
+  return true;
+}
+
+InputEditResult Core::insert_input_text(NodeId id,
+                                        std::string_view text,
+                                        std::optional<uint32_t> replace_start_utf16,
+                                        std::optional<uint32_t> replace_end_utf16,
+                                        const InputProps* override_props) {
+  Node* node = get_node(id);
+  if (!node || node->tag != Tag::Input) return {};
+  auto& ix = ensure_extra<InputExtra>(*node);
+  if (override_props) {
+    if (ix.editor.sync_external_value(override_props->value)) {
+      ix.props.value = ix.editor.text();
+    }
+    ix.props.editable = override_props->editable;
+    ix.props.multiline = override_props->multiline;
+  }
+  InputEditResult res =
+      ix.editor.insert_text_at(text, ix.props, replace_start_utf16, replace_end_utf16);
+  if (res.text_changed) {
+    ix.props.value = ix.editor.text();
+    ix.layout_dirty = true;
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    node->extra_dirty = true;
+    mark_dirty_node(node->id);
+    if (ix.props.multiline && ix.props.auto_grow) {
+      if (node->yg_node) YGNodeMarkDirty(node->yg_node);
+      layout_dirty_ = true;
+    }
+  } else if (res.visual_changed) {
+    ix.render_dirty = true;
+    ix.scroll_to_caret = true;
+    mark_dirty_node(node->id);
+  }
+  return res;
 }
 
 bool Core::is_text_node_selectable(const Node& node) const noexcept {

@@ -70,6 +70,78 @@ std::string sanitize_insert_text(std::string_view raw, bool multiline) {
 
 }  // namespace
 
+uint32_t InputEditor::utf8_to_utf16(std::string_view s, uint32_t byte_pos) noexcept {
+  uint32_t limit = std::min<uint32_t>(clamp_utf8(s, byte_pos), static_cast<uint32_t>(s.size()));
+  uint32_t u16 = 0;
+  uint32_t i = 0;
+  while (i < limit) {
+    unsigned char b = static_cast<unsigned char>(s[i]);
+    if (b < 0x80) {
+      ++i;
+      ++u16;
+    } else if ((b & 0xE0) == 0xC0) {
+      i += 2;
+      ++u16;
+    } else if ((b & 0xF0) == 0xE0) {
+      i += 3;
+      ++u16;
+    } else if ((b & 0xF8) == 0xF0) {
+      i += 4;
+      u16 += 2;  // Surrogate pair in UTF-16
+    } else {
+      ++i;
+      ++u16;
+    }
+  }
+  return u16;
+}
+
+uint32_t InputEditor::utf16_to_utf8(std::string_view s, uint32_t utf16_pos) noexcept {
+  uint32_t u16 = 0;
+  uint32_t i = 0;
+  const uint32_t n = static_cast<uint32_t>(s.size());
+  while (i < n && u16 < utf16_pos) {
+    unsigned char b = static_cast<unsigned char>(s[i]);
+    uint32_t bytes = 1;
+    uint32_t units = 1;
+    if (b < 0x80) {
+      bytes = 1;
+      units = 1;
+    } else if ((b & 0xE0) == 0xC0) {
+      bytes = 2;
+      units = 1;
+    } else if ((b & 0xF0) == 0xE0) {
+      bytes = 3;
+      units = 1;
+    } else if ((b & 0xF8) == 0xF0) {
+      bytes = 4;
+      units = 2;
+    }
+    if (u16 + units > utf16_pos) {
+      return std::min(n, i + bytes);
+    }
+    i = std::min(n, i + bytes);
+    u16 += units;
+  }
+  return std::min(n, i);
+}
+
+std::pair<uint32_t, uint32_t> InputEditor::selection_utf16() const noexcept {
+  auto [lo, hi] = selection_range();
+  return {utf8_to_utf16(text_, lo), utf8_to_utf16(text_, hi)};
+}
+
+bool InputEditor::set_selection_utf16(uint32_t start_utf16, uint32_t end_utf16) noexcept {
+  uint32_t a = utf16_to_utf8(text_, start_utf16);
+  uint32_t b = utf16_to_utf8(text_, end_utf16);
+  if (a == selection_anchor_ && b == caret_) return false;
+  selection_anchor_ = a;
+  caret_ = b;
+  caret_affinity_upstream_ = false;
+  preferred_x_.reset();
+  return true;
+}
+
 uint32_t InputEditor::clamp_utf8(std::string_view s, uint32_t pos) noexcept {
   if (pos >= s.size()) return static_cast<uint32_t>(s.size());
   while (pos > 0 && is_utf8_cont(static_cast<unsigned char>(s[pos]))) {
@@ -287,22 +359,74 @@ AttributedText InputEditor::build_display_text(const InputProps& props,
     return attr;
   }
 
-  if (preedit_.empty()) {
+  if (preedit_.empty() && props.highlights.empty()) {
     attr.spans.push_back(TextSpan{text_, std::move(base)});
     return attr;
   }
 
-  uint32_t c = clamp_utf8(text_, caret_);
-  if (c > 0) {
-    attr.spans.push_back(TextSpan{text_.substr(0, c), base});
+  struct ByteHighlight {
+    uint32_t start = 0;
+    uint32_t end = 0;
+    const InputHighlight* hl = nullptr;
+  };
+  std::vector<ByteHighlight> bhs;
+  if (!props.highlights.empty()) {
+    bhs.reserve(props.highlights.size());
+    for (const auto& h : props.highlights) {
+      if (h.end <= h.start) continue;
+      uint32_t bs = utf16_to_utf8(text_, h.start);
+      uint32_t be = utf16_to_utf8(text_, h.end);
+      if (be > bs) bhs.push_back(ByteHighlight{bs, be, &h});
+    }
+    std::stable_sort(bhs.begin(), bhs.end(), [](const ByteHighlight& a, const ByteHighlight& b) {
+      return a.start < b.start;
+    });
   }
+
+  auto emit_highlighted_slice = [&](uint32_t slice_start, uint32_t slice_end) {
+    if (slice_end <= slice_start) return;
+    if (bhs.empty()) {
+      attr.spans.push_back(TextSpan{text_.substr(slice_start, slice_end - slice_start), base});
+      return;
+    }
+    uint32_t cursor = slice_start;
+    for (const auto& bh : bhs) {
+      if (bh.end <= cursor) continue;
+      if (bh.start >= slice_end) break;
+      uint32_t hs = std::max(cursor, bh.start);
+      uint32_t he = std::min(slice_end, bh.end);
+      if (hs > cursor) {
+        attr.spans.push_back(TextSpan{text_.substr(cursor, hs - cursor), base});
+      }
+      if (he > hs) {
+        TextStyle hs_style = base;
+        if (bh.hl->color.has_value()) hs_style.color = *bh.hl->color;
+        if (bh.hl->background_color.has_value()) hs_style.background_color = *bh.hl->background_color;
+        if (bh.hl->font_weight.has_value()) hs_style.font_weight = *bh.hl->font_weight;
+        if (bh.hl->underline) hs_style.text_decoration_line = TextDecorationLine::Underline;
+        if (bh.hl->border_radius > 0.0f) hs_style.bg_radius = bh.hl->border_radius;
+        if (bh.hl->padding_x > 0.0f) hs_style.bg_padding_x = bh.hl->padding_x;
+        attr.spans.push_back(TextSpan{text_.substr(hs, he - hs), std::move(hs_style)});
+        cursor = he;
+      }
+    }
+    if (cursor < slice_end) {
+      attr.spans.push_back(TextSpan{text_.substr(cursor, slice_end - cursor), base});
+    }
+  };
+
+  if (preedit_.empty()) {
+    emit_highlighted_slice(0, static_cast<uint32_t>(text_.size()));
+    return attr;
+  }
+
+  uint32_t c = clamp_utf8(text_, caret_);
+  emit_highlighted_slice(0, c);
   TextStyle pe = base;
   pe.text_decoration_line = TextDecorationLine::Underline;
   pe.background_color = Color::rgba(0.23f, 0.51f, 0.96f, 0.14f);
   attr.spans.push_back(TextSpan{preedit_, std::move(pe)});
-  if (c < text_.size()) {
-    attr.spans.push_back(TextSpan{text_.substr(c), std::move(base)});
-  }
+  emit_highlighted_slice(c, static_cast<uint32_t>(text_.size()));
   return attr;
 }
 
@@ -382,8 +506,22 @@ bool InputEditor::delete_selection_no_undo() {
 }
 
 InputEditResult InputEditor::insert_text(std::string_view raw_text, const InputProps& props) {
+  return insert_text_at(raw_text, props, std::nullopt, std::nullopt);
+}
+
+InputEditResult InputEditor::insert_text_at(std::string_view raw_text,
+                                            const InputProps& props,
+                                            std::optional<uint32_t> replace_start_utf16,
+                                            std::optional<uint32_t> replace_end_utf16) {
   InputEditResult res;
   if (!props.editable) return res;
+  if (replace_start_utf16.has_value() || replace_end_utf16.has_value()) {
+    uint32_t cur_end = utf8_to_utf16(text_, caret_);
+    uint32_t s = replace_start_utf16.value_or(cur_end);
+    uint32_t e = replace_end_utf16.value_or(s);
+    if (s > e) std::swap(s, e);
+    set_selection_utf16(s, e);
+  }
   std::string clean = sanitize_insert_text(raw_text, props.multiline);
   if (clean.empty() && !has_selection()) return res;
 

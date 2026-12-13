@@ -34,6 +34,8 @@ class InputEditor {
     return (selection_anchor_ <= caret_) ? std::make_pair(selection_anchor_, caret_)
                                          : std::make_pair(caret_, selection_anchor_);
   }
+  [[nodiscard]] std::pair<uint32_t, uint32_t> selection_utf16() const noexcept;
+  bool set_selection_utf16(uint32_t start_utf16, uint32_t end_utf16) noexcept;
   [[nodiscard]] const std::string& preedit() const noexcept { return preedit_; }
   [[nodiscard]] uint32_t preedit_cursor() const noexcept { return preedit_cursor_; }
   [[nodiscard]] Point scroll_offset() const noexcept { return scroll_offset_; }
@@ -70,6 +72,10 @@ class InputEditor {
                                   const PreparedText* layout,
                                   Size inner_size);
   InputEditResult insert_text(std::string_view raw_text, const InputProps& props);
+  InputEditResult insert_text_at(std::string_view raw_text,
+                                 const InputProps& props,
+                                 std::optional<uint32_t> replace_start_utf16,
+                                 std::optional<uint32_t> replace_end_utf16);
   bool set_preedit(std::string_view preedit, uint32_t cursor_bytes);
   InputEditResult commit_ime(std::string_view text, const InputProps& props);
   bool handle_pointer_down(Points content_x,
@@ -84,7 +90,9 @@ class InputEditor {
                            const PreparedText* layout);
   void handle_pointer_up() noexcept { dragging_ = false; }
 
-  // UTF-8 & word boundary utilities.
+  // UTF-8, UTF-16 & word boundary utilities.
+  [[nodiscard]] static uint32_t utf8_to_utf16(std::string_view s, uint32_t byte_pos) noexcept;
+  [[nodiscard]] static uint32_t utf16_to_utf8(std::string_view s, uint32_t utf16_pos) noexcept;
   [[nodiscard]] static uint32_t clamp_utf8(std::string_view s, uint32_t pos) noexcept;
   [[nodiscard]] static uint32_t prev_utf8(std::string_view s, uint32_t pos) noexcept;
   [[nodiscard]] static uint32_t next_utf8(std::string_view s, uint32_t pos) noexcept;
