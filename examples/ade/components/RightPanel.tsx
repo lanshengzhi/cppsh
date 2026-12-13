@@ -385,6 +385,7 @@ function GitDiffTab() {
   const branches = signal<string[]>([]);
   const basePickerOpen = signal(false);
   const baseBtnRef = signal<ElementHandle | null>(null);
+  const diffListRef = signal<ElementHandle | null>(null);
   const files = signal<GitChangedFile[]>([]);
   const parsedDiff = signal<UnifiedDiffResult>({ files: [], totalAdditions: 0, totalDeletions: 0 });
   const selectedPath = signal<string | null>(null);
@@ -671,9 +672,20 @@ function GitDiffTab() {
           <Each of={files()} key={(f) => f.path}>
             {(f) => {
               const selected = () => selectedPath() === f().path;
+              const jumpOrSelectFile = () => {
+                const path = f().path;
+                const rows = diffRows();
+                const rowIdx = rows.findIndex((r) => r.kind === "file" && r.file.path === path);
+                if (rowIdx >= 0 && selectedPath() === null) {
+                  if (collapsedFiles().has(path)) toggleCollapsed(path);
+                  diffListRef()?.scrollToIndex({ index: rowIdx, align: "start", animated: true });
+                  return;
+                }
+                selectedPath.update((cur) => (cur === path ? null : path));
+              };
               return (
                 <View
-                  onPress={() => selectedPath.update((cur) => (cur === f().path ? null : f().path))}
+                  onPress={jumpOrSelectFile}
                   hoverStyle={{
                     backgroundColor: selected() ? theme().bgActiveHover : theme().bgHover,
                   }}
@@ -746,6 +758,7 @@ function GitDiffTab() {
         </Text>
       </If>
       <List
+        ref={diffListRef}
         data={diffRows()}
         estimatedItemHeight={17}
         overscan={12}
@@ -775,6 +788,7 @@ function syntaxTokenColor(kind: SyntaxTokenKind): string {
 function FilePreviewTab() {
   const pathInput = signal("");
   const openingEditor = signal(false);
+  const previewListRef = signal<ElementHandle | null>(null);
   // Lazy windowed highlighting: opening a 1 MiB file only tokenizes the first screen;
   // recycled <List> rows tokenize newly visible lines on demand (<= 200 lines per jump).
   const session = computed<FileHighlightSession | null>(() => {
@@ -789,6 +803,17 @@ function FilePreviewTab() {
     const out: PreviewLine[] = new Array(total);
     for (let i = 0; i < total; i++) out[i] = { n: i + 1 };
     return out;
+  });
+
+  // Jump cleanly to the requested line whenever File Preview opens a file with a line target.
+  effect(() => {
+    const p = filePreview();
+    const total = lines().length;
+    if (!p || p.loading || p.error || !p.line || total === 0) return;
+    const targetIdx = Math.max(0, Math.min(total - 1, p.line - 1));
+    queueMicrotask(() => {
+      previewListRef()?.scrollToIndex({ index: targetIdx, align: "center", animated: true });
+    });
   });
 
   const openTypedPath = () => {
@@ -908,6 +933,7 @@ function FilePreviewTab() {
             }}
           >
             <List
+              ref={previewListRef}
               data={lines()}
               itemHeight={17}
               overscan={12}

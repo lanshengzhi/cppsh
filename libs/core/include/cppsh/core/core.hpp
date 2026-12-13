@@ -55,11 +55,14 @@ class Core {
   [[nodiscard]] NodeId selection_scope_root() const noexcept { return selection_.scope_root; }
   [[nodiscard]] std::string selected_text() const;
 
-  // Diagnostic inspection (useful for headless tests)
+  // Diagnostic & layout geometry inspection (Engine thread)
   [[nodiscard]] std::optional<Bounds> node_frame(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Point> node_viewport_origin(NodeId id) const noexcept;
+  [[nodiscard]] std::optional<NodeMeasure> node_measure(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Size> node_scroll_content_size(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Point> node_scroll_offset(NodeId id) const noexcept;
+  [[nodiscard]] std::optional<ScrollMetrics> node_scroll_metrics(NodeId id) const noexcept;
+  [[nodiscard]] bool node_scroll_is_horizontal(NodeId id) const noexcept;
   void record_scroll_offset(NodeId id, Point offset);
   [[nodiscard]] std::optional<std::string> node_plain_text(NodeId id) const;
   [[nodiscard]] bool node_exists(NodeId id) const noexcept;

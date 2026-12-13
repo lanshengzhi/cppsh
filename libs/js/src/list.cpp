@@ -231,6 +231,7 @@ void JsRuntime::Impl::reconcile_variable_data(ListState* st,
 void JsRuntime::Impl::handle_variable_list_scroll(ListState* st, const ScrollMetrics& metrics) {
   if (!st || !st->is_variable_height) return;
   constexpr double kStickToBottomThreshold = 4.0;
+  st->pending_target_index = -1;
   double new_y = std::max(0.0, static_cast<double>(metrics.y));
   if (metrics.viewport_height > 0.0f) {
     st->current_viewport_h = static_cast<double>(metrics.viewport_height);
@@ -246,6 +247,49 @@ void JsRuntime::Impl::handle_variable_list_scroll(ListState* st, const ScrollMet
     }
   }
   st->current_scroll_y = new_y;
+}
+
+JsRuntime::Impl::ListState* JsRuntime::Impl::find_list_by_scroll_id(NodeId scroll_id) noexcept {
+  for (auto& [_, st] : list_states) {
+    if (st && !st->disposed && st->scroll_id == scroll_id) return st.get();
+  }
+  return nullptr;
+}
+
+double JsRuntime::Impl::compute_list_index_target_y(const ListState& st,
+                                                    size_t idx,
+                                                    double view_pos,
+                                                    bool nearest,
+                                                    double extra_offset,
+                                                    double viewport_h,
+                                                    double current_y) const noexcept {
+  double total_h = 0.0;
+  double item_top = 0.0;
+  double item_h = 0.0;
+  if (st.is_variable_height) {
+    total_h = st.heights.total();
+    item_top = st.heights.prefix_sum(idx);
+    item_h = st.heights.at(idx);
+  } else {
+    total_h = static_cast<double>(st.last_total == UINT32_MAX ? 0u : st.last_total) *
+              static_cast<double>(st.item_height);
+    item_top = static_cast<double>(idx) * static_cast<double>(st.item_height);
+    item_h = static_cast<double>(st.item_height);
+  }
+  double max_y = std::max(0.0, total_h - viewport_h);
+  double target_y = current_y;
+  if (nearest) {
+    double item_bottom = item_top + item_h;
+    if (item_top < current_y) {
+      target_y = item_top + extra_offset;
+    } else if (item_bottom > current_y + viewport_h) {
+      target_y = item_bottom - viewport_h + extra_offset;
+    }
+  } else {
+    double vp = std::clamp(view_pos, 0.0, 1.0);
+    target_y = item_top - (viewport_h - item_h) * vp + extra_offset;
+  }
+  return std::clamp(target_y, 0.0, max_y);
 }
 
 void JsRuntime::Impl::reconcile_variable_list(ListState* st,
@@ -413,8 +457,10 @@ void JsRuntime::Impl::reconcile_variable_list(ListState* st,
 
   if (st->need_emit_scroll_offset) {
     st->need_emit_scroll_offset = false;
-    ops.push_back(
-        OpSetScrollOffset{st->scroll_id, Point{0.0f, static_cast<float>(st->current_scroll_y)}});
+    bool animated = st->pending_scroll_animated;
+    st->pending_scroll_animated = false;
+    ops.push_back(OpSetScrollOffset{
+        st->scroll_id, Point{0.0f, static_cast<float>(st->current_scroll_y)}, animated});
     JSValue sy = JS_NewFloat64(ctx, st->current_scroll_y);
     set_signal_val(st->scroll_y_sig, sy);
     JS_FreeValue(ctx, sy);
@@ -446,7 +492,10 @@ bool JsRuntime::Impl::sync_variable_list_layouts(
     const size_t anchor_idx =
         (total > 0) ? std::min(st->heights.find_index_for_offset(st->current_scroll_y), total - 1)
                     : 0;
-    const bool should_anchor = (!st->pinned_to_bottom) && (st->current_scroll_y > 0.5) && (total > 0);
+    const bool has_pending_target =
+        (st->pending_target_index >= 0 && static_cast<size_t>(st->pending_target_index) < total);
+    const bool should_anchor =
+        (!has_pending_target) && (!st->pinned_to_bottom) && (st->current_scroll_y > 0.5) && (total > 0);
     bool height_changed = false;
     double anchor_dy = 0.0;
 
@@ -472,10 +521,24 @@ bool JsRuntime::Impl::sync_variable_list_layouts(
     }
 
     if (!height_changed && !viewport_changed) {
+      st->pending_target_index = -1;
       continue;
     }
 
-    if (std::fabs(anchor_dy) > 0.01) {
+    if (has_pending_target) {
+      double next_y = compute_list_index_target_y(*st,
+                                                  static_cast<size_t>(st->pending_target_index),
+                                                  st->pending_target_view_pos,
+                                                  st->pending_target_nearest,
+                                                  st->pending_target_offset,
+                                                  st->current_viewport_h,
+                                                  st->current_scroll_y);
+      if (std::fabs(next_y - st->current_scroll_y) > 0.5) {
+        st->current_scroll_y = next_y;
+        st->need_emit_scroll_offset = true;
+      }
+      st->pending_target_index = -1;
+    } else if (std::fabs(anchor_dy) > 0.01) {
       double max_scroll_y = std::max(0.0, st->heights.total() - st->current_viewport_h);
       double next_y = std::clamp(st->current_scroll_y + anchor_dy, 0.0, max_scroll_y);
       if (std::fabs(next_y - st->current_scroll_y) > 0.01) {
@@ -526,7 +589,8 @@ JSValue JsRuntime::Impl::js_list_component(JSContext* ctx,
     }
     JS_FreeValue(ctx, on_scr);
 
-    for (const char* prop_name : {"onKeyDown", "onKeyUp", "onFocus", "onBlur", "ref"}) {
+    for (const char* prop_name :
+         {"onKeyDown", "onKeyUp", "onFocus", "onBlur", "ref", "showsIndicator", "smoothWheel"}) {
       JSValue pv = JS_GetPropertyStr(ctx, props, prop_name);
       if (!JS_IsUndefined(pv) && !JS_IsNull(pv)) {
         self->apply_prop(scroll_id, prop_name, pv);

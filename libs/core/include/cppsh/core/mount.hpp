@@ -162,6 +162,7 @@ struct MountSetFocus {
 struct MountSetScrollOffset {
   NodeId id = kInvalidNodeId;
   Point offset;
+  bool animated = false;
 };
 
 struct MountSetTextSelectable {

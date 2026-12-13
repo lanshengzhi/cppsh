@@ -1497,7 +1497,7 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         }
       } else if (const auto* sc_off = std::get_if<MountSetScrollOffset>(&item)) {
         if (auto it = views.find(sc_off->id); it != views.end()) {
-          cppsh_view_set_scroll_offset(CPPSH_VIEW(it->second), sc_off->offset);
+          cppsh_view_set_scroll_offset(CPPSH_VIEW(it->second), sc_off->offset, sc_off->animated);
         }
       }
     }

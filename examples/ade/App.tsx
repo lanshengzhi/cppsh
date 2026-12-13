@@ -1,7 +1,10 @@
 import {
   cleanup,
   Clipboard,
+  computed,
+  effect,
   Icon,
+  Input,
   List,
   mount,
   Selectable,
@@ -10,6 +13,7 @@ import {
   Text,
   View,
   windowSize,
+  type ElementHandle,
   type FileDropEvent,
   type KeyEvent,
   type PointerEvent,
@@ -61,7 +65,7 @@ import {
   workspacePath,
 } from "./store";
 import { abortActiveStream, disconnectLiveSocket } from "./transport";
-import { Badge, Button } from "./ui/primitives";
+import { Badge, Button, IconButton } from "./ui/primitives";
 
 function PaneSplitter(props: { onDelta: (dx: number) => void; onFinish: () => void }) {
   const dragging = signal(false);
@@ -115,8 +119,15 @@ function formatBlockquote(raw: string): string {
 function App() {
   const isMaximized = windowMaximized;
   const activeSelection = signal<SelectionChangeEvent | null>(null);
+  const timelineListRef = signal<ElementHandle | null>(null);
+  const findOpen = signal(false);
+  const findQuery = signal("");
+  const findCursor = signal(0);
+  const findInputRef = signal<ElementHandle | null>(null);
+  const scrollPosByThread = new Map<string, { y: number; atBottom: boolean }>();
   let focusComposerFn: () => void = () => {};
   let lastAttachedThreadId = "";
+  let lastRestoredThreadId = "";
 
   // Detect host/pike at runtime; gracefully stays in Simulator mode under plain cppsh-host.
   void initPikeTransport({ silent: true });
@@ -143,6 +154,12 @@ function App() {
       focusComposerFn();
       return;
     }
+    if ((ev.ctrl || ev.meta) && (ev.key === "f" || ev.key === "F")) {
+      ev.preventDefault();
+      findOpen.set(true);
+      queueMicrotask(() => findInputRef()?.focus());
+      return;
+    }
     if ((ev.ctrl || ev.meta) && (ev.key === "b" || ev.key === "B")) {
       ev.preventDefault();
       inspectorOpen.update((v) => !v);
@@ -150,12 +167,59 @@ function App() {
       return;
     }
     if (ev.key === "Escape" && !paletteOpen()) {
+      if (findOpen()) {
+        findOpen.set(false);
+        findQuery.set("");
+        findCursor.set(0);
+        focusComposerFn();
+        return;
+      }
       if (activeSelection()) {
         Selection.clear();
         activeSelection.set(null);
         return;
       }
       abortActiveStream();
+    }
+  };
+
+  const findMatches = computed<number[]>(() => {
+    const q = findQuery().trim().toLowerCase();
+    if (!q) return [];
+    const msgs = activeThread()?.messages ?? [];
+    const hits: number[] = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      const hay =
+        `${m.content}\n${m.reasoning ?? ""}\n${m.proposedPlan?.markdown ?? ""}\n` +
+        (m.toolCalls ?? []).map((tc) => `${tc.name} ${tc.args} ${tc.output}`).join("\n");
+      if (hay.toLowerCase().includes(q)) hits.push(i);
+    }
+    return hits;
+  });
+
+  const jumpToFindMatch = (matchIdx: number) => {
+    const hits = findMatches();
+    if (hits.length === 0) return;
+    const wrapped = ((matchIdx % hits.length) + hits.length) % hits.length;
+    findCursor.set(wrapped);
+    const msgIdx = hits[wrapped];
+    stickToBottom.set(false);
+    timelineListRef()?.scrollToIndex({ index: msgIdx, align: "center", animated: true });
+  };
+
+  const handleFindKeyDown = (ev: KeyEvent) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      findOpen.set(false);
+      findQuery.set("");
+      findCursor.set(0);
+      focusComposerFn();
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      jumpToFindMatch(findCursor() + (ev.shift ? -1 : 1));
     }
   };
 
@@ -206,23 +270,41 @@ function App() {
   };
 
   const handleTimelineScroll = (ev: ScrollEvent) => {
-    // Allow users to scroll up without being forced back down; re-stick near bottom.
-    if (ev.y <= 8 && stickToBottom()) {
-      // Near top of short list: keep sticking
+    const tid = activeThreadId();
+    if (ev.viewportHeight <= 0 || ev.contentHeight <= ev.viewportHeight + 2) {
+      if (tid) scrollPosByThread.set(tid, { y: 0, atBottom: true });
+      if (!stickToBottom()) stickToBottom.set(true);
       return;
     }
-    if (ev.viewportHeight > 0 && ev.y > 0) {
-      // Heuristic: if user scrolls upward significantly, show jump-to-bottom pill
-      const messagesCount = activeThread()?.messages.length ?? 0;
-      const approxTotal = messagesCount * 132;
-      const nearBottom = ev.y + ev.viewportHeight >= approxTotal - 160;
-      if (!nearBottom && stickToBottom()) {
-        stickToBottom.set(false);
-      } else if (nearBottom && !stickToBottom()) {
-        stickToBottom.set(true);
-      }
+    const distanceFromBottom = ev.contentHeight - (ev.y + ev.viewportHeight);
+    const nearBottom = distanceFromBottom <= 48;
+    if (tid) scrollPosByThread.set(tid, { y: ev.y, atBottom: nearBottom });
+    if (!nearBottom && stickToBottom()) {
+      stickToBottom.set(false);
+    } else if (nearBottom && !stickToBottom()) {
+      stickToBottom.set(true);
     }
   };
+
+  // Restore saved scroll position (or follow bottom) cleanly when switching threads.
+  effect(() => {
+    const tid = activeThreadId();
+    if (!tid || tid === lastRestoredThreadId) return;
+    lastRestoredThreadId = tid;
+    activeSelection.set(null);
+    const saved = scrollPosByThread.get(tid);
+    if (saved && !saved.atBottom) {
+      stickToBottom.set(false);
+      queueMicrotask(() => {
+        timelineListRef()?.scrollTo({ y: saved.y, animated: false });
+      });
+    } else {
+      stickToBottom.set(true);
+      queueMicrotask(() => {
+        timelineListRef()?.scrollToEnd({ animated: false });
+      });
+    }
+  });
 
   const toggleMaximize = () => {
     const next = !isMaximized();
@@ -392,7 +474,90 @@ function App() {
               <Text style={{ fontSize: 11, color: theme().textMuted }}>
                 {activeThread()?.messages.length ?? 0} messages
               </Text>
+              <IconButton
+                svg={ICONS.search}
+                size="xs"
+                variant="ghost"
+                active={findOpen()}
+                onPress={() => {
+                  const next = !findOpen();
+                  findOpen.set(next);
+                  if (next) queueMicrotask(() => findInputRef()?.focus());
+                }}
+              />
             </View>
+
+            {/* In-Thread Find Bar (Ctrl+F) */}
+            <If when={findOpen()}>
+              <View
+                style={{
+                  position: "absolute",
+                  right: 18,
+                  top: 46,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 9,
+                  paddingVertical: 6,
+                  borderRadius: 9,
+                  backgroundColor: theme().bgCard,
+                  borderWidth: 1,
+                  borderColor: theme().border,
+                  boxShadow: theme().shadowPopover,
+                  zIndex: 25,
+                }}
+              >
+                <Icon svg={ICONS.search} size={12} color={theme().accent} />
+                <Input
+                  ref={findInputRef}
+                  value={findQuery()}
+                  placeholder="Find in thread…"
+                  placeholderTextColor={theme().textMuted}
+                  caretColor={theme().caret}
+                  selectionColor={theme().selection}
+                  onChangeText={(v) => {
+                    findQuery.set(v);
+                    findCursor.set(0);
+                    if (v.trim().length > 0 && findMatches().length > 0) {
+                      jumpToFindMatch(0);
+                    }
+                  }}
+                  onKeyDown={handleFindKeyDown}
+                  style={{ width: 180, height: 22, fontSize: 12, color: theme().text }}
+                />
+                <Text style={{ fontSize: 10, color: theme().textMuted, minWidth: 40, textAlign: "right" }}>
+                  {findQuery().trim().length === 0
+                    ? ""
+                    : findMatches().length === 0
+                      ? "0 / 0"
+                      : `${Math.min(findCursor() + 1, findMatches().length)} / ${findMatches().length}`}
+                </Text>
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  label="↑"
+                  disabled={findMatches().length === 0}
+                  onPress={() => jumpToFindMatch(findCursor() - 1)}
+                />
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  label="↓"
+                  disabled={findMatches().length === 0}
+                  onPress={() => jumpToFindMatch(findCursor() + 1)}
+                />
+                <IconButton
+                  svg={ICONS.close}
+                  size="xs"
+                  variant="ghost"
+                  onPress={() => {
+                    findOpen.set(false);
+                    findQuery.set("");
+                    findCursor.set(0);
+                  }}
+                />
+              </View>
+            </If>
 
             {/* Variable-height Virtualized <List> inside <Selectable> */}
             <Selectable
@@ -401,6 +566,7 @@ function App() {
               style={{ flex: 1, flexDirection: "column", overflow: "hidden" }}
             >
               <List
+                ref={timelineListRef}
                 data={activeThread()?.messages ?? []}
                 estimatedItemHeight={132}
                 overscan={6}
@@ -421,7 +587,10 @@ function App() {
                 pill={true}
                 icon={ICONS.arrowDown}
                 label="Follow Latest"
-                onPress={() => stickToBottom.set(true)}
+                onPress={() => {
+                  stickToBottom.set(true);
+                  timelineListRef()?.scrollToEnd({ animated: true });
+                }}
                 style={{
                   position: "absolute",
                   right: 24,

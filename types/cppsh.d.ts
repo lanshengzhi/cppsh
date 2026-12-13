@@ -49,6 +49,35 @@ declare module "cppsh" {
     height: number;
   }
 
+  export interface MeasureResult {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    pageX: number;
+    pageY: number;
+    bounds: { x: number; y: number; width: number; height: number };
+    pagePosition: { x: number; y: number };
+  }
+
+  export interface ScrollToOptions {
+    x?: number;
+    y?: number;
+    animated?: boolean;
+  }
+
+  export interface ScrollToEndOptions {
+    animated?: boolean;
+  }
+
+  export interface ScrollToIndexOptions {
+    index: number;
+    align?: "start" | "center" | "end" | "nearest";
+    viewPosition?: number;
+    offset?: number;
+    animated?: boolean;
+  }
+
   export interface ElementHandle {
     focus(): void;
     blur(): void;
@@ -56,6 +85,10 @@ declare module "cppsh" {
     releasePointerCapture(pointerId?: number): void;
     hasPointerCapture(pointerId?: number): boolean;
     getCaretRect(): CaretRect | null;
+    measure(): MeasureResult | null;
+    scrollTo(options: ScrollToOptions | number): void;
+    scrollToEnd(options?: ScrollToEndOptions): void;
+    scrollToIndex(options: ScrollToIndexOptions | number): void;
   }
 
   export type ElementRef =
@@ -323,12 +356,15 @@ declare module "cppsh" {
     y: number;
     viewportWidth: number;
     viewportHeight: number;
+    contentWidth: number;
+    contentHeight: number;
   }
 
   export interface ScrollProps extends CommonEvents {
     style?: StyleProp;
     horizontal?: boolean;
     showsIndicator?: boolean;
+    smoothWheel?: boolean;
     onScroll?: (event: ScrollEvent) => void;
     children?: JSX.Children;
   }
@@ -459,6 +495,8 @@ declare module "cppsh" {
     overscan?: number;
     estimatedViewportHeight?: number;
     stickToBottom?: boolean;
+    showsIndicator?: boolean;
+    smoothWheel?: boolean;
     key?: (item: T, index: number) => string | number;
     style?: StyleProp;
     onScroll?: (event: ScrollEvent) => void;

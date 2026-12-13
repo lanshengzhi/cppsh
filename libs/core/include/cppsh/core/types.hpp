@@ -95,6 +95,8 @@ struct ScrollMetrics {
   Points y = 0.0f;
   Points viewport_width = 0.0f;
   Points viewport_height = 0.0f;
+  Points content_width = 0.0f;
+  Points content_height = 0.0f;
 
   constexpr bool operator==(const ScrollMetrics&) const = default;
 };
@@ -111,6 +113,13 @@ struct Bounds {
     return std::fabs(x - other.x) <= eps && std::fabs(y - other.y) <= eps &&
            std::fabs(width - other.width) <= eps && std::fabs(height - other.height) <= eps;
   }
+};
+
+struct NodeMeasure {
+  Bounds bounds;
+  Point page_position;
+
+  constexpr bool operator==(const NodeMeasure&) const = default;
 };
 
 // Payload describing clipboard availability at the time of an <Input> paste gesture.

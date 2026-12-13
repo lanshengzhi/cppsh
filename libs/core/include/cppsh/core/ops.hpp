@@ -17,6 +17,7 @@ namespace cppsh {
 struct ScrollConfig {
   bool horizontal = false;
   bool shows_indicator = true;
+  bool smooth_wheel = true;
 
   constexpr bool operator==(const ScrollConfig&) const = default;
 };
@@ -340,6 +341,7 @@ struct OpSetFocus {
 struct OpSetScrollOffset {
   NodeId id = kInvalidNodeId;
   Point offset;
+  bool animated = false;
 };
 
 using Op = std::variant<OpCreateElement,

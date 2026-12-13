@@ -613,6 +613,9 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     } else if (key == "showsIndicator") {
       cfg.shows_indicator = JS_ToBool(ctx, val) > 0;
       ops.push_back(OpSetScrollConfig{id, cfg});
+    } else if (key == "smoothWheel") {
+      cfg.smooth_wheel = JS_ToBool(ctx, val) > 0;
+      ops.push_back(OpSetScrollConfig{id, cfg});
     }
     return;
   }

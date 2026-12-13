@@ -378,6 +378,9 @@ JsHostServices HeadlessEngine::make_services() {
   svc.query_caret_rect = [this](NodeId id, const InputProps* latest_props) {
     return core_.node_caret_rect(id, latest_props);
   };
+  svc.query_node_measure = [this](NodeId id) { return core_.node_measure(id); };
+  svc.query_scroll_metrics = [this](NodeId id) { return core_.node_scroll_metrics(id); };
+  svc.query_scroll_horizontal = [this](NodeId id) { return core_.node_scroll_is_horizontal(id); };
   svc.storage.get = [this](std::string_view k) -> std::optional<std::string> {
     auto it = storage_.find(std::string(k));
     if (it == storage_.end()) return std::nullopt;
@@ -467,6 +470,12 @@ TurnResult HeadlessEngine::dispatch_submit(NodeId node_id, std::string_view text
 TurnResult HeadlessEngine::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
   TurnResult res;
   core_.record_scroll_offset(node_id, Point{metrics.x, metrics.y});
+  if (metrics.content_width <= 0.0f && metrics.content_height <= 0.0f) {
+    if (auto csz = core_.node_scroll_content_size(node_id)) {
+      metrics.content_width = csz->width;
+      metrics.content_height = csz->height;
+    }
+  }
   res.js = js_->dispatch_scroll(node_id, metrics);
   res.batch = commit_and_settle(core_, *js_);
   return res;
@@ -1366,6 +1375,9 @@ void Engine::thread_main() {
     svc.query_caret_rect = [&core](NodeId id, const InputProps* latest_props) {
       return core.node_caret_rect(id, latest_props);
     };
+    svc.query_node_measure = [&core](NodeId id) { return core.node_measure(id); };
+    svc.query_scroll_metrics = [&core](NodeId id) { return core.node_scroll_metrics(id); };
+    svc.query_scroll_horizontal = [&core](NodeId id) { return core.node_scroll_is_horizontal(id); };
     svc.storage.get = [&storage](std::string_view k) { return storage.get(k); };
     svc.storage.set = [&storage](std::string_view k, std::string_view v) { storage.set(k, v); };
     svc.storage.remove = [&storage](std::string_view k) { storage.remove(k); };
@@ -1475,7 +1487,14 @@ void Engine::thread_main() {
         needs_commit = true;
       } else if (auto* scr = std::get_if<CmdScroll>(&cmd)) {
         core.record_scroll_offset(scr->node_id, Point{scr->metrics.x, scr->metrics.y});
-        report_eval(js->dispatch_scroll(scr->node_id, scr->metrics), false);
+        ScrollMetrics metrics = scr->metrics;
+        if (metrics.content_width <= 0.0f && metrics.content_height <= 0.0f) {
+          if (auto csz = core.node_scroll_content_size(scr->node_id)) {
+            metrics.content_width = csz->width;
+            metrics.content_height = csz->height;
+          }
+        }
+        report_eval(js->dispatch_scroll(scr->node_id, metrics), false);
         needs_commit = true;
       } else if (auto* dis = std::get_if<CmdDismiss>(&cmd)) {
         report_eval(js->dispatch_dismiss(dis->node_id), false);

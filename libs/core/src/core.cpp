@@ -1416,6 +1416,7 @@ void Core::apply_op(const Op& op) {
     for (auto& existing : pending_scroll_offsets_) {
       if (existing.id == sc_off->id) {
         existing.offset = sc_off->offset;
+        existing.animated = sc_off->animated;
         return;
       }
     }
@@ -2268,7 +2269,7 @@ MountBatch Core::commit() {
   pending_pointer_captures_.clear();
 
   for (const auto& sc_off : pending_scroll_offsets_) {
-    batch.items.push_back(MountSetScrollOffset{sc_off.id, sc_off.offset});
+    batch.items.push_back(MountSetScrollOffset{sc_off.id, sc_off.offset, sc_off.animated});
   }
   pending_scroll_offsets_.clear();
 
@@ -2926,6 +2927,13 @@ std::optional<Point> Core::node_viewport_origin(NodeId id) const noexcept {
   return Point{ox, oy};
 }
 
+std::optional<NodeMeasure> Core::node_measure(NodeId id) const noexcept {
+  auto frame = node_frame(id);
+  if (!frame.has_value()) return std::nullopt;
+  auto origin = node_viewport_origin(id);
+  return NodeMeasure{*frame, origin.value_or(Point{frame->x, frame->y})};
+}
+
 std::optional<Size> Core::node_scroll_content_size(NodeId id) const noexcept {
   const Node* node = get_node(id);
   if (!node || node->tag != Tag::Scroll) return std::nullopt;
@@ -2940,6 +2948,33 @@ std::optional<Point> Core::node_scroll_offset(NodeId id) const noexcept {
   const auto* sx = get_extra<ScrollExtra>(*node);
   if (!sx || !sx->has_last_scroll_offset) return std::nullopt;
   return sx->last_scroll_offset;
+}
+
+std::optional<ScrollMetrics> Core::node_scroll_metrics(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  if (!node || node->tag != Tag::Scroll) return std::nullopt;
+  const auto* sx = get_extra<ScrollExtra>(*node);
+  ScrollMetrics m;
+  if (sx && sx->has_last_scroll_offset) {
+    m.x = sx->last_scroll_offset.x;
+    m.y = sx->last_scroll_offset.y;
+  }
+  if (node->has_last_frame) {
+    m.viewport_width = node->last_frame.width;
+    m.viewport_height = node->last_frame.height;
+  }
+  if (sx && sx->has_last_content_size) {
+    m.content_width = sx->last_content_size.width;
+    m.content_height = sx->last_content_size.height;
+  }
+  return m;
+}
+
+bool Core::node_scroll_is_horizontal(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  if (!node || node->tag != Tag::Scroll) return false;
+  const auto* sx = get_extra<ScrollExtra>(*node);
+  return sx ? sx->config.horizontal : false;
 }
 
 void Core::record_scroll_offset(NodeId id, Point offset) {

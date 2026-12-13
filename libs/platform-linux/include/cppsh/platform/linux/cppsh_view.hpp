@@ -108,7 +108,7 @@ void cppsh_view_set_text_selectable(CppshView* self, bool selectable);
 void cppsh_view_set_text_selection(CppshView* self, std::vector<Bounds> rects, Color color);
 void cppsh_view_set_scroll_config(CppshView* self, ScrollConfig config);
 void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size);
-void cppsh_view_set_scroll_offset(CppshView* self, Point offset);
+void cppsh_view_set_scroll_offset(CppshView* self, Point offset, bool animated = false);
 void cppsh_view_set_input_props(CppshView* self, InputProps props);
 void cppsh_view_set_input_state(CppshView* self, InputRenderState state);
 void cppsh_view_set_input_callbacks(CppshView* self, InputEventCallbacks callbacks);

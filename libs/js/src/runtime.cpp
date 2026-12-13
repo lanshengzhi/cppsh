@@ -65,6 +65,323 @@ JSValue JsRuntime::Impl::js_node_get_caret_rect(JSContext* ctx,
   return obj;
 }
 
+JSValue JsRuntime::Impl::js_node_measure(JSContext* ctx,
+                                         JSValueConst this_val,
+                                         int /*argc*/,
+                                         JSValueConst* /*argv*/) {
+  auto* self = from_ctx(ctx);
+  if (!self || !self->services.query_node_measure) return JS_NULL;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id)) return JS_NULL;
+  auto m = self->services.query_node_measure(id);
+  if (!m.has_value()) return JS_NULL;
+
+  JSValue bounds = JS_NewObject(ctx);
+  JS_DefinePropertyValue(ctx, bounds, self->atoms.x, JS_NewFloat64(ctx, m->bounds.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, bounds, self->atoms.y, JS_NewFloat64(ctx, m->bounds.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, bounds, self->atoms.width, JS_NewFloat64(ctx, m->bounds.width), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, bounds, self->atoms.height, JS_NewFloat64(ctx, m->bounds.height), JS_PROP_C_W_E);
+
+  JSValue page_pos = JS_NewObject(ctx);
+  JS_DefinePropertyValue(
+      ctx, page_pos, self->atoms.x, JS_NewFloat64(ctx, m->page_position.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, page_pos, self->atoms.y, JS_NewFloat64(ctx, m->page_position.y), JS_PROP_C_W_E);
+
+  JSValue obj = JS_NewObject(ctx);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.x, JS_NewFloat64(ctx, m->bounds.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.y, JS_NewFloat64(ctx, m->bounds.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, obj, self->atoms.width, JS_NewFloat64(ctx, m->bounds.width), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, obj, self->atoms.height, JS_NewFloat64(ctx, m->bounds.height), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, obj, self->atoms.pageX, JS_NewFloat64(ctx, m->page_position.x), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(
+      ctx, obj, self->atoms.pageY, JS_NewFloat64(ctx, m->page_position.y), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.bounds, bounds, JS_PROP_C_W_E);
+  JS_DefinePropertyValue(ctx, obj, self->atoms.pagePosition, page_pos, JS_PROP_C_W_E);
+  return obj;
+}
+
+JSValue JsRuntime::Impl::js_node_scroll_to(JSContext* ctx,
+                                           JSValueConst this_val,
+                                           int argc,
+                                           JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  if (!self) return JS_UNDEFINED;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id) || self->get_node_tag(id) != Tag::Scroll) {
+    return JS_UNDEFINED;
+  }
+
+  ScrollMetrics cur{};
+  if (self->services.query_scroll_metrics) {
+    if (auto m = self->services.query_scroll_metrics(id)) cur = *m;
+  }
+
+  double target_x = cur.x;
+  double target_y = cur.y;
+  bool animated = false;
+
+  if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
+    JSValue xv = JS_GetProperty(ctx, argv[0], self->atoms.x);
+    if (JS_IsNumber(xv)) {
+      double v = 0.0;
+      if (JS_ToFloat64(ctx, &v, xv) == 0 && std::isfinite(v)) target_x = v;
+    }
+    JS_FreeValue(ctx, xv);
+
+    JSValue yv = JS_GetProperty(ctx, argv[0], self->atoms.y);
+    if (JS_IsNumber(yv)) {
+      double v = 0.0;
+      if (JS_ToFloat64(ctx, &v, yv) == 0 && std::isfinite(v)) target_y = v;
+    }
+    JS_FreeValue(ctx, yv);
+
+    JSValue av = JS_GetProperty(ctx, argv[0], self->atoms.animated);
+    if (!JS_IsUndefined(av)) animated = (JS_ToBool(ctx, av) > 0);
+    JS_FreeValue(ctx, av);
+  } else if (argc >= 1 && JS_IsNumber(argv[0])) {
+    double v = 0.0;
+    if (JS_ToFloat64(ctx, &v, argv[0]) == 0 && std::isfinite(v)) target_y = v;
+  }
+
+  if (ListState* st = self->find_list_by_scroll_id(id)) {
+    double viewport_h = st->current_viewport_h;
+    if (cur.viewport_height > 0.0f) viewport_h = cur.viewport_height;
+    double total_h = st->is_variable_height
+                         ? st->heights.total()
+                         : static_cast<double>(st->last_total == UINT32_MAX ? 0u : st->last_total) *
+                               static_cast<double>(st->item_height);
+    double max_y = std::max(0.0, total_h - viewport_h);
+    double clamped_y = std::clamp(target_y, 0.0, max_y);
+
+    st->pending_target_index = -1;
+    if (st->is_variable_height) {
+      st->current_scroll_y = clamped_y;
+      if (st->stick_to_bottom) {
+        st->pinned_to_bottom = (max_y - clamped_y) <= 4.0;
+      }
+      st->need_emit_scroll_offset = true;
+      st->pending_scroll_animated = animated;
+    }
+
+    JSValue sy = JS_NewFloat64(ctx, clamped_y);
+    bool sig_changed = !js_strict_equal(ctx, self->get_signal_val(st->scroll_y_sig), sy);
+    self->set_signal_val(st->scroll_y_sig, sy);
+    JS_FreeValue(ctx, sy);
+    if (sig_changed) {
+      self->graph.notify_signal(st->scroll_y_sig);
+    } else if (st->is_variable_height && st->need_emit_scroll_offset) {
+      st->need_emit_scroll_offset = false;
+      st->pending_scroll_animated = false;
+      self->ops.push_back(
+          OpSetScrollOffset{id, Point{0.0f, static_cast<float>(clamped_y)}, animated});
+    }
+    if (!st->is_variable_height) {
+      self->ops.push_back(
+          OpSetScrollOffset{id, Point{0.0f, static_cast<float>(clamped_y)}, animated});
+    }
+    return JS_UNDEFINED;
+  }
+
+  double max_x = std::max(0.0, static_cast<double>(cur.content_width - cur.viewport_width));
+  double max_y = std::max(0.0, static_cast<double>(cur.content_height - cur.viewport_height));
+  if (cur.content_width > 0.0f || cur.viewport_width > 0.0f) {
+    target_x = std::clamp(target_x, 0.0, max_x);
+  } else {
+    target_x = std::max(0.0, target_x);
+  }
+  if (cur.content_height > 0.0f || cur.viewport_height > 0.0f) {
+    target_y = std::clamp(target_y, 0.0, max_y);
+  } else {
+    target_y = std::max(0.0, target_y);
+  }
+  self->ops.push_back(OpSetScrollOffset{
+      id, Point{static_cast<float>(target_x), static_cast<float>(target_y)}, animated});
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_node_scroll_to_end(JSContext* ctx,
+                                               JSValueConst this_val,
+                                               int argc,
+                                               JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  if (!self) return JS_UNDEFINED;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id) || self->get_node_tag(id) != Tag::Scroll) {
+    return JS_UNDEFINED;
+  }
+
+  bool animated = false;
+  if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
+    JSValue av = JS_GetProperty(ctx, argv[0], self->atoms.animated);
+    if (!JS_IsUndefined(av)) animated = (JS_ToBool(ctx, av) > 0);
+    JS_FreeValue(ctx, av);
+  }
+
+  ScrollMetrics cur{};
+  if (self->services.query_scroll_metrics) {
+    if (auto m = self->services.query_scroll_metrics(id)) cur = *m;
+  }
+
+  if (ListState* st = self->find_list_by_scroll_id(id)) {
+    double viewport_h = st->current_viewport_h;
+    if (cur.viewport_height > 0.0f) viewport_h = cur.viewport_height;
+    double total_h = st->is_variable_height
+                         ? st->heights.total()
+                         : static_cast<double>(st->last_total == UINT32_MAX ? 0u : st->last_total) *
+                               static_cast<double>(st->item_height);
+    double max_y = std::max(0.0, total_h - viewport_h);
+
+    st->pending_target_index = -1;
+    if (st->is_variable_height) {
+      st->current_scroll_y = max_y;
+      if (st->stick_to_bottom) st->pinned_to_bottom = true;
+      st->need_emit_scroll_offset = true;
+      st->pending_scroll_animated = animated;
+    }
+
+    JSValue sy = JS_NewFloat64(ctx, max_y);
+    bool sig_changed = !js_strict_equal(ctx, self->get_signal_val(st->scroll_y_sig), sy);
+    self->set_signal_val(st->scroll_y_sig, sy);
+    JS_FreeValue(ctx, sy);
+    if (sig_changed) {
+      self->graph.notify_signal(st->scroll_y_sig);
+    } else if (st->is_variable_height && st->need_emit_scroll_offset) {
+      st->need_emit_scroll_offset = false;
+      st->pending_scroll_animated = false;
+      self->ops.push_back(OpSetScrollOffset{id, Point{0.0f, static_cast<float>(max_y)}, animated});
+    }
+    if (!st->is_variable_height) {
+      self->ops.push_back(OpSetScrollOffset{id, Point{0.0f, static_cast<float>(max_y)}, animated});
+    }
+    return JS_UNDEFINED;
+  }
+
+  bool horiz = self->services.query_scroll_horizontal ? self->services.query_scroll_horizontal(id)
+                                                      : false;
+  Point target = horiz ? Point{std::max(0.0f, cur.content_width - cur.viewport_width), cur.y}
+                       : Point{cur.x, std::max(0.0f, cur.content_height - cur.viewport_height)};
+  self->ops.push_back(OpSetScrollOffset{id, target, animated});
+  return JS_UNDEFINED;
+}
+
+JSValue JsRuntime::Impl::js_node_scroll_to_index(JSContext* ctx,
+                                                 JSValueConst this_val,
+                                                 int argc,
+                                                 JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  if (!self) return JS_UNDEFINED;
+  NodeId id = self->unwrap_node(this_val);
+  if (id == kInvalidNodeId || !self->has_node_tag(id)) return JS_UNDEFINED;
+
+  ListState* st = self->find_list_by_scroll_id(id);
+  if (!st) return JS_UNDEFINED;
+
+  size_t total = st->is_variable_height
+                     ? st->heights.size()
+                     : static_cast<size_t>(st->last_total == UINT32_MAX ? 0u : st->last_total);
+  if (total == 0) return JS_UNDEFINED;
+
+  int64_t raw_index = 0;
+  double view_pos = 0.0;
+  bool nearest = false;
+  double extra_offset = 0.0;
+  bool animated = false;
+
+  if (argc >= 1 && JS_IsNumber(argv[0])) {
+    JS_ToInt64(ctx, &raw_index, argv[0]);
+  } else if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
+    JSValue iv = JS_GetProperty(ctx, argv[0], self->atoms.index);
+    if (JS_IsNumber(iv)) JS_ToInt64(ctx, &raw_index, iv);
+    JS_FreeValue(ctx, iv);
+
+    JSValue av = JS_GetProperty(ctx, argv[0], self->atoms.align);
+    if (JS_IsString(av)) {
+      std::string al = js_to_std_string(ctx, av);
+      if (al == "center") view_pos = 0.5;
+      else if (al == "end") view_pos = 1.0;
+      else if (al == "nearest") nearest = true;
+      else view_pos = 0.0;
+    }
+    JS_FreeValue(ctx, av);
+
+    JSValue vpv = JS_GetProperty(ctx, argv[0], self->atoms.viewPosition);
+    if (JS_IsNumber(vpv)) {
+      double v = 0.0;
+      if (JS_ToFloat64(ctx, &v, vpv) == 0 && std::isfinite(v)) {
+        view_pos = std::clamp(v, 0.0, 1.0);
+        nearest = false;
+      }
+    }
+    JS_FreeValue(ctx, vpv);
+
+    JSValue ov = JS_GetProperty(ctx, argv[0], self->atoms.offset);
+    if (JS_IsNumber(ov)) {
+      double v = 0.0;
+      if (JS_ToFloat64(ctx, &v, ov) == 0 && std::isfinite(v)) extra_offset = v;
+    }
+    JS_FreeValue(ctx, ov);
+
+    JSValue anim_v = JS_GetProperty(ctx, argv[0], self->atoms.animated);
+    if (!JS_IsUndefined(anim_v)) animated = (JS_ToBool(ctx, anim_v) > 0);
+    JS_FreeValue(ctx, anim_v);
+  }
+
+  size_t idx =
+      static_cast<size_t>(std::clamp<int64_t>(raw_index, 0, static_cast<int64_t>(total - 1)));
+
+  double viewport_h = st->current_viewport_h;
+  double current_y = st->current_scroll_y;
+  if (!st->is_variable_height) {
+    JS_ToFloat64(ctx, &current_y, self->get_signal_val(st->scroll_y_sig));
+    JS_ToFloat64(ctx, &viewport_h, self->get_signal_val(st->viewport_h_sig));
+  }
+  if (self->services.query_scroll_metrics) {
+    if (auto m = self->services.query_scroll_metrics(id)) {
+      if (m->viewport_height > 0.0f) viewport_h = m->viewport_height;
+      if (!st->is_variable_height) current_y = m->y;
+    }
+  }
+
+  double target_y = self->compute_list_index_target_y(
+      *st, idx, view_pos, nearest, extra_offset, viewport_h, current_y);
+
+  if (st->is_variable_height) {
+    double max_y = std::max(0.0, st->heights.total() - viewport_h);
+    st->current_scroll_y = target_y;
+    if (st->stick_to_bottom) {
+      st->pinned_to_bottom = (max_y - target_y) <= 4.0;
+    }
+    st->pending_target_index = static_cast<int64_t>(idx);
+    st->pending_target_view_pos = view_pos;
+    st->pending_target_nearest = nearest;
+    st->pending_target_offset = extra_offset;
+    st->need_emit_scroll_offset = true;
+    st->pending_scroll_animated = animated;
+  }
+
+  JSValue sy = JS_NewFloat64(ctx, target_y);
+  bool sig_changed = !js_strict_equal(ctx, self->get_signal_val(st->scroll_y_sig), sy);
+  self->set_signal_val(st->scroll_y_sig, sy);
+  JS_FreeValue(ctx, sy);
+  if (sig_changed) {
+    self->graph.notify_signal(st->scroll_y_sig);
+  } else if (st->is_variable_height && st->need_emit_scroll_offset) {
+    st->need_emit_scroll_offset = false;
+    st->pending_scroll_animated = false;
+    self->ops.push_back(OpSetScrollOffset{id, Point{0.0f, static_cast<float>(target_y)}, animated});
+  }
+  if (!st->is_variable_height) {
+    self->ops.push_back(OpSetScrollOffset{id, Point{0.0f, static_cast<float>(target_y)}, animated});
+  }
+  return JS_UNDEFINED;
+}
+
 JsEvalResult JsRuntime::Impl::set_focus_internal(NodeId target_id,
                                                  bool emit_op,
                                                  bool report_errors) {
@@ -791,6 +1108,30 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
       "getCaretRect",
       JS_NewCFunction(ctx, &Impl::js_node_get_caret_rect, "getCaretRect", 0),
       JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "measure",
+      JS_NewCFunction(ctx, &Impl::js_node_measure, "measure", 0),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "scrollTo",
+      JS_NewCFunction(ctx, &Impl::js_node_scroll_to, "scrollTo", 1),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "scrollToEnd",
+      JS_NewCFunction(ctx, &Impl::js_node_scroll_to_end, "scrollToEnd", 1),
+      JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(
+      ctx,
+      node_proto,
+      "scrollToIndex",
+      JS_NewCFunction(ctx, &Impl::js_node_scroll_to_index, "scrollToIndex", 1),
+      JS_PROP_C_W_E);
   JS_SetClassProto(ctx, node_class_id, node_proto);
 
   JS_NewClassID(rt, &gc_root_class_id);
@@ -1210,6 +1551,16 @@ JsEvalResult JsRuntime::dispatch_scroll(NodeId node_id, ScrollMetrics metrics) {
                          ev,
                          impl_->atoms.viewportHeight,
                          JS_NewFloat64(impl_->ctx, metrics.viewport_height),
+                         JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx,
+                         ev,
+                         impl_->atoms.contentWidth,
+                         JS_NewFloat64(impl_->ctx, metrics.content_width),
+                         JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx,
+                         ev,
+                         impl_->atoms.contentHeight,
+                         JS_NewFloat64(impl_->ctx, metrics.content_height),
                          JS_PROP_C_W_E);
 
   JSValue res = JS_UNDEFINED;

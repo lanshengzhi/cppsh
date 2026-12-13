@@ -271,7 +271,12 @@ struct JsRuntime::Impl {
     double current_viewport_h = 640.0;
     double last_spacer_height = -1.0;
     bool need_emit_scroll_offset = false;
+    bool pending_scroll_animated = false;
     bool has_emitted_initial_scroll_offset = false;
+    int64_t pending_target_index = -1;
+    double pending_target_view_pos = 0.0;
+    bool pending_target_nearest = false;
+    double pending_target_offset = 0.0;
   };
 
   struct ErrorBoundaryState {
@@ -697,6 +702,18 @@ struct JsRuntime::Impl {
   static JSValue js_node_focus(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_node_blur(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_node_get_caret_rect(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_measure(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_scroll_to(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_scroll_to_end(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_node_scroll_to_index(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  ListState* find_list_by_scroll_id(NodeId scroll_id) noexcept;
+  double compute_list_index_target_y(const ListState& st,
+                                     size_t idx,
+                                     double view_pos,
+                                     bool nearest,
+                                     double extra_offset,
+                                     double viewport_h,
+                                     double current_y) const noexcept;
   JsEvalResult set_focus_internal(NodeId target_id, bool emit_op, bool report_errors);
   JsEvalResult focus_with_modal_trap(NodeId requested_id,
                                      bool emit_op_when_allowed,

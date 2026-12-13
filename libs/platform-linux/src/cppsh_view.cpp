@@ -38,6 +38,18 @@ struct CppshViewData {
   cppsh::ScrollConfig scroll_config;
   cppsh::Size scroll_content_size;
   cppsh::Point scroll_offset;
+  // Smooth scroll animation (GdkFrameClock) & draggable overlay scrollbar state
+  bool scroll_anim_active = false;
+  cppsh::Point scroll_anim_start;
+  cppsh::Point scroll_anim_target;
+  gint64 scroll_anim_start_us = 0;
+  gint64 scroll_anim_duration_us = 150000;
+  guint scroll_tick_id = 0;
+  bool scrollbar_hovered = false;
+  bool scrollbar_dragging = false;
+  bool scrollbar_recent = false;
+  guint scrollbar_fade_id = 0;
+  float scrollbar_drag_start_offset = 0.0f;
 
   // Custom-drawn Input (Pango + GSK + GtkIMMulticontext; zero GtkText child!)
   cppsh::InputProps input_props;
@@ -620,27 +632,39 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
 
   if (d->kind == cppsh::ViewKind::Scroll && d->scroll_config.shows_indicator && w > 0.0f &&
       h > 0.0f) {
+    const float alpha = d->scrollbar_dragging  ? 0.76f
+                        : d->scrollbar_hovered ? 0.56f
+                        : d->scrollbar_recent  ? 0.42f
+                                               : 0.16f;
+    const float thickness = (d->scrollbar_hovered || d->scrollbar_dragging) ? 7.0f : 5.0f;
+    const float radius = thickness * 0.5f;
+    GdkRGBA bar_color{0.545f, 0.580f, 0.620f, alpha};
+
     if (!d->scroll_config.horizontal && d->scroll_content_size.height > h + 1.0f) {
       float ch = d->scroll_content_size.height;
-      float thumb_h = std::max(24.0f, (h / ch) * h);
+      float thumb_h = std::max(28.0f, (h / ch) * h);
       float track = std::max(1.0f, h - thumb_h);
-      float ratio = d->scroll_offset.y / std::max(1.0f, ch - h);
-      graphene_rect_t bar{{w - 7.0f, ratio * track + 2.0f}, {5.0f, std::max(4.0f, thumb_h - 4.0f)}};
+      float ratio = std::clamp(d->scroll_offset.y / std::max(1.0f, ch - h), 0.0f, 1.0f);
+      graphene_rect_t bar{
+          {w - thickness - 2.0f, ratio * track + 2.0f},
+          {thickness, std::max(8.0f, thumb_h - 4.0f)},
+      };
       GskRoundedRect rr;
-      gsk_rounded_rect_init_from_rect(&rr, &bar, 2.5f);
-      GdkRGBA bar_color{0.15f, 0.18f, 0.22f, 0.30f};
+      gsk_rounded_rect_init_from_rect(&rr, &bar, radius);
       gtk_snapshot_push_rounded_clip(snapshot, &rr);
       gtk_snapshot_append_color(snapshot, &bar_color, &bar);
       gtk_snapshot_pop(snapshot);
     } else if (d->scroll_config.horizontal && d->scroll_content_size.width > w + 1.0f) {
       float cw = d->scroll_content_size.width;
-      float thumb_w = std::max(24.0f, (w / cw) * w);
+      float thumb_w = std::max(28.0f, (w / cw) * w);
       float track = std::max(1.0f, w - thumb_w);
-      float ratio = d->scroll_offset.x / std::max(1.0f, cw - w);
-      graphene_rect_t bar{{ratio * track + 2.0f, h - 7.0f}, {std::max(4.0f, thumb_w - 4.0f), 5.0f}};
+      float ratio = std::clamp(d->scroll_offset.x / std::max(1.0f, cw - w), 0.0f, 1.0f);
+      graphene_rect_t bar{
+          {ratio * track + 2.0f, h - thickness - 2.0f},
+          {std::max(8.0f, thumb_w - 4.0f), thickness},
+      };
       GskRoundedRect rr;
-      gsk_rounded_rect_init_from_rect(&rr, &bar, 2.5f);
-      GdkRGBA bar_color{0.15f, 0.18f, 0.22f, 0.30f};
+      gsk_rounded_rect_init_from_rect(&rr, &bar, radius);
       gtk_snapshot_push_rounded_clip(snapshot, &rr);
       gtk_snapshot_append_color(snapshot, &bar_color, &bar);
       gtk_snapshot_pop(snapshot);
@@ -659,6 +683,15 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
 static void cppsh_view_dispose(GObject* object) {
   auto* self = CPPSH_VIEW(object);
   if (self->data) {
+    if (self->data->scroll_tick_id != 0) {
+      gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->data->scroll_tick_id);
+      self->data->scroll_tick_id = 0;
+      self->data->scroll_anim_active = false;
+    }
+    if (self->data->scrollbar_fade_id != 0) {
+      g_source_remove(self->data->scrollbar_fade_id);
+      self->data->scrollbar_fade_id = 0;
+    }
     if (self->data->caret_blink_id != 0) {
       g_source_remove(self->data->caret_blink_id);
       self->data->caret_blink_id = 0;
@@ -1131,6 +1164,293 @@ static void on_overlay_backdrop_click(GtkGestureClick* /*gesture*/,
   }
 }
 
+static void stop_scroll_anim(CppshView* self) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  d->scroll_anim_active = false;
+  if (d->scroll_tick_id != 0) {
+    gtk_widget_remove_tick_callback(GTK_WIDGET(self), d->scroll_tick_id);
+    d->scroll_tick_id = 0;
+  }
+}
+
+static gboolean on_scrollbar_fade_timeout(gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self || !self->data) return G_SOURCE_REMOVE;
+  self->data->scrollbar_fade_id = 0;
+  if (self->data->scrollbar_recent) {
+    self->data->scrollbar_recent = false;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void bump_scrollbar_activity(CppshView* self) {
+  if (!self || !self->data) return;
+  auto* d = self->data;
+  if (!d->scroll_config.shows_indicator) return;
+  if (!d->scrollbar_recent) {
+    d->scrollbar_recent = true;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+  }
+  if (d->scrollbar_fade_id != 0) {
+    g_source_remove(d->scrollbar_fade_id);
+  }
+  d->scrollbar_fade_id = g_timeout_add(900, on_scrollbar_fade_timeout, self);
+}
+
+static void emit_scroll_metrics(CppshView* self, float w, float h) {
+  auto* d = self->data;
+  if (!d) return;
+  if (d->event_mask.has(cppsh::EventMask::kScroll) && d->callbacks.on_scroll) {
+    d->callbacks.on_scroll(d->node_id,
+                           cppsh::ScrollMetrics{
+                               d->scroll_offset.x,
+                               d->scroll_offset.y,
+                               w,
+                               h,
+                               d->scroll_content_size.width,
+                               d->scroll_content_size.height,
+                           });
+  }
+}
+
+static gboolean on_scroll_anim_tick(GtkWidget* widget,
+                                    GdkFrameClock* clock,
+                                    gpointer /*user_data*/) {
+  auto* self = CPPSH_VIEW(widget);
+  auto* d = self ? self->data : nullptr;
+  if (!d || !d->scroll_anim_active) {
+    if (d) d->scroll_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+
+  gint64 now_us = clock ? gdk_frame_clock_get_frame_time(clock) : g_get_monotonic_time();
+  if (d->scroll_anim_start_us == 0) {
+    d->scroll_anim_start_us = now_us;
+  }
+  double elapsed = static_cast<double>(std::max<gint64>(0, now_us - d->scroll_anim_start_us));
+  double dur = static_cast<double>(std::max<gint64>(1, d->scroll_anim_duration_us));
+  double t = std::clamp(elapsed / dur, 0.0, 1.0);
+  // Cubic ease-out: snappy start, crisp settle
+  double inv = 1.0 - t;
+  double eased = 1.0 - inv * inv * inv;
+
+  float w = static_cast<float>(gtk_widget_get_width(widget));
+  float h = static_cast<float>(gtk_widget_get_height(widget));
+  if (w <= 0.0f) w = d->frame.width;
+  if (h <= 0.0f) h = d->frame.height;
+
+  cppsh::Point prev = d->scroll_offset;
+  d->scroll_offset.x =
+      d->scroll_anim_start.x +
+      static_cast<float>(eased * static_cast<double>(d->scroll_anim_target.x - d->scroll_anim_start.x));
+  d->scroll_offset.y =
+      d->scroll_anim_start.y +
+      static_cast<float>(eased * static_cast<double>(d->scroll_anim_target.y - d->scroll_anim_start.y));
+  cppsh_view_clamp_scroll(self, w, h);
+
+  if (std::fabs(d->scroll_offset.x - prev.x) > 0.01f ||
+      std::fabs(d->scroll_offset.y - prev.y) > 0.01f) {
+    gtk_widget_queue_allocate(widget);
+    gtk_widget_queue_draw(widget);
+    emit_scroll_metrics(self, w, h);
+  }
+
+  if (t >= 1.0 || (std::fabs(d->scroll_offset.x - d->scroll_anim_target.x) < 0.25f &&
+                   std::fabs(d->scroll_offset.y - d->scroll_anim_target.y) < 0.25f)) {
+    d->scroll_offset = d->scroll_anim_target;
+    cppsh_view_clamp_scroll(self, w, h);
+    d->scroll_anim_active = false;
+    d->scroll_tick_id = 0;
+    gtk_widget_queue_allocate(widget);
+    gtk_widget_queue_draw(widget);
+    emit_scroll_metrics(self, w, h);
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void start_scroll_anim(CppshView* self, cppsh::Point target, gint64 duration_us) {
+  auto* d = self->data;
+  float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
+  float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  if (w <= 0.0f) w = d->frame.width;
+  if (h <= 0.0f) h = d->frame.height;
+
+  float max_x = std::max(0.0f, d->scroll_content_size.width - w);
+  float max_y = std::max(0.0f, d->scroll_content_size.height - h);
+  target.x = std::clamp(target.x, 0.0f, max_x);
+  target.y = std::clamp(target.y, 0.0f, max_y);
+
+  if (std::fabs(target.x - d->scroll_offset.x) < 0.5f &&
+      std::fabs(target.y - d->scroll_offset.y) < 0.5f) {
+    stop_scroll_anim(self);
+    d->scroll_offset = target;
+    gtk_widget_queue_allocate(GTK_WIDGET(self));
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+    return;
+  }
+
+  d->scroll_anim_start = d->scroll_offset;
+  d->scroll_anim_target = target;
+  GdkFrameClock* clock = gtk_widget_get_frame_clock(GTK_WIDGET(self));
+  d->scroll_anim_start_us = clock ? gdk_frame_clock_get_frame_time(clock) : 0;
+  d->scroll_anim_duration_us = duration_us;
+  d->scroll_anim_active = true;
+  if (d->scroll_tick_id == 0) {
+    d->scroll_tick_id =
+        gtk_widget_add_tick_callback(GTK_WIDGET(self), on_scroll_anim_tick, nullptr, nullptr);
+  }
+}
+
+static bool point_in_scrollbar_gutter(const CppshViewData* d,
+                                      float w,
+                                      float h,
+                                      double x,
+                                      double y) noexcept {
+  if (!d || d->kind != cppsh::ViewKind::Scroll || !d->scroll_config.shows_indicator) return false;
+  constexpr double kGutter = 12.0;
+  if (!d->scroll_config.horizontal && d->scroll_content_size.height > h + 1.0f) {
+    return x >= static_cast<double>(w) - kGutter && x <= static_cast<double>(w) && y >= 0.0 &&
+           y <= static_cast<double>(h);
+  }
+  if (d->scroll_config.horizontal && d->scroll_content_size.width > w + 1.0f) {
+    return y >= static_cast<double>(h) - kGutter && y <= static_cast<double>(h) && x >= 0.0 &&
+           x <= static_cast<double>(w);
+  }
+  return false;
+}
+
+static void on_scrollbar_motion(GtkEventControllerMotion* /*ctrl*/,
+                                double x,
+                                double y,
+                                gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || d->kind != cppsh::ViewKind::Scroll) return;
+  float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
+  float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  bool over = point_in_scrollbar_gutter(d, w, h, x, y);
+  if (over != d->scrollbar_hovered) {
+    d->scrollbar_hovered = over;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+  }
+}
+
+static void on_scrollbar_leave(GtkEventControllerMotion* /*ctrl*/, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d) return;
+  if (d->scrollbar_hovered) {
+    d->scrollbar_hovered = false;
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+  }
+}
+
+static void on_scrollbar_drag_begin(GtkGestureDrag* gesture,
+                                    double start_x,
+                                    double start_y,
+                                    gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || d->kind != cppsh::ViewKind::Scroll) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
+    return;
+  }
+  float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
+  float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  if (!point_in_scrollbar_gutter(d, w, h, start_x, start_y)) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
+    return;
+  }
+
+  gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  stop_scroll_anim(self);
+  d->scrollbar_dragging = true;
+  bump_scrollbar_activity(self);
+
+  if (!d->scroll_config.horizontal && d->scroll_content_size.height > h + 1.0f) {
+    float ch = d->scroll_content_size.height;
+    float max_y = std::max(1.0f, ch - h);
+    float thumb_h = std::max(28.0f, (h / ch) * h);
+    float track = std::max(1.0f, h - thumb_h);
+    float thumb_top = (d->scroll_offset.y / max_y) * track;
+    if (start_y < thumb_top || start_y > thumb_top + thumb_h) {
+      float ratio = std::clamp((static_cast<float>(start_y) - thumb_h * 0.5f) / track, 0.0f, 1.0f);
+      d->scroll_offset.y = ratio * max_y;
+      cppsh_view_clamp_scroll(self, w, h);
+      gtk_widget_queue_allocate(GTK_WIDGET(self));
+      emit_scroll_metrics(self, w, h);
+    }
+    d->scrollbar_drag_start_offset = d->scroll_offset.y;
+  } else if (d->scroll_config.horizontal && d->scroll_content_size.width > w + 1.0f) {
+    float cw = d->scroll_content_size.width;
+    float max_x = std::max(1.0f, cw - w);
+    float thumb_w = std::max(28.0f, (w / cw) * w);
+    float track = std::max(1.0f, w - thumb_w);
+    float thumb_left = (d->scroll_offset.x / max_x) * track;
+    if (start_x < thumb_left || start_x > thumb_left + thumb_w) {
+      float ratio = std::clamp((static_cast<float>(start_x) - thumb_w * 0.5f) / track, 0.0f, 1.0f);
+      d->scroll_offset.x = ratio * max_x;
+      cppsh_view_clamp_scroll(self, w, h);
+      gtk_widget_queue_allocate(GTK_WIDGET(self));
+      emit_scroll_metrics(self, w, h);
+    }
+    d->scrollbar_drag_start_offset = d->scroll_offset.x;
+  }
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
+static void on_scrollbar_drag_update(GtkGestureDrag* /*gesture*/,
+                                     double offset_x,
+                                     double offset_y,
+                                     gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || !d->scrollbar_dragging) return;
+  float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
+  float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
+  cppsh::Point prev = d->scroll_offset;
+
+  if (!d->scroll_config.horizontal && d->scroll_content_size.height > h + 1.0f) {
+    float ch = d->scroll_content_size.height;
+    float max_y = std::max(1.0f, ch - h);
+    float thumb_h = std::max(28.0f, (h / ch) * h);
+    float track = std::max(1.0f, h - thumb_h);
+    d->scroll_offset.y =
+        d->scrollbar_drag_start_offset + static_cast<float>(offset_y) * (max_y / track);
+  } else if (d->scroll_config.horizontal && d->scroll_content_size.width > w + 1.0f) {
+    float cw = d->scroll_content_size.width;
+    float max_x = std::max(1.0f, cw - w);
+    float thumb_w = std::max(28.0f, (w / cw) * w);
+    float track = std::max(1.0f, w - thumb_w);
+    d->scroll_offset.x =
+        d->scrollbar_drag_start_offset + static_cast<float>(offset_x) * (max_x / track);
+  }
+
+  cppsh_view_clamp_scroll(self, w, h);
+  if (std::fabs(d->scroll_offset.x - prev.x) > 0.01f ||
+      std::fabs(d->scroll_offset.y - prev.y) > 0.01f) {
+    bump_scrollbar_activity(self);
+    gtk_widget_queue_allocate(GTK_WIDGET(self));
+    gtk_widget_queue_draw(GTK_WIDGET(self));
+    emit_scroll_metrics(self, w, h);
+  }
+}
+
+static void on_scrollbar_drag_end(GtkGestureDrag* /*gesture*/,
+                                  double /*offset_x*/,
+                                  double /*offset_y*/,
+                                  gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  auto* d = self->data;
+  if (!d || !d->scrollbar_dragging) return;
+  d->scrollbar_dragging = false;
+  bump_scrollbar_activity(self);
+  gtk_widget_queue_draw(GTK_WIDGET(self));
+}
+
 static gboolean on_scroll_event(GtkEventControllerScroll* controller,
                                 double dx,
                                 double dy,
@@ -1139,16 +1459,38 @@ static gboolean on_scroll_event(GtkEventControllerScroll* controller,
   auto* d = self->data;
   if (!d || d->kind != cppsh::ViewKind::Scroll) return FALSE;
 
-  float step = 40.0f;
   GdkScrollUnit unit = gtk_event_controller_scroll_get_unit(controller);
-  if (unit == GDK_SCROLL_UNIT_SURFACE) {
-    step = 1.0f;
-  }
+  const bool is_surface_pixel = (unit == GDK_SCROLL_UNIT_SURFACE);
+  const float step = is_surface_pixel ? 1.0f : 48.0f;
 
   float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
   float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
-  cppsh::Point prev = d->scroll_offset;
 
+  // Smooth wheel glide for discrete mouse wheel notches when enabled.
+  if (!is_surface_pixel && d->scroll_config.smooth_wheel) {
+    cppsh::Point base = d->scroll_anim_active ? d->scroll_anim_target : d->scroll_offset;
+    cppsh::Point target = base;
+    if (d->scroll_config.horizontal) {
+      double delta = (std::fabs(dx) > 0.001) ? dx : dy;
+      target.x += static_cast<float>(delta) * step;
+    } else {
+      target.y += static_cast<float>(dy) * step;
+    }
+    float max_x = std::max(0.0f, d->scroll_content_size.width - w);
+    float max_y = std::max(0.0f, d->scroll_content_size.height - h);
+    target.x = std::clamp(target.x, 0.0f, max_x);
+    target.y = std::clamp(target.y, 0.0f, max_y);
+    if (std::fabs(target.x - d->scroll_offset.x) > 0.01f ||
+        std::fabs(target.y - d->scroll_offset.y) > 0.01f) {
+      bump_scrollbar_activity(self);
+      start_scroll_anim(self, target, /*duration_us=*/140000);
+      return TRUE;
+    }
+    return FALSE;
+  }
+
+  stop_scroll_anim(self);
+  cppsh::Point prev = d->scroll_offset;
   if (d->scroll_config.horizontal) {
     double delta = (std::fabs(dx) > 0.001) ? dx : dy;
     d->scroll_offset.x += static_cast<float>(delta) * step;
@@ -1159,12 +1501,10 @@ static gboolean on_scroll_event(GtkEventControllerScroll* controller,
   cppsh_view_clamp_scroll(self, w, h);
   if (std::fabs(d->scroll_offset.x - prev.x) > 0.01f ||
       std::fabs(d->scroll_offset.y - prev.y) > 0.01f) {
+    bump_scrollbar_activity(self);
     gtk_widget_queue_allocate(GTK_WIDGET(self));
     gtk_widget_queue_draw(GTK_WIDGET(self));
-    if (d->event_mask.has(cppsh::EventMask::kScroll) && d->callbacks.on_scroll) {
-      d->callbacks.on_scroll(
-          d->node_id, cppsh::ScrollMetrics{d->scroll_offset.x, d->scroll_offset.y, w, h});
-    }
+    emit_scroll_metrics(self, w, h);
     return TRUE;
   }
   return FALSE;
@@ -1600,6 +1940,21 @@ CppshView* cppsh_view_new(NodeId id,
         static_cast<GtkEventControllerScrollFlags>(GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES));
     g_signal_connect(scroll_ctrl, "scroll", G_CALLBACK(on_scroll_event), self);
     gtk_widget_add_controller(GTK_WIDGET(self), scroll_ctrl);
+
+    GtkEventController* sb_motion = gtk_event_controller_motion_new();
+    gtk_event_controller_set_propagation_phase(sb_motion, GTK_PHASE_CAPTURE);
+    g_signal_connect(sb_motion, "enter", G_CALLBACK(on_scrollbar_motion), self);
+    g_signal_connect(sb_motion, "motion", G_CALLBACK(on_scrollbar_motion), self);
+    g_signal_connect(sb_motion, "leave", G_CALLBACK(on_scrollbar_leave), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), sb_motion);
+
+    GtkGesture* sb_drag = gtk_gesture_drag_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(sb_drag), GDK_BUTTON_PRIMARY);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(sb_drag), GTK_PHASE_CAPTURE);
+    g_signal_connect(sb_drag, "drag-begin", G_CALLBACK(on_scrollbar_drag_begin), self);
+    g_signal_connect(sb_drag, "drag-update", G_CALLBACK(on_scrollbar_drag_update), self);
+    g_signal_connect(sb_drag, "drag-end", G_CALLBACK(on_scrollbar_drag_end), self);
+    gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(sb_drag));
   } else if (kind == ViewKind::Input) {
     gtk_widget_set_overflow(GTK_WIDGET(self), GTK_OVERFLOW_HIDDEN);
     gtk_widget_set_focusable(GTK_WIDGET(self), TRUE);
@@ -1713,8 +2068,14 @@ void cppsh_view_set_scroll_content_size(CppshView* self, Size content_size) {
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
-void cppsh_view_set_scroll_offset(CppshView* self, Point offset) {
+void cppsh_view_set_scroll_offset(CppshView* self, Point offset, bool animated) {
   if (!self || !self->data || self->data->kind != ViewKind::Scroll) return;
+  if (animated) {
+    bump_scrollbar_activity(self);
+    start_scroll_anim(self, offset, /*duration_us=*/180000);
+    return;
+  }
+  stop_scroll_anim(self);
   self->data->scroll_offset = offset;
   float w = static_cast<float>(gtk_widget_get_width(GTK_WIDGET(self)));
   float h = static_cast<float>(gtk_widget_get_height(GTK_WIDGET(self)));
