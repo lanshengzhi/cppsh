@@ -1,4 +1,4 @@
-import { Clipboard, computed, Icon, Scroll, Selectable, Span, Text, View } from "cppsh";
+import { Clipboard, computed, Icon, Scroll, Selectable, signal, Span, Text, View } from "cppsh";
 import { openExternal } from "cppsh/desktop";
 import {
   highlightCodeIncremental,
@@ -16,6 +16,7 @@ import {
 import { ICONS } from "../icons";
 import { showToast, theme } from "../store";
 import { Button } from "../ui/primitives";
+import { runCommandInTerminal } from "./TerminalDrawer";
 
 export interface MarkdownFileTarget {
   path: string;
@@ -203,12 +204,30 @@ function chunkLines(lines: HighlightedLine[]): HighlightedLine[][] {
   return out;
 }
 
+const SHELL_LANGUAGES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "shell",
+  "fish",
+  "console",
+  "shellsession",
+]);
+
+function isRunnableShellLanguage(lang: string): boolean {
+  return SHELL_LANGUAGES.has(lang.trim().toLowerCase());
+}
+
 function CodeBlockView(props: {
   block: () => Extract<MarkdownBlock, { type: "code" }>;
   getCached: (id: string) => { code: string; result: HighlightResult } | undefined;
   setCached: (id: string, v: { code: string; result: HighlightResult }) => void;
 }) {
   const b = () => props.block();
+  const copied = signal(false);
+  const wrapLines = signal(false);
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
+
   const highlighted = computed(() => {
     const blk = b();
     const prev = props.getCached(blk.id);
@@ -219,17 +238,28 @@ function CodeBlockView(props: {
   });
   const chunks = computed(() => chunkLines(highlighted().lines));
 
+  const copyCode = () => {
+    void Clipboard.writeText(b().code).then(() => {
+      copied.set(true);
+      if (copyResetTimer !== null) clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        copyResetTimer = null;
+        copied.set(false);
+      }, 1500);
+    });
+  };
+
   return (
     <View
       style={{
         backgroundColor: theme().bgCode,
-        borderRadius: 8,
+        borderRadius: 10,
         borderWidth: 1,
         borderColor: theme().border,
         overflow: "hidden",
       }}
     >
-      {/* Header bar: language + Copy */}
+      {/* Header bar: language + Run in Terminal (shell) + Wrap + Copy */}
       <View
         style={{
           flexDirection: "row",
@@ -239,11 +269,11 @@ function CodeBlockView(props: {
           paddingVertical: 5,
           borderBottomWidth: 1,
           borderBottomColor: theme().borderSubtle,
-          backgroundColor: theme().bgCardAlt,
+          backgroundColor: theme().bgCard,
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text style={{ fontSize: 10, fontWeight: 600, fontFamily: "monospace", color: theme().textSecondary }}>
+          <Text style={{ fontSize: 10.5, fontWeight: 600, fontFamily: "monospace", color: theme().textMuted }}>
             {b().language || "text"}
           </Text>
           <If when={!b().closed}>
@@ -252,20 +282,70 @@ function CodeBlockView(props: {
             </Text>
           </If>
         </View>
-        <Button
-          variant="ghost"
-          size="xs"
-          icon={ICONS.copy}
-          iconColor={theme().textMuted}
-          label="Copy"
-          onPress={() => {
-            void Clipboard.writeText(b().code).then(() => showToast("Code copied"));
-          }}
-        />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+          <If when={isRunnableShellLanguage(b().language) && b().closed}>
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={ICONS.play}
+              iconColor={theme().success}
+              label="Run"
+              tooltip="Run in embedded terminal"
+              onPress={() => runCommandInTerminal(b().code)}
+            />
+          </If>
+          <Button
+            variant="ghost"
+            size="xs"
+            active={wrapLines()}
+            label={wrapLines() ? "Wrapped" : "Wrap"}
+            tooltip="Toggle line wrap"
+            onPress={() => wrapLines.update((v) => !v)}
+          />
+          <Button
+            variant={copied() ? "success" : "ghost"}
+            size="xs"
+            icon={copied() ? ICONS.check : ICONS.copy}
+            iconColor={copied() ? theme().success : theme().textMuted}
+            label={copied() ? "Copied" : "Copy"}
+            onPress={copyCode}
+          />
+        </View>
       </View>
 
-      {/* Horizontally scrollable highlighted code, chunked into bounded <Text> nodes */}
-      <Scroll horizontal showsIndicator={false}>
+      {/* Highlighted code (horizontally scrollable unless Wrap is enabled) */}
+      <If when={!wrapLines()}>
+        <Scroll horizontal showsIndicator={false}>
+          <Selectable selectionColor={theme().selection} style={{ flexDirection: "column" }}>
+            <View style={{ flexDirection: "column", padding: 10 }}>
+              <Each of={chunks()}>
+                {(chunk) => (
+                  <Text
+                    style={{
+                      fontFamily: "monospace",
+                      fontSize: 12,
+                      lineHeight: 18,
+                      color: theme().syntax.plain,
+                    }}
+                  >
+                    <Each of={chunk()}>
+                      {(line, lineIdx) => (
+                        <>
+                          <Each of={line()}>
+                            {(tok) => <Span style={{ color: syntaxColor(tok().kind) }}>{tok().text}</Span>}
+                          </Each>
+                          {lineIdx() < chunk().length - 1 ? "\n" : ""}
+                        </>
+                      )}
+                    </Each>
+                  </Text>
+                )}
+              </Each>
+            </View>
+          </Selectable>
+        </Scroll>
+      </If>
+      <If when={wrapLines()}>
         <Selectable selectionColor={theme().selection} style={{ flexDirection: "column" }}>
           <View style={{ flexDirection: "column", padding: 10 }}>
             <Each of={chunks()}>
@@ -293,7 +373,7 @@ function CodeBlockView(props: {
             </Each>
           </View>
         </Selectable>
-      </Scroll>
+      </If>
     </View>
   );
 }

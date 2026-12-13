@@ -14,6 +14,7 @@ import { ICONS } from "../icons";
 import {
   activeThread,
   persistPrefs,
+  showToast,
   terminalHeight,
   terminalOpen,
   theme,
@@ -121,6 +122,38 @@ export function toggleTerminalDrawer(): void {
     ensureTabForThread(currentThreadKey());
   }
   persistPrefs();
+}
+
+/** Opens the active thread's terminal drawer and runs a shell snippet directly in the PTY. */
+export function runCommandInTerminal(command: string): void {
+  const cleaned = command.trim();
+  if (!cleaned) return;
+  const mod = terminalHostMod();
+  const wasOpen = terminalOpen();
+  const tab = ensureTabForThread(currentThreadKey());
+  if (!wasOpen) {
+    terminalOpen.set(true);
+    persistPrefs();
+  }
+  if (!mod) {
+    showToast("Embedded PTY terminal requires cppsh-ade host");
+    return;
+  }
+  const writeNow = (attemptsLeft: number) => {
+    try {
+      const ok = mod.write(tab.sessionId, `${cleaned}\n`);
+      if (ok) {
+        showToast("Sent command to terminal");
+        return;
+      }
+    } catch {
+      // Retry briefly while newly mounted <Native component="terminal"> initializes PTY
+    }
+    if (attemptsLeft > 0) {
+      setTimeout(() => writeNow(attemptsLeft - 1), 80);
+    }
+  };
+  setTimeout(() => writeNow(10), wasOpen ? 16 : 120);
 }
 
 function HorizontalSplitter(props: { onDelta: (dy: number) => void; onFinish: () => void }) {
