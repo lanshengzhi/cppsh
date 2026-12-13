@@ -616,6 +616,7 @@ export function syncThreadDraft(nextThreadId: string): void {
     schedulePersistDrafts();
   }
   trackedDraftThreadId = nextThreadId;
+  clearThreadUnread(nextThreadId);
   composerText.set(nextThreadId ? (draftsByThread[nextThreadId] ?? "") : "");
   pendingAttachments.set(nextThreadId ? (attachmentsByThread[nextThreadId] ?? []) : []);
 }
@@ -632,7 +633,47 @@ export const stickToBottom = signal<boolean>(true);
 export const paletteOpen = signal<boolean>(false);
 export const shortcutsHelpOpen = signal<boolean>(false);
 export const composerFocused = signal<boolean>(false);
+export const composerFocusNonce = signal<number>(0);
+export const unreadThreadIds = signal<ReadonlySet<string>>(new Set());
 export const windowMaximized = signal<boolean>(initialWindowGeometry.maximized);
+
+export function markThreadUnread(threadId: string): void {
+  if (!threadId || threadId === activeThreadId()) return;
+  unreadThreadIds.update((prev) => {
+    if (prev.has(threadId)) return prev;
+    const next = new Set(prev);
+    next.add(threadId);
+    return next;
+  });
+}
+
+export function clearThreadUnread(threadId: string): void {
+  if (!threadId) return;
+  unreadThreadIds.update((prev) => {
+    if (!prev.has(threadId)) return prev;
+    const next = new Set(prev);
+    next.delete(threadId);
+    return next;
+  });
+}
+
+/** Injects a `@path:line` + code snippet review citation into the Composer and focuses it. */
+export function insertCodeReviewReference(
+  filePath: string,
+  lineNumber: number | undefined,
+  snippet: string
+): void {
+  const loc = lineNumber !== undefined ? `@${filePath}:${lineNumber}` : `@${filePath}`;
+  const trimmed = snippet.trim();
+  const block = trimmed.length > 0 ? `Regarding ${loc}:\n> ${trimmed}\n\n` : `Regarding ${loc}: `;
+  composerText.update((prev) => {
+    const next = prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${block}` : block;
+    recordActiveDraftText(next);
+    return next;
+  });
+  composerFocusNonce.update((n) => n + 1);
+  showToast(`Cited ${loc} in Composer`);
+}
 
 export function stepActiveThread(delta: -1 | 1): void {
   const list = threads();
@@ -1187,6 +1228,7 @@ export function setThreadStatus(threadId: string, status: Thread["status"]): voi
     )
   );
   if (prevStatus === "streaming" && status !== "streaming") {
+    markThreadUnread(threadId);
     const t = threads().find((x) => x.id === threadId);
     invalidateWorkspaceFiles(t ? threadWorkspaceCwd(t) : undefined);
     requestGitDiffRefresh();

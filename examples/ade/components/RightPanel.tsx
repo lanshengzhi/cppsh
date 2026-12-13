@@ -26,6 +26,7 @@ import {
   gitBaseBranch,
   gitDiffMode,
   gitDiffRefreshNonce,
+  insertCodeReviewReference,
   inspectorWidth,
   openFilePreview,
   openRightPanel,
@@ -97,13 +98,18 @@ async function openPathInEditor(path: string): Promise<void> {
   }
 }
 
-function DiffRow(props: { line: () => DiffLine }) {
+function DiffRow(props: { line: () => DiffLine; filePath: () => string }) {
   const l = () => props.line();
   const isAdd = () => l().kind === "add";
   const isDel = () => l().kind === "del";
   const isMeta = () => l().kind === "meta";
   const fg = () =>
     isAdd() ? theme().success : isDel() ? theme().danger : isMeta() ? theme().textMuted : theme().textSecondary;
+  const citeLine = () => {
+    const cur = l();
+    if (cur.kind === "meta") return;
+    insertCodeReviewReference(props.filePath(), cur.newLine ?? cur.oldLine, cur.content);
+  };
 
   return (
     <View
@@ -115,34 +121,45 @@ function DiffRow(props: { line: () => DiffLine }) {
         borderLeftColor: isAdd() ? theme().diffAddBorder : isDel() ? theme().diffDelBorder : "transparent",
       }}
     >
-      <Text
+      <View
+        onPress={citeLine}
+        tooltip={{ content: "Comment / Ask about this line", placement: "left" }}
+        hoverStyle={{ backgroundColor: theme().accentSoft }}
         style={{
-          width: 36,
-          paddingRight: 6,
-          fontSize: 10,
-          lineHeight: 16,
-          fontFamily: "monospace",
-          fontVariant: "tabular-nums",
-          color: theme().textMuted,
-          textAlign: "right",
+          flexDirection: "row",
+          cursor: isMeta() ? "default" : "pointer",
+          borderRadius: 3,
         }}
       >
-        {l().oldLine !== undefined ? String(l().oldLine) : ""}
-      </Text>
-      <Text
-        style={{
-          width: 36,
-          paddingRight: 6,
-          fontSize: 10,
-          lineHeight: 16,
-          fontFamily: "monospace",
-          fontVariant: "tabular-nums",
-          color: theme().textMuted,
-          textAlign: "right",
-        }}
-      >
-        {l().newLine !== undefined ? String(l().newLine) : ""}
-      </Text>
+        <Text
+          style={{
+            width: 36,
+            paddingRight: 6,
+            fontSize: 10,
+            lineHeight: 16,
+            fontFamily: "monospace",
+            fontVariant: "tabular-nums",
+            color: theme().textMuted,
+            textAlign: "right",
+          }}
+        >
+          {l().oldLine !== undefined ? String(l().oldLine) : ""}
+        </Text>
+        <Text
+          style={{
+            width: 36,
+            paddingRight: 6,
+            fontSize: 10,
+            lineHeight: 16,
+            fontFamily: "monospace",
+            fontVariant: "tabular-nums",
+            color: theme().textMuted,
+            textAlign: "right",
+          }}
+        >
+          {l().newLine !== undefined ? String(l().newLine) : ""}
+        </Text>
+      </View>
       <Text
         style={{
           width: 14,
@@ -305,7 +322,7 @@ type DiffRowView =
   | { kind: "file"; key: string; file: DiffFileSection }
   | { kind: "note"; key: string; text: string }
   | { kind: "hunk"; key: string; hunk: DiffHunkSection }
-  | { kind: "line"; key: string; line: DiffLine }
+  | { kind: "line"; key: string; filePath: string; line: DiffLine }
   | { kind: "truncated"; key: string };
 
 function DiffListRow(props: {
@@ -334,7 +351,10 @@ function DiffListRow(props: {
         <DiffHunkRow hunk={() => (props.row() as Extract<DiffRowView, { kind: "hunk" }>).hunk} />
       </If>
       <If when={kind() === "line"}>
-        <DiffRow line={() => (props.row() as Extract<DiffRowView, { kind: "line" }>).line} />
+        <DiffRow
+          line={() => (props.row() as Extract<DiffRowView, { kind: "line" }>).line}
+          filePath={() => (props.row() as Extract<DiffRowView, { kind: "line" }>).filePath}
+        />
       </If>
       <If when={kind() === "note"}>
         <DiffNoteRow text={() => (props.row() as Extract<DiffRowView, { kind: "note" }>).text} />
@@ -460,7 +480,7 @@ function GitDiffTab() {
       for (const hunk of file.hunks) {
         rows.push({ kind: "hunk", key: `h:${hunk.id}`, hunk });
         for (let i = 0; i < hunk.lines.length; i++) {
-          rows.push({ kind: "line", key: `l:${hunk.id}:${i}`, line: hunk.lines[i] });
+          rows.push({ kind: "line", key: `l:${hunk.id}:${i}`, filePath: file.path, line: hunk.lines[i] });
         }
       }
     }
@@ -982,20 +1002,37 @@ function FilePreviewTab() {
             >
               {(line) => (
                 <View style={{ flexDirection: "row", height: 17, paddingRight: 8 }}>
-                  <Text
+                  <View
+                    onPress={() => {
+                      const fp = filePreview();
+                      if (!fp) return;
+                      const toks = session()?.getLine(line().n - 1) ?? [];
+                      const text = toks.map((t) => t.text).join("");
+                      insertCodeReviewReference(fp.path, line().n, text);
+                    }}
+                    tooltip={{ content: "Comment / Ask about this line", placement: "left" }}
+                    hoverStyle={{ backgroundColor: theme().accentSoft }}
                     style={{
                       width: 42,
                       paddingRight: 8,
-                      fontSize: 10,
-                      lineHeight: 17,
-                      fontFamily: "monospace",
-                      color: filePreview()?.line === line().n ? theme().accentText : theme().textMuted,
+                      justifyContent: "center",
                       backgroundColor: filePreview()?.line === line().n ? theme().accentSoft : "transparent",
-                      textAlign: "right",
+                      cursor: "pointer",
                     }}
                   >
-                    {String(line().n)}
-                  </Text>
+                    <Text
+                      style={{
+                        fontSize: 10,
+                        lineHeight: 17,
+                        fontFamily: "monospace",
+                        fontVariant: "tabular-nums",
+                        color: filePreview()?.line === line().n ? theme().accentText : theme().textMuted,
+                        textAlign: "right",
+                      }}
+                    >
+                      {String(line().n)}
+                    </Text>
+                  </View>
                   {(() => {
                     const tokens = () => session()?.getLine(line().n - 1) ?? [];
                     return (

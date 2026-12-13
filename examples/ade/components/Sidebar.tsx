@@ -34,6 +34,7 @@ import {
   toggleProjectCollapsed,
   toggleSettleThread,
   transportMode,
+  unreadThreadIds,
   workspacePath,
   wsConnected,
 } from "../store";
@@ -130,6 +131,17 @@ function ThreadRow(props: { thread: Thread; onMenu: (t: Thread, x: number, y: nu
               {statusBadge(item().status)}
             </Text>
           </View>
+        </If>
+        <If when={unreadThreadIds().has(item().id) && !isSelected()}>
+          <View
+            tooltip="Finished in background"
+            style={{
+              width: 7,
+              height: 7,
+              borderRadius: 4,
+              backgroundColor: theme().accent,
+            }}
+          />
         </If>
         <If when={item().pinned}>
           <Icon svg={ICONS.pin} size={10} color={theme().warning} />

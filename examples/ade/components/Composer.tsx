@@ -33,6 +33,7 @@ import {
 import {
   activeThread,
   composerFocused,
+  composerFocusNonce,
   composerText,
   deleteStashedDraft,
   isStreaming,
@@ -201,6 +202,18 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
     syncThreadDraft(tid);
     historyIdx = -1;
     savedDraftBeforeHistory = "";
+  });
+
+  // Focus composer when external panels (Diff/Preview review citation) request focus
+  effect(() => {
+    const n = composerFocusNonce();
+    if (n > 0) {
+      queueMicrotask(() => {
+        const len = composerText().length;
+        inputRef.current?.focus();
+        inputRef.current?.setSelection(len, len);
+      });
+    }
   });
 
   if (props.onRegisterFocus) {
