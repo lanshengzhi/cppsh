@@ -29,6 +29,7 @@ import { MessageCard } from "./components/MessageCard";
 import { Overlays } from "./components/Overlays";
 import { RightPanel } from "./components/RightPanel";
 import { Sidebar } from "./components/Sidebar";
+import { TerminalDrawer, toggleTerminalDrawer } from "./components/TerminalDrawer";
 import { Titlebar } from "./components/Titlebar";
 import { buildFileAttachment } from "./hostModules";
 import { ICONS } from "./icons";
@@ -174,6 +175,16 @@ function App() {
         inspectorOpen.update((v) => !v);
         persistPrefs();
       },
+    },
+    {
+      keys: "mod+j",
+      when: "always",
+      handler: () => toggleTerminalDrawer(),
+    },
+    {
+      keys: "ctrl+`",
+      when: "always",
+      handler: () => toggleTerminalDrawer(),
     },
     {
       keys: "/",
@@ -654,6 +665,9 @@ function App() {
                 focusComposerFn = fn;
               }}
             />
+
+            {/* Persistent per-thread embedded PTY terminal drawer (Ctrl+J) */}
+            <TerminalDrawer />
           </View>
 
           <If when={inspectorOpen()}>

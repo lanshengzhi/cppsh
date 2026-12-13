@@ -110,3 +110,12 @@ declare module "host/fs" {
   }>;
   export function on(event: "pike_config_changed" | (string & {}), listener: () => void): () => void;
 }
+
+declare module "host/terminal" {
+  export function available(): boolean;
+  export function list(): string[];
+  export function close(sessionId: string): boolean;
+  export function write(sessionId: string, data: string): boolean;
+  export function clear(sessionId: string): boolean;
+  export function restart(sessionId: string, cwd?: string): boolean;
+}

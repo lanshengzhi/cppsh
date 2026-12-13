@@ -3,9 +3,11 @@ import type { MessageAttachment, Thread } from "./types";
 
 export type GitHostModule = typeof import("host/git");
 export type FsHostModule = typeof import("host/fs");
+export type TerminalHostModule = typeof import("host/terminal");
 
 let gitHostPromise: Promise<GitHostModule | null> | null = null;
 let fsHostPromise: Promise<FsHostModule | null> | null = null;
+let terminalHostPromise: Promise<TerminalHostModule | null> | null = null;
 
 /** Dynamically loads host/git; returns null under plain cppsh-host. */
 export function loadGitHost(): Promise<GitHostModule | null> {
@@ -31,6 +33,19 @@ export function loadFsHost(): Promise<FsHostModule | null> {
       .catch(() => null);
   }
   return fsHostPromise;
+}
+
+/** Dynamically loads host/terminal; returns null under plain cppsh-host. */
+export function loadTerminalHost(): Promise<TerminalHostModule | null> {
+  if (!terminalHostPromise) {
+    terminalHostPromise = import("host/terminal")
+      .then((mod) => {
+        const m = mod as unknown as TerminalHostModule;
+        return typeof m?.available === "function" && m.available() ? m : null;
+      })
+      .catch(() => null);
+  }
+  return terminalHostPromise;
 }
 
 export function basename(path: string): string {

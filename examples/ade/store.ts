@@ -329,6 +329,8 @@ interface StoredPrefs {
   sidebarWidth: number;
   inspectorWidth: number;
   inspectorOpen: boolean;
+  terminalOpen?: boolean;
+  terminalHeight?: number;
   workspacePath: string;
   rightPanelTab?: RightPanelTab;
   gitDiffMode?: GitDiffMode;
@@ -375,6 +377,11 @@ function loadPrefs(): StoredPrefs {
             ? Math.max(240, Math.min(440, parsed.inspectorWidth))
             : 300,
         inspectorOpen: typeof parsed.inspectorOpen === "boolean" ? parsed.inspectorOpen : true,
+        terminalOpen: typeof parsed.terminalOpen === "boolean" ? parsed.terminalOpen : false,
+        terminalHeight:
+          typeof parsed.terminalHeight === "number"
+            ? Math.max(140, Math.min(520, parsed.terminalHeight))
+            : 240,
         workspacePath:
           typeof parsed.workspacePath === "string" && parsed.workspacePath.length > 0
             ? parsed.workspacePath
@@ -395,6 +402,8 @@ function loadPrefs(): StoredPrefs {
     sidebarWidth: 256,
     inspectorWidth: 300,
     inspectorOpen: true,
+    terminalOpen: false,
+    terminalHeight: 240,
     workspacePath: "",
     rightPanelTab: "diff",
     gitDiffMode: "uncommitted",
@@ -426,6 +435,8 @@ export const themeOverride = signal<"auto" | "dark" | "light">(initialPrefs.them
 export const sidebarWidth = signal<number>(initialPrefs.sidebarWidth);
 export const inspectorWidth = signal<number>(initialPrefs.inspectorWidth);
 export const inspectorOpen = signal<boolean>(initialPrefs.inspectorOpen);
+export const terminalOpen = signal<boolean>(initialPrefs.terminalOpen ?? false);
+export const terminalHeight = signal<number>(initialPrefs.terminalHeight ?? 240);
 export const workspacePath = signal<string>(initialPrefs.workspacePath);
 export const projects = signal<ProjectEntry[]>(loadProjects());
 
@@ -576,6 +587,8 @@ export function persistPrefs(): void {
       sidebarWidth: Math.round(sidebarWidth()),
       inspectorWidth: Math.round(inspectorWidth()),
       inspectorOpen: inspectorOpen(),
+      terminalOpen: terminalOpen(),
+      terminalHeight: Math.round(terminalHeight()),
       workspacePath: workspacePath(),
       rightPanelTab: rightPanelTab(),
       gitDiffMode: gitDiffMode(),

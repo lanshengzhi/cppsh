@@ -1,4 +1,8 @@
 #include "ade_host.hpp"
+#if CPPSH_ADE_HAS_TERMINAL
+#include "terminal_session.hpp"
+#include "terminal_widget.hpp"
+#endif
 #include "cppsh/engine/engine.hpp"
 #include "cppsh/js/runtime.hpp"
 #include "cppsh/platform/linux/linux_app.hpp"
@@ -158,6 +162,9 @@ struct AdeAppState {
   cppsh::ade::HostOptions host_opts;
   std::shared_ptr<cppsh::ade::PikeHost> pike_host;
   std::shared_ptr<cppsh::ade::FsHost> fs_host;
+#if CPPSH_ADE_HAS_TERMINAL
+  std::shared_ptr<cppsh::ade::TerminalManager> terminal_manager;
+#endif
   std::string module_source;
   std::string module_filename;
   std::string watch_path;
@@ -180,6 +187,11 @@ void shutdown_host(AdeAppState* state) {
     state->pike_host->set_engine(nullptr);
     state->pike_host->shutdown();
   }
+#if CPPSH_ADE_HAS_TERMINAL
+  if (state->terminal_manager) {
+    state->terminal_manager->shutdown_all();
+  }
+#endif
   if (state->surface) {
     state->surface->shutdown();
     state->surface.reset();
@@ -200,11 +212,18 @@ void on_activate(GtkApplication* app, gpointer user_data) {
   cppsh::ade::register_host_pike(*registry, state->pike_host);
   cppsh::ade::register_host_git(*registry, state->host_opts);
   cppsh::ade::register_host_fs(*registry, state->fs_host);
+#if CPPSH_ADE_HAS_TERMINAL
+  cppsh::ade::register_host_terminal(*registry, state->terminal_manager);
+#endif
 
   cppsh::linux_platform::CppshSurface::Options sopts;
   sopts.initial_viewport =
       cppsh::Size{static_cast<float>(state->width), static_cast<float>(state->height)};
   sopts.registry = std::move(registry);
+#if CPPSH_ADE_HAS_TERMINAL
+  sopts.native_widgets["terminal"] =
+      cppsh::ade::create_terminal_widget_factory(state->terminal_manager);
+#endif
   sopts.watch_path = state->watch_path;
   sopts.storage_path = state->storage_path;
 
@@ -399,6 +418,9 @@ int main(int argc, char** argv) {
   state.pike_host = std::make_shared<cppsh::ade::PikeHost>(state.host_opts);
   state.host_opts.worker_pool = state.pike_host->worker_pool();
   state.fs_host = std::make_shared<cppsh::ade::FsHost>(state.host_opts);
+#if CPPSH_ADE_HAS_TERMINAL
+  state.terminal_manager = std::make_shared<cppsh::ade::TerminalManager>();
+#endif
   state.module_source = std::move(module_source);
   state.module_filename = std::move(module_filename);
   state.watch_path = std::move(watch_path);

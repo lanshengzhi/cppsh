@@ -27,6 +27,7 @@ const DEFAULT_EXTERNALS = [
   "host/pike",
   "host/git",
   "host/fs",
+  "host/terminal",
 ];
 
 // Babel/React JSX text whitespace normalization (matches nsh-bundler's jsx.rs)

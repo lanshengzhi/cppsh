@@ -1071,6 +1071,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
               GtkWidget* w = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(ctrl));
               GtkWindow* win = GTK_IS_WINDOW(w) ? GTK_WINDOW(w) : nullptr;
               CppshView* focused_view = find_focused_view(win);
+              if (focused_view && cppsh_view_get_kind(focused_view) == ViewKind::Native) {
+                return FALSE;
+              }
               NodeId target = focused_view ? cppsh_view_get_node_id(focused_view) : b->id;
               if (focused_view && cppsh_view_get_kind(focused_view) == ViewKind::Input) {
                 GdkEvent* gdk_ev =
@@ -1728,6 +1731,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       }
     }
     CppshView* focused_view = find_focused_view(win);
+    if (focused_view && cppsh_view_get_kind(focused_view) == ViewKind::Native) {
+      return FALSE;
+    }
     if (focused_view && cppsh_view_get_kind(focused_view) == ViewKind::Input) {
       GdkEvent* gdk_ev = gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(ctrl));
       std::string committed;

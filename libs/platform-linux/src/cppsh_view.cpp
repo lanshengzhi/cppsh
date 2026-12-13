@@ -2719,7 +2719,10 @@ void cppsh_view_set_focus_callbacks(CppshView* self,
 
 void cppsh_view_grab_focus(CppshView* self) {
   if (!self || !self->data) return;
-  GtkWidget* target = GTK_WIDGET(self);
+  GtkWidget* target =
+      (self->data->kind == ViewKind::Native && self->data->native_widget)
+          ? self->data->native_widget
+          : GTK_WIDGET(self);
   if (!gtk_widget_get_focusable(target)) {
     gtk_widget_set_focusable(target, TRUE);
   }

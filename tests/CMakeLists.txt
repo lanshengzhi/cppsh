@@ -25,6 +25,7 @@ add_executable(cppsh_tests
   test_visual_polish.cpp
   test_input_keymap_focus_scope.cpp
   test_layout_anim_and_sticky.cpp
+  test_terminal_session.cpp
   test_ade_host.cpp
   test_pike_host.cpp
 )

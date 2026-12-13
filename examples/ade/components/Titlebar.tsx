@@ -14,12 +14,14 @@ import {
   pikeError,
   pushLog,
   showToast,
+  terminalOpen,
   theme,
   themeOverride,
   transportMode,
   workspacePath,
   wsConnected,
 } from "../store";
+import { toggleTerminalDrawer } from "./TerminalDrawer";
 import { toggleTransportMode } from "../transport";
 import { Badge, IconButton, Kbd } from "../ui/primitives";
 
@@ -240,6 +242,15 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
           size="sm"
           tooltip={{ content: theme().mode === "dark" ? "Switch to light theme" : "Switch to dark theme", placement: "bottom" }}
           onPress={toggleTheme}
+        />
+
+        <IconButton
+          svg={ICONS.terminal}
+          variant="surface"
+          size="sm"
+          active={terminalOpen()}
+          tooltip={{ content: "Toggle terminal (Ctrl+J)", placement: "bottom" }}
+          onPress={toggleTerminalDrawer}
         />
 
         <IconButton
