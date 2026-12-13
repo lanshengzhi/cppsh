@@ -13,7 +13,14 @@ import {
   transportMode,
 } from "../store";
 import type { ChatMessage, ToolCallItem } from "../types";
-import { Button } from "../ui/primitives";
+import { IconButton } from "../ui/primitives";
+
+const CHAT_LANE_STYLE = {
+  width: "100%" as const,
+  maxWidth: 740,
+  alignSelf: "center" as const,
+  paddingHorizontal: 20,
+};
 
 function looksLikeWorkspacePath(raw: string): string | null {
   const trimmed = raw.trim().replace(/^@/, "").replace(/[),.;]+$/, "");
@@ -59,19 +66,7 @@ function canBranchFrom(msg: ChatMessage): boolean {
 function ThinkingBlock(props: { reasoning: string; streaming?: boolean }) {
   const expanded = signal(Boolean(props.streaming));
   return (
-    <View
-      style={{
-        backgroundColor: theme().bgCardAlt,
-        borderRadius: 7,
-        borderWidth: 1,
-        borderColor: theme().borderSubtle,
-        borderLeftWidth: 3,
-        borderLeftColor: theme().accent,
-        paddingHorizontal: 10,
-        paddingVertical: 6,
-        gap: 5,
-      }}
-    >
+    <View style={{ gap: 4 }}>
       <View
         onPress={() => expanded.update((v) => !v)}
         hoverStyle={{ backgroundColor: theme().bgHover }}
@@ -80,33 +75,55 @@ function ThinkingBlock(props: { reasoning: string; streaming?: boolean }) {
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          paddingHorizontal: 4,
-          paddingVertical: 2,
-          borderRadius: 5,
+          paddingHorizontal: 6,
+          paddingVertical: 4,
+          borderRadius: 6,
           cursor: "pointer",
+          transition: "background-color 110ms ease-out",
         }}
       >
-        <Icon svg={ICONS.spark} size={12} color={theme().accent} />
-        <Text style={{ fontSize: 11, fontWeight: 600, color: theme().accentText }}>
-          {props.streaming ? "Thinking..." : "Thinking / Reasoning"}
+        <Icon
+          svg={expanded() || Boolean(props.streaming) ? ICONS.chevronDown : ICONS.chevronRight}
+          size={11}
+          color={theme().textMuted}
+        />
+        <Icon svg={ICONS.spark} size={11} color={props.streaming ? theme().accent : theme().textMuted} />
+        <Text
+          style={{
+            fontSize: 12,
+            fontWeight: 500,
+            color: props.streaming ? theme().accentText : theme().textMuted,
+          }}
+        >
+          {props.streaming ? "Thinking…" : "Thought process"}
         </Text>
-        <Text style={{ fontSize: 10, color: theme().textMuted, flex: 1 }}>
-          {expanded() ? "▾" : "▸"} {props.reasoning.length} chars
+        <Text style={{ fontSize: 10.5, fontVariant: "tabular-nums", color: theme().textTertiary }}>
+          {props.reasoning.length} chars
         </Text>
       </View>
       <If when={expanded() || Boolean(props.streaming)}>
-        <Text
-          selectable={true}
-          selectionColor={theme().selection}
+        <View
           style={{
-            fontSize: 12,
-            fontStyle: "italic",
-            lineHeight: 18,
-            color: theme().textSecondary,
+            marginLeft: 12,
+            paddingLeft: 12,
+            paddingVertical: 3,
+            borderLeftWidth: 2,
+            borderLeftColor: theme().border,
           }}
         >
-          {props.reasoning}
-        </Text>
+          <Text
+            selectable={true}
+            selectionColor={theme().selection}
+            style={{
+              fontSize: 12,
+              fontStyle: "italic",
+              lineHeight: 18,
+              color: theme().textSecondary,
+            }}
+          >
+            {props.reasoning}
+          </Text>
+        </View>
       </If>
     </View>
   );
@@ -118,18 +135,7 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
     Boolean(props.tool.output || props.tool.stderr || props.tool.progress);
 
   return (
-    <View
-      style={{
-        backgroundColor: theme().bgCardAlt,
-        borderRadius: 7,
-        borderWidth: 1,
-        borderColor:
-          props.tool.status === "awaiting_approval" ? theme().warning : theme().borderSubtle,
-        paddingHorizontal: 10,
-        paddingVertical: 7,
-        gap: 6,
-      }}
-    >
+    <View style={{ gap: 4 }}>
       <View
         onPress={() => expanded.update((v) => !v)}
         hoverStyle={{ backgroundColor: theme().bgHover }}
@@ -139,13 +145,21 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
-          paddingHorizontal: 4,
-          paddingVertical: 2,
-          borderRadius: 5,
+          paddingHorizontal: 6,
+          paddingVertical: 4,
+          borderRadius: 6,
+          backgroundColor:
+            props.tool.status === "awaiting_approval" ? theme().warningSoft : "transparent",
           cursor: "pointer",
+          transition: "background-color 110ms ease-out",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, overflow: "hidden" }}>
+          <Icon
+            svg={expanded() ? ICONS.chevronDown : ICONS.chevronRight}
+            size={11}
+            color={theme().textTertiary}
+          />
           <Icon
             svg={
               props.tool.status === "done"
@@ -165,45 +179,44 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
                     : theme().accent
             }
           />
-          <Text style={{ fontSize: 12, fontWeight: 600, color: theme().text }}>
+          <Text style={{ fontSize: 12, fontWeight: 500, color: theme().textSecondary }}>
             {props.tool.name}
           </Text>
           <Text
             numberOfLines={1}
             ellipsizeMode="tail"
-            style={{ fontSize: 11, color: theme().textMuted, flex: 1 }}
+            style={{ fontSize: 11.5, fontFamily: "monospace", color: theme().textMuted, flex: 1 }}
           >
             {props.tool.args}
           </Text>
         </View>
         <Text
           style={{
-            fontSize: 10,
-            color: props.tool.status === "awaiting_approval" ? theme().warning : theme().textMuted,
+            fontSize: 10.5,
+            fontVariant: "tabular-nums",
+            color: props.tool.status === "awaiting_approval" ? theme().warning : theme().textTertiary,
           }}
         >
           {props.tool.status === "awaiting_approval"
-            ? "awaiting approval"
+            ? "approval"
             : props.tool.status === "running"
-              ? "running..."
+              ? "running…"
               : `${props.tool.durationMs}ms`}
         </Text>
       </View>
 
-      <If when={!expanded() && Boolean(props.tool.output)}>
-        <Text
-          numberOfLines={1}
-          ellipsizeMode="tail"
-          style={{ fontSize: 10, fontFamily: "monospace", color: theme().textMuted }}
-        >
-          {props.tool.output.trim().split("\n").pop() ?? ""}
-        </Text>
-      </If>
-
       <If when={expanded() && hasOutput()}>
-        <View style={{ gap: 4 }}>
+        <View
+          style={{
+            marginLeft: 18,
+            paddingLeft: 10,
+            borderLeftWidth: 2,
+            borderLeftColor: theme().borderSubtle,
+            gap: 4,
+          }}
+        >
           <If when={Boolean(props.tool.progress)}>
-            <Text style={{ fontSize: 10, color: theme().accentText }}>{props.tool.progress}</Text>
+            <Text style={{ fontSize: 10.5, color: theme().accentText }}>{props.tool.progress}</Text>
           </If>
           <If when={Boolean(props.tool.output)}>
             <Text
@@ -215,8 +228,10 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
                 lineHeight: 16,
                 color: theme().textSecondary,
                 backgroundColor: theme().bgCode,
+                borderWidth: 1,
+                borderColor: theme().borderSubtle,
                 padding: 8,
-                borderRadius: 5,
+                borderRadius: 7,
               }}
             >
               {props.tool.output}
@@ -233,7 +248,7 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
                 color: theme().danger,
                 backgroundColor: theme().dangerSoft,
                 padding: 8,
-                borderRadius: 5,
+                borderRadius: 7,
               }}
             >
               {props.tool.stderr}
@@ -248,38 +263,38 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
 function UserBashCard(props: { message: ChatMessage }) {
   const bash = () => props.message.userBash;
   return (
-    <View
-      style={{
-        marginHorizontal: 16,
-        marginVertical: 5,
-        padding: 11,
-        borderRadius: 8,
-        backgroundColor: theme().bgCode,
-        borderWidth: 1,
-        borderColor: theme().border,
-        gap: 6,
-      }}
-    >
-      <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 12, color: theme().accentText }}>
-        $ {bash()?.command ?? ""}
-      </Text>
-      <If when={Boolean(bash()?.stdout)}>
-        <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 11, color: theme().textSecondary }}>
-          {bash()?.stdout}
+    <View style={[CHAT_LANE_STYLE, { paddingVertical: 5 }]}>
+      <View
+        style={{
+          padding: 12,
+          borderRadius: 10,
+          backgroundColor: theme().bgCode,
+          borderWidth: 1,
+          borderColor: theme().border,
+          gap: 6,
+        }}
+      >
+        <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 12, color: theme().accentText }}>
+          $ {bash()?.command ?? ""}
         </Text>
-      </If>
-      <If when={Boolean(bash()?.stderr)}>
-        <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 11, color: theme().danger }}>
-          {bash()?.stderr}
+        <If when={Boolean(bash()?.stdout)}>
+          <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 11, color: theme().textSecondary }}>
+            {bash()?.stdout}
+          </Text>
+        </If>
+        <If when={Boolean(bash()?.stderr)}>
+          <Text selectable={true} selectionColor={theme().selection} style={{ fontFamily: "monospace", fontSize: 11, color: theme().danger }}>
+            {bash()?.stderr}
+          </Text>
+        </If>
+        <Text style={{ fontSize: 10, fontVariant: "tabular-nums", color: theme().textMuted }}>
+          {bash()?.running
+            ? "running…"
+            : bash()?.exitCode !== undefined
+              ? `exit ${bash()?.exitCode}`
+              : (bash()?.error ?? "finished")}
         </Text>
-      </If>
-      <Text style={{ fontSize: 10, color: theme().textMuted }}>
-        {bash()?.running
-          ? "running..."
-          : bash()?.exitCode !== undefined
-            ? `exit ${bash()?.exitCode}`
-            : (bash()?.error ?? "finished")}
-      </Text>
+      </View>
     </View>
   );
 }
@@ -287,74 +302,76 @@ function UserBashCard(props: { message: ChatMessage }) {
 function PlanCard(props: { message: ChatMessage }) {
   const m = () => props.message;
   return (
-    <View
-      style={{
-        marginHorizontal: 16,
-        marginVertical: 5,
-        padding: 12,
-        borderRadius: 9,
-        backgroundColor: theme().bgCard,
-        borderWidth: 1,
-        borderColor: theme().accent,
-        gap: 8,
-      }}
-    >
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <Icon svg={ICONS.check} size={13} color={theme().accent} />
-        <Text style={{ fontSize: 12, fontWeight: "bold", color: theme().accentText }}>
-          {m().proposedPlan?.title || "Plan & Task Checklist"}
-        </Text>
-        <If when={Boolean(m().proposedPlan?.streaming)}>
-          <Text style={{ fontSize: 10, fontStyle: "italic", color: theme().accent }}>streaming...</Text>
+    <View style={[CHAT_LANE_STYLE, { paddingVertical: 6 }]}>
+      <View
+        style={{
+          padding: 14,
+          borderRadius: 12,
+          backgroundColor: theme().bgCard,
+          borderWidth: 1,
+          borderColor: theme().border,
+          gap: 8,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon svg={ICONS.check} size={13} color={theme().accent} />
+          <Text style={{ fontSize: 12.5, fontWeight: 600, color: theme().text }}>
+            {m().proposedPlan?.title || "Plan & Task Checklist"}
+          </Text>
+          <If when={Boolean(m().proposedPlan?.streaming)}>
+            <Text style={{ fontSize: 10.5, fontStyle: "italic", color: theme().accent }}>streaming…</Text>
+          </If>
+        </View>
+        <If when={(m().todoList?.length ?? 0) > 0}>
+          <View style={{ gap: 4 }}>
+            <If when={Boolean(m().todoExplanation)}>
+              <Text style={{ fontSize: 11.5, color: theme().textSecondary }}>{m().todoExplanation}</Text>
+            </If>
+            <Each of={m().todoList ?? []} key={(item, idx) => item.id ?? `todo-${idx}`}>
+              {(item) => (
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color:
+                        item().status === "completed"
+                          ? theme().success
+                          : item().status === "in_progress"
+                            ? theme().accent
+                            : theme().textMuted,
+                    }}
+                  >
+                    {item().status === "completed" ? "☑" : item().status === "in_progress" ? "◐" : "☐"}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 12,
+                      color: item().status === "completed" ? theme().textMuted : theme().text,
+                      textDecorationLine: item().status === "completed" ? "line-through" : "none",
+                      flex: 1,
+                    }}
+                  >
+                    {item().text}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
+        <If when={Boolean(m().proposedPlan?.markdown)}>
+          <View
+            style={{
+              backgroundColor: theme().bgCode,
+              padding: 10,
+              borderRadius: 8,
+              borderWidth: 1,
+              borderColor: theme().borderSubtle,
+            }}
+          >
+            <MarkdownView source={() => m().proposedPlan?.markdown ?? ""} fontSize={12} />
+          </View>
         </If>
       </View>
-      <If when={(m().todoList?.length ?? 0) > 0}>
-        <View style={{ gap: 4 }}>
-          <If when={Boolean(m().todoExplanation)}>
-            <Text style={{ fontSize: 11, color: theme().textSecondary }}>{m().todoExplanation}</Text>
-          </If>
-          <Each of={m().todoList ?? []} key={(item, idx) => item.id ?? `todo-${idx}`}>
-            {(item) => (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-                <Text
-                  style={{
-                    fontSize: 12,
-                    color:
-                      item().status === "completed"
-                        ? theme().success
-                        : item().status === "in_progress"
-                          ? theme().accent
-                          : theme().textMuted,
-                  }}
-                >
-                  {item().status === "completed" ? "☑" : item().status === "in_progress" ? "◐" : "☐"}
-                </Text>
-                <Text
-                  style={{
-                    fontSize: 12,
-                    color: item().status === "completed" ? theme().textMuted : theme().text,
-                    textDecorationLine: item().status === "completed" ? "line-through" : "none",
-                    flex: 1,
-                  }}
-                >
-                  {item().text}
-                </Text>
-              </View>
-            )}
-          </Each>
-        </View>
-      </If>
-      <If when={Boolean(m().proposedPlan?.markdown)}>
-        <View
-          style={{
-            backgroundColor: theme().bgCode,
-            padding: 10,
-            borderRadius: 6,
-          }}
-        >
-          <MarkdownView source={() => m().proposedPlan?.markdown ?? ""} fontSize={12} />
-        </View>
-      </If>
     </View>
   );
 }
@@ -368,27 +385,29 @@ function StatusCard(props: { message: ChatMessage }) {
         ? theme().danger
         : theme().accent;
   return (
-    <View
-      style={{
-        marginHorizontal: 16,
-        marginVertical: 4,
-        paddingHorizontal: 11,
-        paddingVertical: 7,
-        borderRadius: 7,
-        backgroundColor: theme().bgCardAlt,
-        borderLeftWidth: 3,
-        borderLeftColor: color(),
-        gap: 3,
-      }}
-    >
-      <Text style={{ fontSize: 11, fontWeight: 600, color: color() }}>
-        {m().author} · {m().content}
-      </Text>
-      <If when={Boolean(m().statusDetail)}>
-        <Text selectable={true} selectionColor={theme().selection} style={{ fontSize: 11, color: theme().textSecondary }}>
-          {m().statusDetail}
+    <View style={[CHAT_LANE_STYLE, { paddingVertical: 4 }]}>
+      <View
+        style={{
+          paddingHorizontal: 12,
+          paddingVertical: 8,
+          borderRadius: 8,
+          backgroundColor: theme().bgCard,
+          borderWidth: 1,
+          borderColor: theme().borderSubtle,
+          borderLeftWidth: 3,
+          borderLeftColor: color(),
+          gap: 3,
+        }}
+      >
+        <Text style={{ fontSize: 11.5, fontWeight: 600, color: color() }}>
+          {m().author} · {m().content}
         </Text>
-      </If>
+        <If when={Boolean(m().statusDetail)}>
+          <Text selectable={true} selectionColor={theme().selection} style={{ fontSize: 11, color: theme().textSecondary }}>
+            {m().statusDetail}
+          </Text>
+        </If>
+      </View>
     </View>
   );
 }
@@ -488,84 +507,116 @@ export function MessageCard(props: { message: () => ChatMessage }) {
     void openFilePreview(dir, path, line);
   };
 
-  return (
-    <View
-      onContextMenu={(ev) => openMessageMenu(ev.clientX, ev.clientY)}
-      style={{
-        marginHorizontal: 16,
-        marginVertical: 6,
-        padding: 13,
-        borderTopLeftRadius: isUser() ? 12 : 4,
-        borderTopRightRadius: 12,
-        borderBottomRightRadius: 12,
-        borderBottomLeftRadius: 12,
-        backgroundColor: isUser()
-          ? theme().accentSoft
-          : isSystem()
-            ? theme().bgCardAlt
-            : theme().bgCard,
-        borderWidth: 1,
-        borderColor: isUser() ? theme().accent : theme().borderSubtle,
-        borderLeftWidth: isUser() ? 1 : 3,
-        borderLeftColor: isUser()
-          ? theme().accent
-          : isSystem()
-            ? theme().warning
-            : theme().accent,
-        gap: 8,
-      }}
-    >
-      {/* Header Row */}
+  // t3code-style User Message: right-aligned quiet neutral pill bubble
+  if (isUser()) {
+    return (
       <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-        }}
+        onContextMenu={(ev) => openMessageMenu(ev.clientX, ev.clientY)}
+        style={[
+          CHAT_LANE_STYLE,
+          {
+            paddingTop: 10,
+            paddingBottom: 6,
+            alignItems: "flex-end",
+            gap: 4,
+          },
+        ]}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text
-            style={{
-              fontSize: 12,
-              fontWeight: "bold",
-              color: isUser() ? theme().accentText : theme().text,
-            }}
-          >
-            {m().author}
-          </Text>
-          <Text style={{ fontSize: 11, color: theme().textMuted }}>{m().timestamp}</Text>
-          <If when={Boolean(m().streaming)}>
-            <Text style={{ fontSize: 11, fontStyle: "italic", color: theme().accent }}>
-              streaming...
-            </Text>
+        <View
+          style={{
+            maxWidth: "82%",
+            paddingHorizontal: 14,
+            paddingVertical: 10,
+            borderTopLeftRadius: 16,
+            borderTopRightRadius: 16,
+            borderBottomLeftRadius: 16,
+            borderBottomRightRadius: 6,
+            backgroundColor: theme().bgMessageUser,
+            gap: 8,
+          }}
+        >
+          <If when={(m().attachments?.length ?? 0) > 0}>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+              <Each of={m().attachments ?? []} key={(a) => a.id}>
+                {(att) => (
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: 7,
+                      backgroundColor: theme().bgCard,
+                      borderWidth: 1,
+                      borderColor: theme().borderSubtle,
+                    }}
+                  >
+                    <Icon
+                      svg={att().kind === "image" ? ICONS.image : ICONS.paperclip}
+                      size={11}
+                      color={theme().accentText}
+                    />
+                    <Text style={{ fontSize: 11, color: theme().text }}>{att().name}</Text>
+                    <Text style={{ fontSize: 10, color: theme().textMuted }}>{att().detail}</Text>
+                  </View>
+                )}
+              </Each>
+            </View>
           </If>
-          <If when={Boolean(m().aborted)}>
-            <Text style={{ fontSize: 11, color: theme().warning }}>aborted</Text>
+
+          <If when={m().content.length > 0}>
+            <MarkdownView source={() => m().content} onOpenFile={previewFile} />
           </If>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {/* Quiet User Meta Row */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, paddingRight: 4 }}>
+          <Text style={{ fontSize: 10.5, fontVariant: "tabular-nums", color: theme().textTertiary }}>
+            {m().timestamp}
+          </Text>
           <If when={canBranchFrom(m())}>
-            <Button
-              variant="ghost"
+            <IconButton
+              svg={ICONS.gitBranch}
               size="xs"
-              icon={ICONS.gitBranch}
-              iconColor={theme().accentText}
-              label="Branch"
+              variant="ghost"
+              tooltip="Branch from here"
               onPress={branchFromHere}
             />
           </If>
-          <Button
-            variant="ghost"
+          <IconButton
+            svg={ICONS.copy}
             size="xs"
-            icon={ICONS.copy}
-            iconColor={theme().textMuted}
-            label="Copy"
+            variant="ghost"
+            tooltip="Copy message"
             onPress={copyWholeMessage}
           />
         </View>
       </View>
+    );
+  }
+
+  // t3code-style Assistant / System Message: clean cardless editorial prose in centered lane
+  return (
+    <View
+      onContextMenu={(ev) => openMessageMenu(ev.clientX, ev.clientY)}
+      style={[
+        CHAT_LANE_STYLE,
+        {
+          paddingTop: 8,
+          paddingBottom: 12,
+          gap: 8,
+        },
+      ]}
+    >
+      <If when={isSystem()}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: theme().warning }} />
+          <Text style={{ fontSize: 11, fontWeight: 600, color: theme().textMuted }}>
+            {m().author}
+          </Text>
+        </View>
+      </If>
 
       {/* Attachments */}
       <If when={(m().attachments?.length ?? 0) > 0}>
@@ -579,10 +630,10 @@ export function MessageCard(props: { message: () => ChatMessage }) {
                   gap: 5,
                   paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: 6,
-                  backgroundColor: theme().bgCode,
+                  borderRadius: 7,
+                  backgroundColor: theme().bgCard,
                   borderWidth: 1,
-                  borderColor: theme().border,
+                  borderColor: theme().borderSubtle,
                 }}
               >
                 <Icon
@@ -598,14 +649,25 @@ export function MessageCard(props: { message: () => ChatMessage }) {
         </View>
       </If>
 
-      {/* Collapsible Thinking / Reasoning Block */}
+      {/* Inline WorkLog: Thinking / Reasoning */}
       <If when={Boolean(m().reasoning)}>
         <ThinkingBlock reasoning={m().reasoning ?? ""} streaming={m().reasoningStreaming} />
       </If>
 
-      {/* Incremental Block-Level Streaming Markdown (inside timeline <Selectable>) */}
+      {/* Inline WorkLog: Tool Calls */}
+      <If when={(m().toolCalls?.length ?? 0) > 0}>
+        <View style={{ gap: 2 }}>
+          <Each of={m().toolCalls ?? []} key={(tc) => tc.id}>
+            {(tc) => <ToolCallRow tool={tc()} />}
+          </Each>
+        </View>
+      </If>
+
+      {/* Cardless Streaming Markdown Prose */}
       <If when={m().content.length > 0}>
-        <MarkdownView source={() => m().content} onOpenFile={previewFile} />
+        <View style={{ paddingHorizontal: 2 }}>
+          <MarkdownView source={() => m().content} onOpenFile={previewFile} />
+        </View>
       </If>
 
       {/* Clickable Workspace File References */}
@@ -617,7 +679,6 @@ export function MessageCard(props: { message: () => ChatMessage }) {
                 onPress={() => previewFile(f().path, f().line)}
                 hoverStyle={{
                   backgroundColor: theme().inlinePillHoverBg,
-                  borderColor: theme().accent,
                 }}
                 activeStyle={{
                   backgroundColor: theme().bgActiveHover,
@@ -626,30 +687,20 @@ export function MessageCard(props: { message: () => ChatMessage }) {
                   flexDirection: "row",
                   alignItems: "center",
                   gap: 4,
-                  paddingHorizontal: 7,
+                  paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: 5,
-                  backgroundColor: theme().bgCode,
-                  borderWidth: 1,
-                  borderColor: theme().borderSubtle,
+                  borderRadius: 999,
+                  backgroundColor: theme().inlinePillBg,
                   cursor: "pointer",
+                  transition: "background-color 110ms ease-out",
                 }}
               >
                 <Icon svg={ICONS.file} size={10} color={theme().accentText} />
-                <Text style={{ fontSize: 10, fontFamily: "monospace", color: theme().accentText }}>
+                <Text style={{ fontSize: 10.5, fontFamily: "monospace", color: theme().accentText }}>
                   {f().path}{f().line ? `:${f().line}` : ""}
                 </Text>
               </View>
             )}
-          </Each>
-        </View>
-      </If>
-
-      {/* Tool Calls */}
-      <If when={(m().toolCalls?.length ?? 0) > 0}>
-        <View style={{ gap: 6 }}>
-          <Each of={m().toolCalls ?? []} key={(tc) => tc.id}>
-            {(tc) => <ToolCallRow tool={tc()} />}
           </Each>
         </View>
       </If>
@@ -662,12 +713,12 @@ export function MessageCard(props: { message: () => ChatMessage }) {
         />
       </If>
 
-      {/* Diff Block with per-side left accent borders */}
+      {/* Diff Block */}
       <If when={Boolean(m().diff)}>
         <View
           style={{
             backgroundColor: theme().bgCode,
-            borderRadius: 8,
+            borderRadius: 10,
             borderWidth: 1,
             borderColor: theme().border,
             overflow: "hidden",
@@ -692,10 +743,10 @@ export function MessageCard(props: { message: () => ChatMessage }) {
               {m().diff?.path ?? ""}
             </Text>
             <View style={{ flexDirection: "row", gap: 6 }}>
-              <Text style={{ fontSize: 11, fontWeight: "bold", color: theme().success }}>
+              <Text style={{ fontSize: 11, fontWeight: 600, fontVariant: "tabular-nums", color: theme().success }}>
                 +{m().diff?.additions ?? 0}
               </Text>
-              <Text style={{ fontSize: 11, fontWeight: "bold", color: theme().danger }}>
+              <Text style={{ fontSize: 11, fontWeight: 600, fontVariant: "tabular-nums", color: theme().danger }}>
                 -{m().diff?.deletions ?? 0}
               </Text>
             </View>
@@ -742,6 +793,45 @@ export function MessageCard(props: { message: () => ChatMessage }) {
           </View>
         </View>
       </If>
+
+      {/* Quiet Assistant Footer Meta Row (t3code AssistantMessageMeta) */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 2,
+          paddingTop: 2,
+        }}
+      >
+        <IconButton
+          svg={ICONS.copy}
+          size="xs"
+          variant="ghost"
+          tooltip="Copy response"
+          onPress={copyWholeMessage}
+        />
+        <If when={canBranchFrom(m())}>
+          <IconButton
+            svg={ICONS.gitBranch}
+            size="xs"
+            variant="ghost"
+            tooltip="Fork from this response"
+            onPress={branchFromHere}
+          />
+        </If>
+        <Text style={{ fontSize: 10.5, fontVariant: "tabular-nums", color: theme().textTertiary }}>
+          {m().timestamp}
+        </Text>
+        <If when={Boolean(m().streaming)}>
+          <Text style={{ fontSize: 10.5, fontStyle: "italic", color: theme().accentText }}>
+            working…
+          </Text>
+        </If>
+        <If when={Boolean(m().aborted)}>
+          <Text style={{ fontSize: 10.5, color: theme().warning }}>stopped</Text>
+        </If>
+      </View>
     </View>
   );
 }

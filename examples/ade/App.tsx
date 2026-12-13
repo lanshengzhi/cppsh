@@ -567,26 +567,100 @@ function App() {
               </FocusScope>
             </If>
 
-            {/* Variable-height Virtualized <List> inside <Selectable> */}
+            {/* Variable-height Virtualized <List> inside <Selectable> (or t3code DraftHero when empty) */}
             <View style={{ flex: 1, position: "relative", overflow: "hidden" }}>
-              <Selectable
-                selectionColor={theme().selection}
-                onSelectionChange={handleTimelineSelection}
-                style={{ flex: 1, flexDirection: "column", overflow: "hidden" }}
-              >
-                <List
-                  ref={timelineListRef}
-                  data={activeThread()?.messages ?? []}
-                  estimatedItemHeight={132}
-                  overscan={6}
-                  stickToBottom={stickToBottom()}
-                  key={(m) => m.id}
-                  onScroll={handleTimelineScroll}
-                  style={{ flex: 1 }}
+              <If when={(activeThread()?.messages.length ?? 0) === 0}>
+                <View
+                  style={{
+                    flex: 1,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    paddingHorizontal: 24,
+                    gap: 16,
+                  }}
                 >
-                  {(msg) => <MessageCard message={msg} />}
-                </List>
-              </Selectable>
+                  <View style={{ alignItems: "center", gap: 6 }}>
+                    <Icon svg={ICONS.spark} size={22} color={theme().accent} />
+                    <Text
+                      style={{
+                        fontSize: 20,
+                        fontWeight: 600,
+                        color: theme().text,
+                        letterSpacing: -0.2,
+                      }}
+                    >
+                      {activeThread()?.title || "Start a new thread"}
+                    </Text>
+                    <Text style={{ fontSize: 12.5, color: theme().textMuted }}>
+                      Ask a question, review changes, or run tasks in your workspace.
+                    </Text>
+                  </View>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      flexWrap: "wrap",
+                      justifyContent: "center",
+                      gap: 8,
+                      maxWidth: 620,
+                    }}
+                  >
+                    <Button
+                      variant="surface"
+                      size="sm"
+                      pill={true}
+                      icon={ICONS.gitDiff}
+                      label="Review current git diff"
+                      onPress={() => {
+                        composerText.set("Review my uncommitted git diff and flag potential bugs or regressions.");
+                        focusComposerFn();
+                      }}
+                    />
+                    <Button
+                      variant="surface"
+                      size="sm"
+                      pill={true}
+                      icon={ICONS.search}
+                      label="Explain this architecture"
+                      onPress={() => {
+                        composerText.set("Give me a concise architectural overview of this repository.");
+                        focusComposerFn();
+                      }}
+                    />
+                    <Button
+                      variant="surface"
+                      size="sm"
+                      pill={true}
+                      icon={ICONS.terminal}
+                      label="Run tests & fix failures"
+                      onPress={() => {
+                        composerText.set("Run the test suite and diagnose any failing tests.");
+                        focusComposerFn();
+                      }}
+                    />
+                  </View>
+                </View>
+              </If>
+
+              <If when={(activeThread()?.messages.length ?? 0) > 0}>
+                <Selectable
+                  selectionColor={theme().selection}
+                  onSelectionChange={handleTimelineSelection}
+                  style={{ flex: 1, flexDirection: "column", overflow: "hidden" }}
+                >
+                  <List
+                    ref={timelineListRef}
+                    data={activeThread()?.messages ?? []}
+                    estimatedItemHeight={132}
+                    overscan={6}
+                    stickToBottom={stickToBottom()}
+                    key={(m) => m.id}
+                    onScroll={handleTimelineScroll}
+                    style={{ flex: 1 }}
+                  >
+                    {(msg) => <MessageCard message={msg} />}
+                  </List>
+                </Selectable>
+              </If>
               {/* Subtle top scroll-edge fade (t3code workspace-titlebar-scroll-fade) */}
               <View
                 style={{
