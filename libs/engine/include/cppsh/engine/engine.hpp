@@ -62,6 +62,8 @@ class HeadlessEngine {
   TurnResult reload_module(std::string_view source, std::string_view filename = "app.js");
 
   TurnResult dispatch_press(NodeId node_id);
+  TurnResult dispatch_span_press(NodeId text_node, Points x, Points y);
+  TurnResult dispatch_span_hover(NodeId text_node, Points x, Points y, bool inside);
   TurnResult dispatch_change_text(NodeId node_id, std::string_view text);
   TurnResult dispatch_submit(NodeId node_id, std::string_view text);
   TurnResult dispatch_scroll(NodeId node_id, ScrollMetrics metrics);
@@ -78,6 +80,8 @@ class HeadlessEngine {
   }
   TurnResult dispatch_hover_in(NodeId node_id);
   TurnResult dispatch_hover_out(NodeId node_id);
+  TurnResult dispatch_native_hover(NodeId node_id, bool hovered);
+  TurnResult dispatch_native_active(NodeId node_id, bool pressed);
   TurnResult dispatch_focus(NodeId node_id);
   TurnResult dispatch_blur(NodeId node_id);
   TurnResult dispatch_pointer_down(NodeId node_id, const PointerEvent& event, int click_count = 1);
@@ -89,6 +93,8 @@ class HeadlessEngine {
   TurnResult dispatch_ime_commit(NodeId node_id, std::string_view text);
   TurnResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
   TurnResult dispatch_window_bounds_change(NodeId window_id, const WindowBounds& bounds);
+  TurnResult dispatch_menu_select(uint64_t menu_id, std::string_view item_id);
+  TurnResult dispatch_menu_close(uint64_t menu_id);
   TurnResult emit_host_event(std::string module, std::string event, NativeValue payload);
   MountBatch clear_selection();
 
@@ -170,6 +176,8 @@ class Engine {
   void load_module(std::string source, std::string filename = "app.js");
   void reload_module(std::string source, std::string filename = "app.js");
   void dispatch_press(NodeId node_id);
+  void dispatch_span_press(NodeId text_node, Points x, Points y);
+  void dispatch_span_hover(NodeId text_node, Points x, Points y, bool inside);
   void dispatch_change_text(NodeId node_id, std::string text);
   void dispatch_submit(NodeId node_id, std::string text);
   void dispatch_scroll(NodeId node_id, ScrollMetrics metrics);
@@ -186,6 +194,8 @@ class Engine {
   }
   void dispatch_hover_in(NodeId node_id);
   void dispatch_hover_out(NodeId node_id);
+  void dispatch_native_hover(NodeId node_id, bool hovered);
+  void dispatch_native_active(NodeId node_id, bool pressed);
   void dispatch_focus(NodeId node_id);
   void dispatch_blur(NodeId node_id);
   void dispatch_pointer_down(NodeId node_id, PointerEvent event, int click_count = 1);
@@ -197,6 +207,8 @@ class Engine {
   void dispatch_ime_commit(NodeId node_id, std::string text);
   void dispatch_file_drop(NodeId node_id, FileDropEvent event);
   void dispatch_window_bounds_change(NodeId window_id, WindowBounds bounds);
+  void dispatch_menu_select(uint64_t menu_id, std::string item_id);
+  void dispatch_menu_close(uint64_t menu_id);
   // Thread-safe host -> JS event push (safe to call from any background IO thread).
   void emit_host_event(std::string module, std::string event, NativeValue payload);
   void clear_selection();
@@ -224,6 +236,17 @@ class Engine {
   };
   struct CmdPress {
     NodeId node_id = kInvalidNodeId;
+  };
+  struct CmdSpanPress {
+    NodeId text_node = kInvalidNodeId;
+    Points x = 0.0f;
+    Points y = 0.0f;
+  };
+  struct CmdSpanHover {
+    NodeId text_node = kInvalidNodeId;
+    Points x = 0.0f;
+    Points y = 0.0f;
+    bool inside = false;
   };
   struct CmdChangeText {
     NodeId node_id = kInvalidNodeId;
@@ -260,6 +283,14 @@ class Engine {
   };
   struct CmdHoverOut {
     NodeId node_id = kInvalidNodeId;
+  };
+  struct CmdNativeHover {
+    NodeId node_id = kInvalidNodeId;
+    bool hovered = false;
+  };
+  struct CmdNativeActive {
+    NodeId node_id = kInvalidNodeId;
+    bool pressed = false;
   };
   struct CmdFocus {
     NodeId node_id = kInvalidNodeId;
@@ -318,6 +349,13 @@ class Engine {
     std::string event;
     NativeValue payload;
   };
+  struct CmdMenuSelect {
+    uint64_t menu_id = 0;
+    std::string item_id;
+  };
+  struct CmdMenuClose {
+    uint64_t menu_id = 0;
+  };
   struct CmdClearSelection {};
   struct CmdResize {
     NodeId window_id = kRootNodeId;
@@ -367,6 +405,8 @@ class Engine {
 
   using Command = std::variant<CmdLoad,
                                CmdPress,
+                               CmdSpanPress,
+                               CmdSpanHover,
                                CmdChangeText,
                                CmdSubmit,
                                CmdScroll,
@@ -377,6 +417,8 @@ class Engine {
                                CmdKeyUp,
                                CmdHoverIn,
                                CmdHoverOut,
+                               CmdNativeHover,
+                               CmdNativeActive,
                                CmdFocus,
                                CmdBlur,
                                CmdPointerDown,
@@ -390,6 +432,8 @@ class Engine {
                                CmdFileDrop,
                                CmdWindowBounds,
                                CmdHostEvent,
+                               CmdMenuSelect,
+                               CmdMenuClose,
                                CmdClearSelection,
                                CmdResize,
                                CmdColorScheme,

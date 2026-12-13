@@ -732,7 +732,7 @@ void Core::collect_text_spans(NodeId id,
       if (!out.empty() && last_span_owner == owner_element && out.back().style == inherited) {
         out.back().text += node->text_content;
       } else {
-        out.push_back(TextSpan{node->text_content, inherited});
+        out.push_back(TextSpan{node->text_content, inherited, owner_element});
         last_span_owner = owner_element;
       }
     }
@@ -743,6 +743,12 @@ void Core::collect_text_spans(NodeId id,
   if (node->style.color.has_value()) current.color = *node->style.color;
   if (node->style.inline_background_color.has_value()) {
     current.background_color = *node->style.inline_background_color;
+  }
+  if (node->style.explicit_mask & kExplicitBorderRadii) {
+    current.bg_radius = node->style.view.border_radii.top_left;
+  }
+  if (node->style.padding.left.has_value()) {
+    current.bg_padding_x = *node->style.padding.left;
   }
   if (node->style.font_size.has_value()) current.font_size = *node->style.font_size;
   if (node->style.font_weight.has_value()) current.font_weight = *node->style.font_weight;
@@ -762,6 +768,10 @@ void Core::collect_text_spans(NodeId id,
 
 void Core::rebuild_root_text(Node& root_text) {
   auto& tx = ensure_extra<TextExtra>(root_text);
+  bool prev_interactive_spans = tx.has_interactive_spans;
+  bool prev_hover_spans = tx.has_hover_spans;
+  tx.has_interactive_spans = false;
+  tx.has_hover_spans = false;
   AttributedText attr;
   TextStyle base;
   if (root_text.style.color.has_value()) base.color = *root_text.style.color;
@@ -782,6 +792,19 @@ void Core::rebuild_root_text(Node& root_text) {
   NodeId last_span_owner = kInvalidNodeId;
   for (NodeId child_id : root_text.children) {
     collect_text_spans(child_id, root_text.id, base, last_span_owner, attr.spans);
+  }
+  for (const auto& sp : attr.spans) {
+    if (sp.owner_element != root_text.id && sp.owner_element != kInvalidNodeId) {
+      if (const Node* owner = get_node(sp.owner_element)) {
+        if (owner->event_mask.has(EventMask::kPress)) tx.has_interactive_spans = true;
+        if (node_wants_hover(sp.owner_element)) tx.has_hover_spans = true;
+        if (tx.has_interactive_spans && tx.has_hover_spans) break;
+      }
+    }
+  }
+  if (prev_interactive_spans != tx.has_interactive_spans ||
+      prev_hover_spans != tx.has_hover_spans) {
+    root_text.event_mask_dirty = true;
   }
 
   bool metrics_same = tx.cached_attributed_text.metrics_equal(attr);
@@ -958,99 +981,49 @@ void Core::apply_op(const Op& op) {
   if (const auto* set_style = std::get_if<OpSetStyle>(&op)) {
     Node* node = get_node(set_style->id);
     if (!node) return;
-    if (node->style == set_style->style) return;
+    if (node->interaction) {
+      auto& ix = *node->interaction;
+      if (ix.base_style == set_style->style) return;
+      ix.base_style = set_style->style;
+      recompute_interactive_style(*node);
+      return;
+    }
+    apply_effective_style(*node, set_style->style);
+    return;
+  }
 
-    const Style& prev = node->style;
-    const Style& next = set_style->style;
-
-    bool layout_changed = !prev.layout_equals(next);
-    bool visual_changed = !(prev.view == next.view);
-    bool z_changed = (prev.z_index != next.z_index);
-    bool text_metric_changed = !prev.text_metrics_equal(next);
-    bool is_inline_text =
-        (node->kind == NodeKind::Element && node->tag == Tag::Text && !node->is_native_view);
-    bool color_changed = (prev.color != next.color);
-    bool text_visual_changed =
-        color_changed ||
-        (prev.text_decoration_line != next.text_decoration_line) ||
-        (is_inline_text && prev.inline_background_color != next.inline_background_color);
-
-    node->style = next;
-
-    if (visual_changed && node->is_native_view) {
-      node->style_dirty = true;
+  if (const auto* ss = std::get_if<OpSetStateStyles>(&op)) {
+    Node* node = get_node(ss->id);
+    if (!node || node->kind != NodeKind::Element) return;
+    bool had_interaction = node->interaction != nullptr;
+    auto& ix = ensure_interaction(*node);
+    if (!had_interaction) {
+      ix.base_style = node->style;
+    }
+    if (ix.state_styles == ss->styles) return;
+    ix.state_styles = ss->styles;
+    recompute_interactive_style(*node);
+    if (node->is_native_view) {
+      node->event_mask_dirty = true;
       mark_dirty_node(node->id);
+    } else if (node->tag == Tag::Text) {
+      mark_enclosing_text_dirty(node->id, /*color_only=*/true);
     }
+    return;
+  }
 
-    if (z_changed && node->parent != kInvalidNodeId) {
-      if (Node* p = get_node(node->parent)) {
-        p->children_dirty = true;
-        mark_dirty_node(p->id);
-      }
-    }
+  if (const auto* dis = std::get_if<OpSetDisabled>(&op)) {
+    set_node_disabled(dis->id, dis->disabled);
+    return;
+  }
 
-    if (node->tag == Tag::Input) {
-      auto& ix = ensure_extra<InputExtra>(*node);
-      ix.props.color = node->style.color.value_or(Color::black());
-      if (node->style.font_size.has_value()) ix.props.font_size = *node->style.font_size;
-      if (node->style.font_weight.has_value()) ix.props.font_weight = *node->style.font_weight;
-      if (node->style.font_style.has_value()) ix.props.font_style = *node->style.font_style;
-      if (node->style.letter_spacing.has_value()) ix.props.letter_spacing = *node->style.letter_spacing;
-      if (node->style.line_height.has_value()) ix.props.line_height = *node->style.line_height;
-      if (node->style.text_align.has_value()) ix.props.text_align = *node->style.text_align;
-      if (node->style.font_family.has_value()) ix.props.font_family = *node->style.font_family;
-      ix.props.padding = node->style.padding;
+  if (const auto* sm = std::get_if<OpShowMenu>(&op)) {
+    if (sm->options) pending_menu_ops_.push_back(MountShowMenu{sm->menu_id, sm->options});
+    return;
+  }
 
-      if (layout_changed || text_metric_changed) {
-        ix.layout_dirty = true;
-        ix.color_dirty = false;
-        ix.render_dirty = true;
-        node->extra_dirty = true;
-        mark_dirty_node(node->id);
-        if (node->yg_node) YGNodeMarkDirty(node->yg_node);
-        layout_dirty_ = true;
-      } else if (color_changed) {
-        // Color-only update: recolor existing PreparedText without Yoga layout or Pango re-shaping.
-        ix.color_dirty = true;
-        ix.render_dirty = true;
-        node->extra_dirty = true;
-        mark_dirty_node(node->id);
-      }
-    }
-
-    if (node->tag == Tag::Image && color_changed) {
-      auto& gx = ensure_extra<ImageExtra>(*node);
-      std::optional<Color> eff_tint =
-          gx.prop_tint_color.has_value() ? gx.prop_tint_color : node->style.color;
-      if (gx.props.tint_color != eff_tint) {
-        gx.props.tint_color = eff_tint;
-        node->extra_dirty = true;
-        mark_dirty_node(node->id);
-      }
-    } else if (node->tag == Tag::Icon && color_changed) {
-      auto& ic = ensure_extra<IconExtra>(*node);
-      std::optional<Color> eff_tint =
-          ic.prop_tint_color.has_value() ? ic.prop_tint_color : node->style.color;
-      if (ic.props.tint_color != eff_tint) {
-        ic.props.tint_color = eff_tint;
-        node->extra_dirty = true;
-        mark_dirty_node(node->id);
-      }
-    }
-
-    if (layout_changed && node->yg_node) {
-      sync_yoga_style(*node);
-      layout_dirty_ = true;
-      mark_subtree_dirty(node->id);
-    }
-
-    if (node->kind == NodeKind::Element && node->tag == Tag::Text) {
-      if (text_metric_changed) {
-        mark_enclosing_text_dirty(node->id, /*color_only=*/false);
-      } else if (text_visual_changed) {
-        mark_enclosing_text_dirty(node->id, /*color_only=*/true);
-      }
-    }
+  if (const auto* cm = std::get_if<OpCloseMenu>(&op)) {
+    pending_menu_ops_.push_back(MountCloseMenu{cm->menu_id});
     return;
   }
 
@@ -1231,9 +1204,16 @@ void Core::apply_op(const Op& op) {
     if (!node || node->tag != Tag::Overlay) return;
     auto& ox = ensure_extra<OverlayExtra>(*node);
     if (ox.props == ov->props) return;
+    bool geom_changed =
+        ox.props.modal != ov->props.modal || ox.props.anchor != ov->props.anchor ||
+        ox.props.placement != ov->props.placement || ox.props.offset != ov->props.offset ||
+        ox.props.viewport_margin != ov->props.viewport_margin;
     ox.props = ov->props;
     node->extra_dirty = true;
     mark_dirty_node(node->id);
+    if (geom_changed) {
+      layout_dirty_ = true;
+    }
     return;
   }
 
@@ -1450,6 +1430,179 @@ void Core::apply_op(const Op& op) {
   }
 }
 
+void Core::apply_effective_style(Node& node, const Style& next) {
+  if (node.style == next) return;
+
+  const Style& prev = node.style;
+  bool layout_changed = !prev.layout_equals(next);
+  bool visual_changed = !(prev.view == next.view);
+  bool z_changed = (prev.z_index != next.z_index);
+  bool text_metric_changed = !prev.text_metrics_equal(next);
+  bool is_inline_text =
+      (node.kind == NodeKind::Element && node.tag == Tag::Text && !node.is_native_view);
+  bool color_changed = (prev.color != next.color);
+  bool text_visual_changed =
+      color_changed ||
+      (prev.text_decoration_line != next.text_decoration_line) ||
+      (is_inline_text && (prev.inline_background_color != next.inline_background_color ||
+                          prev.view.border_radii != next.view.border_radii ||
+                          prev.padding.left != next.padding.left));
+
+  node.style = next;
+
+  if (visual_changed && node.is_native_view) {
+    node.style_dirty = true;
+    mark_dirty_node(node.id);
+  }
+
+  if (z_changed && node.parent != kInvalidNodeId) {
+    if (Node* p = get_node(node.parent)) {
+      p->children_dirty = true;
+      mark_dirty_node(p->id);
+    }
+  }
+
+  if (node.tag == Tag::Input) {
+    auto& ix = ensure_extra<InputExtra>(node);
+    ix.props.color = node.style.color.value_or(Color::black());
+    if (node.style.font_size.has_value()) ix.props.font_size = *node.style.font_size;
+    if (node.style.font_weight.has_value()) ix.props.font_weight = *node.style.font_weight;
+    if (node.style.font_style.has_value()) ix.props.font_style = *node.style.font_style;
+    if (node.style.letter_spacing.has_value()) ix.props.letter_spacing = *node.style.letter_spacing;
+    if (node.style.line_height.has_value()) ix.props.line_height = *node.style.line_height;
+    if (node.style.text_align.has_value()) ix.props.text_align = *node.style.text_align;
+    if (node.style.font_family.has_value()) ix.props.font_family = *node.style.font_family;
+    ix.props.padding = node.style.padding;
+
+    if (layout_changed || text_metric_changed) {
+      ix.layout_dirty = true;
+      ix.color_dirty = false;
+      ix.render_dirty = true;
+      node.extra_dirty = true;
+      mark_dirty_node(node.id);
+      if (node.yg_node) YGNodeMarkDirty(node.yg_node);
+      layout_dirty_ = true;
+    } else if (color_changed) {
+      // Color-only update: recolor existing PreparedText without Yoga layout or Pango re-shaping.
+      ix.color_dirty = true;
+      ix.render_dirty = true;
+      node.extra_dirty = true;
+      mark_dirty_node(node.id);
+    }
+  }
+
+  if (node.tag == Tag::Image && color_changed) {
+    auto& gx = ensure_extra<ImageExtra>(node);
+    std::optional<Color> eff_tint =
+        gx.prop_tint_color.has_value() ? gx.prop_tint_color : node.style.color;
+    if (gx.props.tint_color != eff_tint) {
+      gx.props.tint_color = eff_tint;
+      node.extra_dirty = true;
+      mark_dirty_node(node.id);
+    }
+  } else if (node.tag == Tag::Icon && color_changed) {
+    auto& ic = ensure_extra<IconExtra>(node);
+    std::optional<Color> eff_tint =
+        ic.prop_tint_color.has_value() ? ic.prop_tint_color : node.style.color;
+    if (ic.props.tint_color != eff_tint) {
+      ic.props.tint_color = eff_tint;
+      node.extra_dirty = true;
+      mark_dirty_node(node.id);
+    }
+  }
+
+  if (layout_changed && node.yg_node) {
+    sync_yoga_style(node);
+    layout_dirty_ = true;
+    mark_subtree_dirty(node.id);
+  }
+
+  if (node.kind == NodeKind::Element && node.tag == Tag::Text) {
+    if (text_metric_changed) {
+      mark_enclosing_text_dirty(node.id, /*color_only=*/false);
+    } else if (text_visual_changed) {
+      mark_enclosing_text_dirty(node.id, /*color_only=*/true);
+    }
+  }
+}
+
+void Core::recompute_interactive_style(Node& node) {
+  auto* ix = node.interaction.get();
+  if (!ix) return;
+  if (!ix->state_styles) {
+    apply_effective_style(node, ix->base_style);
+    return;
+  }
+  const auto& ss = *ix->state_styles;
+
+  Style eff = ix->base_style;
+  // Precedence: disabled > active (pressed) > focus > hover > base.
+  if (!ix->disabled) {
+    if (ix->hovered && ss.has_hover) eff = eff.merged_with(ss.hover);
+    if (ix->focused && ss.has_focus) eff = eff.merged_with(ss.focus);
+    if (ix->pressed && ss.has_active) eff = eff.merged_with(ss.active);
+  } else if (ss.has_disabled) {
+    eff = eff.merged_with(ss.disabled);
+  }
+  apply_effective_style(node, eff);
+}
+
+void Core::set_node_hovered(NodeId id, bool hovered) {
+  Node* node = get_node(id);
+  if (!node || node->kind != NodeKind::Element || !node->interaction) return;
+  auto& ix = *node->interaction;
+  if (!ix.state_styles || ix.hovered == hovered) return;
+  ix.hovered = hovered;
+  recompute_interactive_style(*node);
+}
+
+void Core::set_node_pressed(NodeId id, bool pressed) {
+  Node* node = get_node(id);
+  if (!node || node->kind != NodeKind::Element || !node->interaction) return;
+  auto& ix = *node->interaction;
+  if (!ix.state_styles || ix.pressed == pressed) return;
+  if (pressed && ix.disabled) return;
+  ix.pressed = pressed;
+  recompute_interactive_style(*node);
+}
+
+void Core::set_node_disabled(NodeId id, bool disabled) {
+  Node* node = get_node(id);
+  if (!node || node->kind != NodeKind::Element) return;
+  bool had_interaction = node->interaction != nullptr;
+  auto& ix = ensure_interaction(*node);
+  if (!had_interaction) {
+    ix.base_style = node->style;
+  }
+  if (ix.disabled == disabled) return;
+  ix.disabled = disabled;
+  if (disabled) ix.pressed = false;
+  recompute_interactive_style(*node);
+  if (node->is_native_view) {
+    node->event_mask_dirty = true;
+    mark_dirty_node(id);
+  } else if (node->tag == Tag::Text) {
+    mark_enclosing_text_dirty(id, /*color_only=*/true);
+  }
+}
+
+bool Core::is_node_disabled(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  return node && node->interaction && node->interaction->disabled;
+}
+
+bool Core::node_wants_hover(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  return node && node->interaction && node->interaction->state_styles &&
+         node->interaction->state_styles->has_hover && !node->interaction->disabled;
+}
+
+bool Core::node_wants_active(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  return node && node->interaction && node->interaction->state_styles &&
+         node->interaction->state_styles->has_active && !node->interaction->disabled;
+}
+
 void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
   Node* node = get_node(id);
   if (!node || !node->is_native_view) return;
@@ -1475,10 +1628,17 @@ void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
       YGNodeCalculateLayout(node->content_yg_node, vw, YGUndefined, YGDirectionLTR);
     }
   } else if (node->tag == Tag::Overlay && node->content_yg_node) {
-    YGNodeStyleSetWidth(node->content_yg_node, active_viewport.width);
-    YGNodeStyleSetHeight(node->content_yg_node, active_viewport.height);
-    YGNodeCalculateLayout(
-        node->content_yg_node, active_viewport.width, active_viewport.height, YGDirectionLTR);
+    if (auto* ox = get_extra<OverlayExtra>(*node);
+        ox && ox->props.anchor != kInvalidNodeId && !ox->props.modal) {
+      position_anchored_popover(*node, active_viewport);
+    } else {
+      YGNodeStyleSetWidth(node->content_yg_node, active_viewport.width);
+      YGNodeStyleSetHeight(node->content_yg_node, active_viewport.height);
+      YGNodeStyleSetMaxWidth(node->content_yg_node, YGUndefined);
+      YGNodeStyleSetMaxHeight(node->content_yg_node, YGUndefined);
+      YGNodeCalculateLayout(
+          node->content_yg_node, active_viewport.width, active_viewport.height, YGDirectionLTR);
+    }
   } else if (node->tag == Tag::Window && node->content_yg_node) {
     Size win_sz = active_viewport;
     if (const auto* wx = get_extra<WindowExtra>(*node)) {
@@ -1495,6 +1655,136 @@ void Core::layout_detached_subtrees_recursive(NodeId id, Size active_viewport) {
   for (NodeId child_id : node->children) {
     layout_detached_subtrees_recursive(child_id, child_viewport);
   }
+}
+
+void Core::position_anchored_popover(Node& node, Size active_viewport) {
+  auto* ox = get_extra<OverlayExtra>(node);
+  if (!ox || ox->props.anchor == kInvalidNodeId || !node.content_yg_node) return;
+  const Node* anchor = get_node(ox->props.anchor);
+  if (!anchor) return;
+  auto anchor_origin = node_viewport_origin(ox->props.anchor);
+  if (!anchor_origin.has_value()) return;
+
+  const Bounds ab{anchor_origin->x,
+                  anchor_origin->y,
+                  anchor->yg_node ? YGNodeLayoutGetWidth(anchor->yg_node) : anchor->last_frame.width,
+                  anchor->yg_node ? YGNodeLayoutGetHeight(anchor->yg_node) : anchor->last_frame.height};
+
+  const float margin = std::max(0.0f, ox->props.viewport_margin);
+  const float vw = active_viewport.width;
+  const float vh = active_viewport.height;
+  const float max_avail_w = std::max(1.0f, vw - 2.0f * margin);
+  const float max_avail_h = std::max(1.0f, vh - 2.0f * margin);
+
+  // Measure the popover's own Yoga container (preserving its padding, borders, gap, and width/maxWidth).
+  YGNodeRef content = node.content_yg_node;
+  const Style& s = node.style;
+  auto set_border = [&](YGEdge edge, float w) {
+    YGNodeStyleSetBorder(content, edge, w > 0.0f ? w : YGUndefined);
+  };
+  set_border(YGEdgeTop, s.view.border_widths.top);
+  set_border(YGEdgeRight, s.view.border_widths.right);
+  set_border(YGEdgeBottom, s.view.border_widths.bottom);
+  set_border(YGEdgeLeft, s.view.border_widths.left);
+
+  if (s.width.unit == Dimension::Unit::Points) {
+    YGNodeStyleSetWidth(content, s.width.value);
+  } else if (s.width.unit == Dimension::Unit::Percent) {
+    YGNodeStyleSetWidth(content, s.width.value * 0.01f * vw);
+  } else {
+    YGNodeStyleSetWidthAuto(content);
+  }
+  if (s.height.unit == Dimension::Unit::Points) {
+    YGNodeStyleSetHeight(content, s.height.value);
+  } else if (s.height.unit == Dimension::Unit::Percent) {
+    YGNodeStyleSetHeight(content, s.height.value * 0.01f * vh);
+  } else {
+    YGNodeStyleSetHeightAuto(content);
+  }
+
+  float max_w = max_avail_w;
+  if (s.max_width.unit == Dimension::Unit::Points) {
+    max_w = std::min(max_w, s.max_width.value);
+  } else if (s.max_width.unit == Dimension::Unit::Percent) {
+    max_w = std::min(max_w, s.max_width.value * 0.01f * vw);
+  }
+  float max_h = max_avail_h;
+  if (s.max_height.unit == Dimension::Unit::Points) {
+    max_h = std::min(max_h, s.max_height.value);
+  } else if (s.max_height.unit == Dimension::Unit::Percent) {
+    max_h = std::min(max_h, s.max_height.value * 0.01f * vh);
+  }
+  YGNodeStyleSetMaxWidth(content, max_w);
+  YGNodeStyleSetMaxHeight(content, max_h);
+  if (s.min_width.unit == Dimension::Unit::Points) {
+    YGNodeStyleSetMinWidth(content, s.min_width.value);
+  } else {
+    YGNodeStyleSetMinWidth(content, YGUndefined);
+  }
+  if (s.min_height.unit == Dimension::Unit::Points) {
+    YGNodeStyleSetMinHeight(content, s.min_height.value);
+  } else {
+    YGNodeStyleSetMinHeight(content, YGUndefined);
+  }
+
+  YGNodeCalculateLayout(content, YGUndefined, YGUndefined, YGDirectionLTR);
+
+  const float pw = YGNodeLayoutGetWidth(content);
+  const float ph = YGNodeLayoutGetHeight(content);
+  if (!std::isfinite(pw) || !std::isfinite(ph) || pw <= 0.0f || ph <= 0.0f) {
+    ox->popover_frame = Bounds{};
+    return;
+  }
+
+  const float off = ox->props.offset;
+  const auto place = ox->props.placement;
+
+  auto align_axis = [](PopoverPlacement p, float a0, float a1, float size) -> float {
+    switch (p) {
+      case PopoverPlacement::BottomStart:
+      case PopoverPlacement::TopStart:
+      case PopoverPlacement::LeftStart:
+      case PopoverPlacement::RightStart:
+        return a0;
+      case PopoverPlacement::BottomEnd:
+      case PopoverPlacement::TopEnd:
+      case PopoverPlacement::LeftEnd:
+      case PopoverPlacement::RightEnd:
+        return a1 - size;
+      default:
+        return a0 + (a1 - a0 - size) * 0.5f;
+    }
+  };
+
+  float px = 0.0f;
+  float py = 0.0f;
+  if (place <= PopoverPlacement::TopEnd) {
+    px = align_axis(place, ab.x, ab.x + ab.width, pw);
+    float below = ab.y + ab.height + off;
+    float above = ab.y - off - ph;
+    bool bottom_pref = (place <= PopoverPlacement::BottomEnd);
+    py = bottom_pref ? below : above;
+    if (bottom_pref && py + ph > vh - margin && above >= margin) {
+      py = above;
+    } else if (!bottom_pref && py < margin && below + ph <= vh - margin) {
+      py = below;
+    }
+  } else {
+    py = align_axis(place, ab.y, ab.y + ab.height, ph);
+    float right = ab.x + ab.width + off;
+    float left = ab.x - off - pw;
+    bool right_pref = (place <= PopoverPlacement::RightEnd);
+    px = right_pref ? right : left;
+    if (right_pref && px + pw > vw - margin && left >= margin) {
+      px = left;
+    } else if (!right_pref && px < margin && right + pw <= vw - margin) {
+      px = right;
+    }
+  }
+
+  px = std::clamp(px, margin, std::max(margin, vw - margin - pw));
+  py = std::clamp(py, margin, std::max(margin, vh - margin - ph));
+  ox->popover_frame = Bounds{px, py, pw, ph};
 }
 
 void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
@@ -1539,9 +1829,18 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
   // 3. Event mask diff
   if (node.event_mask_dirty) {
     node.event_mask_dirty = false;
-    if (node.event_mask != node.last_event_mask) {
-      node.last_event_mask = node.event_mask;
-      batch.items.push_back(MountSetEventMask{node.id, node.event_mask});
+    EventMask eff_mask = node.event_mask;
+    if (node_wants_hover(node.id)) eff_mask.set(EventMask::kNativeHover, true);
+    if (node_wants_active(node.id)) eff_mask.set(EventMask::kNativeActive, true);
+    if (node.tag == Tag::Text) {
+      if (const auto* tx = get_extra<TextExtra>(node)) {
+        if (tx->has_interactive_spans) eff_mask.set(EventMask::kSpanPress, true);
+        if (tx->has_hover_spans) eff_mask.set(EventMask::kSpanHover, true);
+      }
+    }
+    if (eff_mask != node.last_event_mask) {
+      node.last_event_mask = eff_mask;
+      batch.items.push_back(MountSetEventMask{node.id, eff_mask});
     }
   }
 
@@ -1549,7 +1848,19 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
   bool width_changed = false;
   if (check_frame && node.yg_node && node.id != kRootNodeId) {
     Bounds frame;
-    if ((node.tag == Tag::Overlay || node.tag == Tag::Window) && node.content_yg_node) {
+    if (node.tag == Tag::Overlay && node.content_yg_node) {
+      const auto* ox = get_extra<OverlayExtra>(node);
+      if (ox && ox->props.anchor != kInvalidNodeId && !ox->props.modal) {
+        frame = ox->popover_frame;
+      } else {
+        frame = Bounds{
+            0.0f,
+            0.0f,
+            YGNodeLayoutGetWidth(node.content_yg_node),
+            YGNodeLayoutGetHeight(node.content_yg_node),
+        };
+      }
+    } else if (node.tag == Tag::Window && node.content_yg_node) {
       frame = Bounds{
           0.0f,
           0.0f,
@@ -1716,15 +2027,16 @@ void Core::emit_node_updates(Node& node, bool check_frame, MountBatch& batch) {
     Points w = node.yg_node ? YGNodeLayoutGetWidth(node.yg_node) : 0.0f;
     Points h = node.yg_node ? YGNodeLayoutGetHeight(node.yg_node) : 0.0f;
 
+    bool needs_geometry = eff_selectable || tx.has_interactive_spans || tx.has_hover_spans;
     bool needs_full_layout =
         node.text_layout_dirty || !tx.last_prepared_text ||
-        (eff_selectable && !tx.last_prepared_text->has_selection_geometry) ||
+        (needs_geometry && !tx.last_prepared_text->has_selection_geometry) ||
         (width_changed && std::fabs(w - tx.last_prepared_text->wrap_width) > 0.01f);
 
     if (needs_full_layout) {
       node.text_layout_dirty = false;
       node.text_color_dirty = false;
-      auto prepared = text_engine_->layout(tx.cached_attributed_text, w, h, eff_selectable);
+      auto prepared = text_engine_->layout(tx.cached_attributed_text, w, h, needs_geometry);
       if (!tx.last_prepared_text || !(*tx.last_prepared_text == *prepared)) {
         tx.last_prepared_text = prepared;
         batch.items.push_back(MountSetTextLayout{node.id, std::move(prepared)});
@@ -1970,7 +2282,19 @@ MountBatch Core::commit() {
   }
   pending_selection_updates_.clear();
 
+  for (auto& m : pending_menu_ops_) {
+    batch.items.push_back(std::move(m));
+  }
+  pending_menu_ops_.clear();
+
   return batch;
+}
+
+std::optional<SelectionChangeEvent> Core::take_pending_selection_event() {
+  if (!pending_selection_event_.has_value()) return std::nullopt;
+  auto ev = std::move(*pending_selection_event_);
+  pending_selection_event_.reset();
+  return ev;
 }
 
 bool Core::is_text_node_selectable(const Node& node) const noexcept {
@@ -2291,8 +2615,10 @@ void Core::invalidate_selection_for_node(NodeId id) {
 }
 
 void Core::clear_selection() {
-  if (selection_.scope_root == kInvalidNodeId && selection_.active_visuals.empty()) {
+  NodeId prev_scope = selection_.scope_root;
+  if (prev_scope == kInvalidNodeId && selection_.active_visuals.empty()) {
     selection_.dragging = false;
+    notify_selection_change();
     return;
   }
   selection_.scope_root = kInvalidNodeId;
@@ -2302,6 +2628,69 @@ void Core::clear_selection() {
   selection_.granularity = SelectionGranularity::Character;
   selection_.dragging = false;
   recompute_selection_visuals();
+  notify_selection_change(prev_scope);
+}
+
+void Core::notify_selection_change(NodeId cleared_scope) {
+  NodeId scope = selection_.scope_root != kInvalidNodeId ? selection_.scope_root : cleared_scope;
+  bool wants = false;
+  if (scope != kInvalidNodeId) {
+    if (const Node* sn = get_node(scope)) {
+      if (sn->tag == Tag::Selectable) {
+        if (const auto* sx = get_extra<SelectableExtra>(*sn)) {
+          wants = sx->props.has_on_selection_change;
+        }
+      } else if (sn->tag == Tag::Text) {
+        if (const auto* tx = get_extra<TextExtra>(*sn)) {
+          wants = tx->props.has_on_selection_change;
+        }
+      }
+    }
+  }
+  if (!wants) {
+    selection_.last_notified_empty = true;
+    return;
+  }
+
+  std::string text = selected_text();
+  Bounds union_rect{};
+  bool has_rect = false;
+  if (!text.empty()) {
+    for (const auto& [tid, vis] : selection_.active_visuals) {
+      if (vis.rects.empty()) continue;
+      auto orig = node_viewport_origin(tid);
+      if (!orig.has_value()) continue;
+      for (const auto& r : vis.rects) {
+        Bounds vb{orig->x + r.x, orig->y + r.y, r.width, r.height};
+        if (!has_rect) {
+          union_rect = vb;
+          has_rect = true;
+        } else {
+          float x0 = std::min(union_rect.x, vb.x);
+          float y0 = std::min(union_rect.y, vb.y);
+          float x1 = std::max(union_rect.x + union_rect.width, vb.x + vb.width);
+          float y1 = std::max(union_rect.y + union_rect.height, vb.y + vb.height);
+          union_rect = Bounds{x0, y0, x1 - x0, y1 - y0};
+        }
+      }
+    }
+  }
+
+  bool empty = text.empty();
+  bool bounds_same = (selection_.last_notified_has_bounds == has_rect) &&
+                     (!has_rect || union_rect.approx_equal(selection_.last_notified_bounds));
+  if (selection_.last_notified_empty == empty &&
+      selection_.last_notified_dragging == selection_.dragging &&
+      selection_.last_notified_text == text && bounds_same) {
+    return;
+  }
+  selection_.last_notified_empty = empty;
+  selection_.last_notified_text = text;
+  selection_.last_notified_has_bounds = has_rect;
+  selection_.last_notified_bounds = union_rect;
+  selection_.last_notified_dragging = selection_.dragging;
+  pending_selection_event_ =
+      SelectionChangeEvent{scope, std::move(text), union_rect, has_rect, selection_.dragging};
 }
 
 void Core::handle_pointer_down(NodeId hit_node, const PointerEvent& ev) {
@@ -2338,6 +2727,7 @@ void Core::handle_pointer_down(NodeId hit_node, const PointerEvent& ev) {
     selection_.pointer_id = ev.pointer_id;
     selection_.scroll_shift = scroll_shift;
     recompute_selection_visuals();
+    notify_selection_change();
     return;
   }
 
@@ -2368,6 +2758,7 @@ void Core::handle_pointer_down(NodeId hit_node, const PointerEvent& ev) {
   }
 
   recompute_selection_visuals();
+  notify_selection_change();
 }
 
 void Core::handle_pointer_move(NodeId hit_node, const PointerEvent& ev) {
@@ -2414,11 +2805,13 @@ void Core::handle_pointer_move(NodeId hit_node, const PointerEvent& ev) {
   }
 
   recompute_selection_visuals();
+  notify_selection_change();
 }
 
 void Core::handle_pointer_up(NodeId /*hit_node*/, const PointerEvent& ev) {
   if (selection_.dragging && selection_.pointer_id == ev.pointer_id) {
     selection_.dragging = false;
+    notify_selection_change();
   }
 }
 
@@ -2500,7 +2893,7 @@ std::optional<Point> Core::node_viewport_origin(NodeId id) const noexcept {
   const Node* node = get_node(id);
   if (!node) return std::nullopt;
   if (id == kRootNodeId) return Point{0.0f, 0.0f};
-  if (!node->has_last_frame) return std::nullopt;
+  if (!node->has_last_frame && !node->yg_node) return std::nullopt;
 
   Points ox = 0.0f;
   Points oy = 0.0f;
@@ -2509,6 +2902,10 @@ std::optional<Point> Core::node_viewport_origin(NodeId id) const noexcept {
     const Node* n = get_node(cur);
     if (!n) break;
     if (n->tag == Tag::Overlay || n->tag == Tag::Window) {
+      if (n->tag == Tag::Overlay && n->has_last_frame) {
+        ox += n->last_frame.x;
+        oy += n->last_frame.y;
+      }
       break;
     }
     if (cur != id && n->tag == Tag::Scroll) {
@@ -2517,7 +2914,10 @@ std::optional<Point> Core::node_viewport_origin(NodeId id) const noexcept {
         oy -= sx->last_scroll_offset.y;
       }
     }
-    if (n->has_last_frame) {
+    if (n->yg_node) {
+      ox += YGNodeLayoutGetLeft(n->yg_node);
+      oy += YGNodeLayoutGetTop(n->yg_node);
+    } else if (n->has_last_frame) {
       ox += n->last_frame.x;
       oy += n->last_frame.y;
     }
@@ -2652,23 +3052,35 @@ bool Core::is_input_node(NodeId id) const noexcept {
 void Core::set_focused_node(NodeId id) {
   if (focused_node_ == id) return;
   if (focused_node_ != kInvalidNodeId) {
-    if (Node* prev = get_node(focused_node_); prev && prev->tag == Tag::Input) {
-      auto& ix = ensure_extra<InputExtra>(*prev);
-      if (ix.focused) {
-        ix.focused = false;
-        ix.render_dirty = true;
-        mark_dirty_node(prev->id);
+    if (Node* prev = get_node(focused_node_)) {
+      if (prev->tag == Tag::Input) {
+        auto& ix = ensure_extra<InputExtra>(*prev);
+        if (ix.focused) {
+          ix.focused = false;
+          ix.render_dirty = true;
+          mark_dirty_node(prev->id);
+        }
+      }
+      if (prev->interaction && prev->interaction->focused) {
+        prev->interaction->focused = false;
+        recompute_interactive_style(*prev);
       }
     }
   }
   focused_node_ = id;
   if (focused_node_ != kInvalidNodeId) {
-    if (Node* next = get_node(focused_node_); next && next->tag == Tag::Input) {
-      auto& ix = ensure_extra<InputExtra>(*next);
-      if (!ix.focused) {
-        ix.focused = true;
-        ix.render_dirty = true;
-        mark_dirty_node(next->id);
+    if (Node* next = get_node(focused_node_)) {
+      if (next->tag == Tag::Input) {
+        auto& ix = ensure_extra<InputExtra>(*next);
+        if (!ix.focused) {
+          ix.focused = true;
+          ix.render_dirty = true;
+          mark_dirty_node(next->id);
+        }
+      }
+      if (next->interaction && !next->interaction->disabled && !next->interaction->focused) {
+        next->interaction->focused = true;
+        recompute_interactive_style(*next);
       }
     }
   }
@@ -2855,6 +3267,78 @@ bool Core::handle_input_scroll(NodeId id, Points dx, Points dy) {
     return true;
   }
   return false;
+}
+
+NodeId Core::hit_test_span_owner(NodeId text_node, Points local_x, Points local_y) const {
+  const Node* tn = get_node(text_node);
+  if (!tn || tn->tag != Tag::Text) return kInvalidNodeId;
+  const auto* tx = get_extra<TextExtra>(*tn);
+  if (!tx || !tx->last_prepared_text) return kInvalidNodeId;
+  const auto& prep = *tx->last_prepared_text;
+  if (prep.span_ranges.empty() || prep.lines.empty() || prep.clusters.empty()) {
+    return kInvalidNodeId;
+  }
+
+  // Require the point to fall within an actual line and cluster box (not trailing whitespace).
+  const TextLine* hit_line = nullptr;
+  for (const auto& ln : prep.lines) {
+    if (local_y >= ln.y && local_y <= ln.y + ln.height) {
+      hit_line = &ln;
+      break;
+    }
+  }
+  if (!hit_line) return kInvalidNodeId;
+
+  uint32_t off = UINT32_MAX;
+  for (const auto& cl : prep.clusters) {
+    if (cl.byte_start < hit_line->byte_start || cl.byte_end > hit_line->byte_end) continue;
+    if (local_x >= cl.x && local_x <= cl.x + cl.width) {
+      off = cl.byte_start;
+      break;
+    }
+  }
+  if (off == UINT32_MAX) return kInvalidNodeId;
+
+  size_t lo = 0;
+  size_t hi = prep.span_ranges.size();
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    const auto& r = prep.span_ranges[mid];
+    if (off < r.start_byte) hi = mid;
+    else if (off >= r.end_byte) lo = mid + 1;
+    else return r.owner_element;
+  }
+  return kInvalidNodeId;
+}
+
+NodeId Core::hit_test_span(NodeId text_node, Points local_x, Points local_y) const {
+  NodeId owner_id = hit_test_span_owner(text_node, local_x, local_y);
+  if (owner_id == kInvalidNodeId || owner_id == text_node) return kInvalidNodeId;
+  const Node* owner = get_node(owner_id);
+  return (owner && owner->event_mask.has(EventMask::kPress)) ? owner_id : kInvalidNodeId;
+}
+
+void Core::handle_span_hover(NodeId text_node, Points local_x, Points local_y, bool inside) {
+  Node* tn = get_node(text_node);
+  if (!tn || tn->tag != Tag::Text) return;
+  auto* tx = get_extra<TextExtra>(*tn);
+  if (!tx) return;
+
+  NodeId next_span = kInvalidNodeId;
+  if (inside && tx->has_hover_spans) {
+    NodeId owner_id = hit_test_span_owner(text_node, local_x, local_y);
+    if (owner_id != kInvalidNodeId && owner_id != text_node && node_wants_hover(owner_id)) {
+      next_span = owner_id;
+    }
+  }
+  if (tx->hovered_span == next_span) return;
+  if (tx->hovered_span != kInvalidNodeId) {
+    set_node_hovered(tx->hovered_span, false);
+  }
+  tx->hovered_span = next_span;
+  if (next_span != kInvalidNodeId) {
+    set_node_hovered(next_span, true);
+  }
 }
 
 std::optional<Bounds> Core::node_caret_rect(NodeId id, const InputProps* override_props) {

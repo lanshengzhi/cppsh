@@ -175,6 +175,15 @@ struct MountSetTextSelection {
   Color color = Color::transparent();
 };
 
+struct MountShowMenu {
+  uint64_t menu_id = 0;
+  std::shared_ptr<const PopupMenuOptions> options;
+};
+
+struct MountCloseMenu {
+  uint64_t menu_id = 0;
+};
+
 using MountItem = std::variant<MountCreateView,
                                MountInsertView,
                                MountRemoveView,
@@ -198,7 +207,9 @@ using MountItem = std::variant<MountCreateView,
                                MountSetFocus,
                                MountSetScrollOffset,
                                MountSetTextSelectable,
-                               MountSetTextSelection>;
+                               MountSetTextSelection,
+                               MountShowMenu,
+                               MountCloseMenu>;
 
 struct MountBatch {
   uint64_t commit_id = 0;

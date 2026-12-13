@@ -149,6 +149,10 @@ struct AtomTable {
   JSAtom textLength = JS_ATOM_NULL;
   JSAtom maximized = JS_ATOM_NULL;
   JSAtom fullscreen = JS_ATOM_NULL;
+  JSAtom text = JS_ATOM_NULL;
+  JSAtom dragging = JS_ATOM_NULL;
+  JSAtom bounds = JS_ATOM_NULL;
+  JSAtom pageBounds = JS_ATOM_NULL;
 
   void init(JSContext* ctx) {
     struct Entry {
@@ -307,6 +311,10 @@ struct AtomTable {
     textLength = intern("textLength");
     maximized = intern("maximized");
     fullscreen = intern("fullscreen");
+    text = intern("text");
+    dragging = intern("dragging");
+    bounds = intern("bounds");
+    pageBounds = intern("pageBounds");
   }
 
   void destroy(JSContext* ctx) {

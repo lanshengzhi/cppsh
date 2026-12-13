@@ -72,6 +72,8 @@ struct CppshViewData {
 
   // Gestures & Controllers & Resize
   GtkGesture* click_gesture = nullptr;
+  GtkGesture* active_gesture = nullptr;
+  bool active_pressed = false;
   GtkGesture* context_menu_gesture = nullptr;
   GtkEventController* pointer_ctrl = nullptr;
   GtkEventController* motion_ctrl = nullptr;
@@ -155,9 +157,17 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
       if (!run.background_color.is_transparent() && run.width > 0.0f && run.line_height > 0.0f) {
         GdkRGBA bg{run.background_color.r, run.background_color.g, run.background_color.b,
                    run.background_color.a};
-        graphene_rect_t bg_rect{{run.x, run.line_y}, {run.width, run.line_height}};
+        graphene_rect_t bg_rect{{run.x - run.bg_padding_x, run.line_y},
+                                {run.width + 2.0f * run.bg_padding_x, run.line_height}};
         if (GskRenderNode* bg_node = gsk_color_node_new(&bg, &bg_rect)) {
-          d->cached_text_bg_nodes.push_back(bg_node);
+          if (run.bg_radius > 0.0f) {
+            GskRoundedRect rr;
+            gsk_rounded_rect_init_from_rect(&rr, &bg_rect, run.bg_radius);
+            GskRenderNode* rounded = gsk_rounded_clip_node_new(bg_node, &rr);
+            gsk_render_node_unref(bg_node);
+            bg_node = rounded;
+          }
+          if (bg_node) d->cached_text_bg_nodes.push_back(bg_node);
         }
       }
     }
@@ -838,32 +848,103 @@ static void on_click_released(GtkGestureClick* gesture,
                               double y,
                               gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
-  if (!self->data || !self->data->callbacks.on_press) return;
+  if (!self->data) return;
   int w = gtk_widget_get_width(GTK_WIDGET(self));
   int h = gtk_widget_get_height(GTK_WIDGET(self));
   if (x >= 0.0 && y >= 0.0 && x <= static_cast<double>(w) && y <= static_cast<double>(h)) {
+    bool claimed = false;
     if (gtk_widget_get_focusable(GTK_WIDGET(self))) {
       gtk_widget_grab_focus(GTK_WIDGET(self));
     }
-    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-    self->data->callbacks.on_press(self->data->node_id);
+    if (self->data->event_mask.has(cppsh::EventMask::kSpanPress) &&
+        self->data->callbacks.on_span_press) {
+      self->data->callbacks.on_span_press(
+          self->data->node_id, static_cast<cppsh::Points>(x), static_cast<cppsh::Points>(y));
+      claimed = true;
+    }
+    if (self->data->event_mask.has(cppsh::EventMask::kPress) &&
+        self->data->callbacks.on_press) {
+      self->data->callbacks.on_press(self->data->node_id);
+      claimed = true;
+    }
+    if (claimed) {
+      gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    }
   }
 }
 
-static void on_motion_enter(GtkEventControllerMotion*, double, double, gpointer user_data) {
+static void on_motion_enter(GtkEventControllerMotion*, double x, double y, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
   if (!self->data) return;
+  if (self->data->event_mask.has(cppsh::EventMask::kNativeHover) &&
+      self->data->callbacks.on_native_hover) {
+    self->data->callbacks.on_native_hover(self->data->node_id, true);
+  }
+  if (self->data->event_mask.has(cppsh::EventMask::kSpanHover) &&
+      self->data->callbacks.on_span_hover) {
+    self->data->callbacks.on_span_hover(
+        self->data->node_id, static_cast<cppsh::Points>(x), static_cast<cppsh::Points>(y), true);
+  }
   if (self->data->event_mask.has(cppsh::EventMask::kHoverIn) && self->data->callbacks.on_hover_in) {
     self->data->callbacks.on_hover_in(self->data->node_id);
+  }
+}
+
+static void on_motion_move(GtkEventControllerMotion*, double x, double y, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data) return;
+  if (self->data->event_mask.has(cppsh::EventMask::kSpanHover) &&
+      self->data->callbacks.on_span_hover) {
+    self->data->callbacks.on_span_hover(
+        self->data->node_id, static_cast<cppsh::Points>(x), static_cast<cppsh::Points>(y), true);
   }
 }
 
 static void on_motion_leave(GtkEventControllerMotion*, gpointer user_data) {
   auto* self = CPPSH_VIEW(user_data);
   if (!self->data) return;
+  if (self->data->event_mask.has(cppsh::EventMask::kNativeHover) &&
+      self->data->callbacks.on_native_hover) {
+    self->data->callbacks.on_native_hover(self->data->node_id, false);
+  }
+  if (self->data->event_mask.has(cppsh::EventMask::kSpanHover) &&
+      self->data->callbacks.on_span_hover) {
+    self->data->callbacks.on_span_hover(self->data->node_id, -1.0f, -1.0f, false);
+  }
+  if (self->data->active_pressed) {
+    self->data->active_pressed = false;
+    if (self->data->callbacks.on_native_active) {
+      self->data->callbacks.on_native_active(self->data->node_id, false);
+    }
+  }
   if (self->data->event_mask.has(cppsh::EventMask::kHoverOut) &&
       self->data->callbacks.on_hover_out) {
     self->data->callbacks.on_hover_out(self->data->node_id);
+  }
+}
+
+static void on_active_gesture_pressed(GtkGestureClick*, int, double, double, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data || !self->data->callbacks.on_native_active) return;
+  self->data->active_pressed = true;
+  self->data->callbacks.on_native_active(self->data->node_id, true);
+}
+
+static void on_active_gesture_released(GtkGestureClick*, int, double, double, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data || !self->data->active_pressed) return;
+  self->data->active_pressed = false;
+  if (self->data->callbacks.on_native_active) {
+    self->data->callbacks.on_native_active(self->data->node_id, false);
+  }
+}
+
+static void on_active_gesture_cancel(GtkGesture*, GdkEventSequence*, gpointer user_data) {
+  auto* self = CPPSH_VIEW(user_data);
+  if (!self->data || !self->data->active_pressed) return;
+  self->data->active_pressed = false;
+  if (self->data->callbacks.on_native_active) {
+    self->data->callbacks.on_native_active(self->data->node_id, false);
   }
 }
 
@@ -1823,8 +1904,8 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
   d->event_mask = mask;
   d->callbacks = std::move(callbacks);
 
-  // Press
-  if (mask.has(EventMask::kPress)) {
+  // Press (including inline <Span onPress> inside a <Text> paragraph)
+  if (mask.has(EventMask::kPress) || mask.has(EventMask::kSpanPress)) {
     if (!d->click_gesture) {
       GtkGesture* gesture = gtk_gesture_click_new();
       gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_PRIMARY);
@@ -1837,6 +1918,26 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
       gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->click_gesture));
       d->click_gesture = nullptr;
     }
+  }
+
+  // Native active state tracking (for activeStyle without requiring a JS handler)
+  if (mask.has(EventMask::kNativeActive)) {
+    if (!d->active_gesture) {
+      GtkGesture* gesture = gtk_gesture_click_new();
+      gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(gesture), GDK_BUTTON_PRIMARY);
+      g_signal_connect(gesture, "pressed", G_CALLBACK(on_active_gesture_pressed), self);
+      g_signal_connect(gesture, "released", G_CALLBACK(on_active_gesture_released), self);
+      g_signal_connect(gesture, "cancel", G_CALLBACK(on_active_gesture_cancel), self);
+      gtk_widget_add_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(gesture));
+      d->active_gesture = gesture;
+    }
+  } else if (d->active_gesture) {
+    if (d->active_pressed) {
+      d->active_pressed = false;
+      if (d->callbacks.on_native_active) d->callbacks.on_native_active(d->node_id, false);
+    }
+    gtk_widget_remove_controller(GTK_WIDGET(self), GTK_EVENT_CONTROLLER(d->active_gesture));
+    d->active_gesture = nullptr;
   }
 
   // ContextMenu (secondary / right click)
@@ -1870,10 +1971,12 @@ void cppsh_view_set_event_mask(CppshView* self, EventMask mask, ViewEventCallbac
   cppsh_view_sync_cursor(self);
 
   // Hover (Motion controller)
-  bool wants_hover = mask.has(EventMask::kHoverIn) || mask.has(EventMask::kHoverOut);
+  bool wants_hover = mask.has(EventMask::kHoverIn) || mask.has(EventMask::kHoverOut) ||
+                     mask.has(EventMask::kNativeHover) || mask.has(EventMask::kSpanHover);
   if (wants_hover && !d->motion_ctrl) {
     GtkEventController* mctrl = gtk_event_controller_motion_new();
     g_signal_connect(mctrl, "enter", G_CALLBACK(on_motion_enter), self);
+    g_signal_connect(mctrl, "motion", G_CALLBACK(on_motion_move), self);
     g_signal_connect(mctrl, "leave", G_CALLBACK(on_motion_leave), self);
     gtk_widget_add_controller(GTK_WIDGET(self), mctrl);
     d->motion_ctrl = mctrl;
@@ -1936,6 +2039,15 @@ ViewKind cppsh_view_get_kind(CppshView* self) {
 bool cppsh_view_has_native_widget(CppshView* self) {
   if (!self || !self->data) return false;
   return self->data->native_widget != nullptr;
+}
+
+bool cppsh_view_is_modal_overlay(CppshView* self) noexcept {
+  return self && self->data && self->data->kind == cppsh::ViewKind::Overlay &&
+         self->data->overlay_props.modal;
+}
+
+bool cppsh_view_dismisses_on_outside_press(CppshView* self) noexcept {
+  return self && self->data && self->data->overlay_props.dismiss_on_outside_press;
 }
 
 bool cppsh_view_is_text_selectable(CppshView* self) noexcept {

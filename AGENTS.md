@@ -25,7 +25,7 @@
 ### Incremental `Core::commit()`
 - Classify style changes along three independent channels in `libs/core/src/core.cpp`: layout (`layout_equals`), visual (`ViewStyle`), and text metrics (`text_metrics_equal`). Visual-only and color-only updates bypass Yoga layout and full-tree traversal via `dirty_nodes_` / `dirty_texts_`.
 - Call `YGNodeMarkDirty` exclusively on leaf Yoga nodes with custom measure functions (`Tag::Text`, `Tag::Input`).
-- Keep `Core::Node` slim; place element-specific cold state in on-demand `ExtraData` (`TextExtra`, `ScrollExtra`, `InputExtra`, `ImageExtra`, `OverlayExtra`, `WindowExtra`, `NativeExtra`).
+- Keep `Core::Node` slim; place element-specific cold state in on-demand `ExtraData` (`TextExtra`, `ScrollExtra`, `InputExtra`, `ImageExtra`, `OverlayExtra`, `WindowExtra`, `NativeExtra`, `SelectableExtra`), and keep native interaction state styles (`hover`/`active`/`focus`/`disabled`) in the separate `Core::Node::interaction` (`InteractionExtra`) sidecar so they do not collide with tag-specific `ExtraData` and visual-only transitions stay on the `dirty_nodes_` / `dirty_texts_` fast path without entering QuickJS.
 
 ### QuickJS ownership, `AtomTable`, and `NodeId` recycling
 - Retain every C++-held `JSValue` in `JsRuntime::Impl::retained` or `signal_values` (traced by `gc_root_mark`), and release handles in `graph.on_cleanup(...)` so owner disposal frees all JS state (`libs/js/src/runtime_impl.hpp`).

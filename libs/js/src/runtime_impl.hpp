@@ -300,6 +300,11 @@ struct JsRuntime::Impl {
     uint32_t fn_handle = 0;
   };
 
+  struct PopupMenuHandlers {
+    std::unordered_map<std::string, uint32_t> select_handlers;
+    uint32_t close_handle = 0;
+  };
+
   struct WebSocketState {
     uint64_t id = 0;
     std::string url;
@@ -354,6 +359,7 @@ struct JsRuntime::Impl {
     bool provisional_focus = false;
   };
   std::vector<ModalOverlayEntry> modal_overlays;
+  std::vector<NodeId> nonmodal_overlays;
   std::unordered_map<NodeId, NodeId> overlay_pre_open_focus;
   uint32_t live_overlay_count = 0;
   std::unordered_map<NodeId, EventMask> event_masks;
@@ -377,6 +383,7 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, uint32_t> pointer_up_handlers;
   std::unordered_map<NodeId, uint32_t> context_menu_handlers;
   std::unordered_map<NodeId, uint32_t> file_drop_handlers;
+  std::unordered_map<NodeId, uint32_t> selection_change_handlers;
   std::unordered_map<int32_t, NodeId> pointer_captures;
 
   std::unordered_map<NodeId, TextProps> text_props;
@@ -388,6 +395,7 @@ struct JsRuntime::Impl {
   std::unordered_map<NodeId, OverlayProps> overlay_props;
   std::unordered_map<NodeId, WindowProps> window_props;
   std::unordered_map<NodeId, NativeProps> native_props;
+  std::unordered_map<NodeId, StateStyleSet> state_styles;
 
   std::unordered_map<NodeId, ParentChildren> parent_children;
   static constexpr uint8_t kDeadTag = 0xFF;
@@ -425,6 +433,8 @@ struct JsRuntime::Impl {
   std::unordered_map<uint64_t, PendingPromise> pending_promises;
   uint64_t next_host_sub_id = 1;
   std::unordered_map<uint64_t, HostSubscription> host_subscriptions;
+  uint64_t next_menu_id = 1;
+  std::unordered_map<uint64_t, PopupMenuHandlers> popup_menus;
   std::unordered_map<uint64_t, std::string> pending_copy_texts;
   uint64_t next_ws_id = 1;
   std::unordered_map<uint64_t, std::unique_ptr<WebSocketState>> websockets;
@@ -760,6 +770,7 @@ struct JsRuntime::Impl {
   static JSValue js_rt_cond(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_rt_each(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_host_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+  static JSValue js_popover_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_if_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_each_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
@@ -811,6 +822,26 @@ struct JsRuntime::Impl {
   static JSValue js_desktop_notify(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_desktop_window_action_magic(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
   static JSValue js_desktop_window_action(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static constexpr PopoverPlacement parse_popover_placement(std::string_view sv,
+                                                            PopoverPlacement fallback) noexcept {
+    if (sv == "bottom-start") return PopoverPlacement::BottomStart;
+    if (sv == "bottom") return PopoverPlacement::Bottom;
+    if (sv == "bottom-end") return PopoverPlacement::BottomEnd;
+    if (sv == "top-start") return PopoverPlacement::TopStart;
+    if (sv == "top") return PopoverPlacement::Top;
+    if (sv == "top-end") return PopoverPlacement::TopEnd;
+    if (sv == "right-start") return PopoverPlacement::RightStart;
+    if (sv == "right") return PopoverPlacement::Right;
+    if (sv == "right-end") return PopoverPlacement::RightEnd;
+    if (sv == "left-start") return PopoverPlacement::LeftStart;
+    if (sv == "left") return PopoverPlacement::Left;
+    if (sv == "left-end") return PopoverPlacement::LeftEnd;
+    return fallback;
+  }
+
+  static JSValue js_desktop_popup_menu(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  static JSValue js_desktop_close_menu(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+  void release_popup_menu(uint64_t menu_id);
 
   // ---- Streaming fetch API (fetch.cpp) ----
   struct FetchState;

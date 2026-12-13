@@ -18,6 +18,9 @@ add_executable(cppsh_tests
   test_multi_engine_isolation.cpp
   test_host_events.cpp
   test_input_paste_window.cpp
+  test_state_styles.cpp
+  test_popover_menu.cpp
+  test_selection_and_span.cpp
   test_ade_host.cpp
   test_pike_host.cpp
 )

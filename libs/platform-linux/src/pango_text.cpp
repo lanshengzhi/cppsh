@@ -511,6 +511,8 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
             gr.span_index = sidx;
             gr.color = span_style.color;
             gr.background_color = span_style.background_color;
+            gr.bg_padding_x = span_style.bg_padding_x;
+            gr.bg_radius = span_style.bg_radius;
             gr.decoration = span_style.text_decoration_line;
             gr.glyphs.reserve(static_cast<size_t>(gs->num_glyphs - i));
 
@@ -659,6 +661,8 @@ std::vector<GlyphRun> PangoTextEngine::extract_glyph_runs(PangoLayout* layout,
         gr.span_index = sidx;
         gr.color = span_style.color;
         gr.background_color = span_style.background_color;
+        gr.bg_padding_x = span_style.bg_padding_x;
+        gr.bg_radius = span_style.bg_radius;
         gr.decoration = span_style.text_decoration_line;
         gr.glyphs.reserve(static_cast<size_t>(gs->num_glyphs - i));
 
@@ -849,6 +853,28 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_with_metrics(const A
                          /*include_line_metrics=*/true);
 }
 
+namespace {
+
+void refresh_span_metadata(PreparedText& prep, const AttributedText& text) {
+  bool any_owner = false;
+  uint32_t acc = 0;
+  prep.span_ranges.clear();
+  for (size_t i = 0; i < text.spans.size(); ++i) {
+    if (i < prep.content.spans.size()) {
+      prep.content.spans[i].owner_element = text.spans[i].owner_element;
+    }
+    uint32_t next = acc + static_cast<uint32_t>(text.spans[i].text.size());
+    if (text.spans[i].owner_element != kInvalidNodeId) {
+      any_owner = true;
+      prep.span_ranges.push_back(TextSpanRange{acc, next, text.spans[i].owner_element});
+    }
+    acc = next;
+  }
+  if (!any_owner) prep.span_ranges.clear();
+}
+
+}  // namespace
+
 std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(
     const AttributedText& text,
     Points width,
@@ -880,7 +906,8 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(
         const auto& a = cached->content.spans[si].style;
         const auto& b = text.spans[si].style;
         if (a.color != b.color || a.background_color != b.background_color ||
-            a.text_decoration_line != b.text_decoration_line) {
+            a.text_decoration_line != b.text_decoration_line ||
+            a.bg_padding_x != b.bg_padding_x || a.bg_radius != b.bg_radius) {
           visuals_equal = false;
           break;
         }
@@ -890,7 +917,19 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(
           std::fabs(cached->wrap_width - width) <= 0.01f &&
           std::fabs(cached->measured_size.width - width) <= 0.01f &&
           std::fabs(cached->measured_size.height - height) <= 0.01f) {
-        return cached;
+        bool owners_match = (cached->content.spans.size() == text.spans.size());
+        if (owners_match) {
+          for (size_t si = 0; si < text.spans.size(); ++si) {
+            if (cached->content.spans[si].owner_element != text.spans[si].owner_element) {
+              owners_match = false;
+              break;
+            }
+          }
+        }
+        if (owners_match) return cached;
+        auto refreshed = std::make_shared<PreparedText>(*cached);
+        refresh_span_metadata(*refreshed, text);
+        return refreshed;
       }
 
       auto prepared = std::make_shared<PreparedText>();
@@ -917,10 +956,13 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(
             const auto& st = text.spans[r.span_index].style;
             r.color = st.color;
             r.background_color = st.background_color;
+            r.bg_padding_x = st.bg_padding_x;
+            r.bg_radius = st.bg_radius;
             r.decoration = st.text_decoration_line;
           }
         }
       }
+      refresh_span_metadata(*prepared, text);
       return prepared;
     }
   }
@@ -980,6 +1022,7 @@ std::shared_ptr<const PreparedText> PangoTextEngine::layout_internal(
       prepared->line_count = static_cast<uint32_t>(prepared->line_metrics.size());
     }
   }
+  refresh_span_metadata(*prepared, text);
 
   if (shaped_cache_.size() >= kMaxShapedCacheEntries) {
     shaped_cache_.clear();

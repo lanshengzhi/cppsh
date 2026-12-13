@@ -247,7 +247,20 @@ declare module "cppsh" {
     y: number;
   }
 
-  export interface CommonEvents {
+  export interface StateStyleProps {
+    /** Applied while the pointer is over the element (resolved natively without JS dispatch). */
+    hoverStyle?: StyleProp;
+    /** Applied while the primary pointer button is pressed on the element. */
+    activeStyle?: StyleProp;
+    /** Applied while the element has keyboard focus. */
+    focusStyle?: StyleProp;
+    /** Applied while `disabled` is true (wins over hover/active/focus). */
+    disabledStyle?: StyleProp;
+    /** Blocks press and focus interactions; pairs with `disabledStyle`. */
+    disabled?: boolean;
+  }
+
+  export interface CommonEvents extends StateStyleProps {
     onPress?: () => void;
     onHoverIn?: () => void;
     onHoverOut?: () => void;
@@ -270,12 +283,23 @@ declare module "cppsh" {
 
   export type EllipsizeMode = "tail" | "middle" | "start" | "clip";
 
+  export interface SelectionChangeEvent {
+    text: string;
+    /** Union bounding box of the selection in surface/window coordinates (null when empty). */
+    bounds: { x: number; y: number; width: number; height: number } | null;
+    /** Alias of `bounds` in root surface coordinates. */
+    pageBounds: { x: number; y: number; width: number; height: number } | null;
+    /** True while a pointer drag is actively extending the selection. */
+    dragging: boolean;
+  }
+
   export interface TextProps extends CommonEvents {
     style?: StyleProp;
     numberOfLines?: number;
     ellipsizeMode?: EllipsizeMode;
     selectable?: boolean;
     selectionColor?: string;
+    onSelectionChange?: (event: SelectionChangeEvent) => void;
     children?: JSX.Children;
   }
 
@@ -284,10 +308,12 @@ declare module "cppsh" {
     enabled?: boolean;
     selectable?: boolean;
     selectionColor?: string;
+    onSelectionChange?: (event: SelectionChangeEvent) => void;
     children?: JSX.Children;
   }
 
-  export interface SpanProps {
+  /** Inline run inside <Text>; supports onPress hit-testing and pill backgrounds via backgroundColor + borderRadius + paddingHorizontal. */
+  export interface SpanProps extends CommonEvents {
     style?: StyleProp;
     children?: JSX.Children;
   }
@@ -350,11 +376,41 @@ declare module "cppsh" {
     resizeMode?: "contain" | "cover" | "stretch" | "center";
   }
 
+  export type PopoverPlacement =
+    | "bottom-start"
+    | "bottom"
+    | "bottom-end"
+    | "top-start"
+    | "top"
+    | "top-end"
+    | "right-start"
+    | "right"
+    | "right-end"
+    | "left-start"
+    | "left"
+    | "left-end";
+
   export interface OverlayProps extends CommonEvents {
     style?: StyleProp;
     modal?: boolean;
     dismissOnOutsidePress?: boolean;
     backdropColor?: string;
+    /** Anchor element for non-modal popovers (positions, flips, and clamps the content to the viewport). */
+    anchor?: ElementHandle | null;
+    placement?: PopoverPlacement;
+    offset?: number;
+    viewportMargin?: number;
+    onDismiss?: () => void;
+    children?: JSX.Children;
+  }
+
+  export interface PopoverProps extends CommonEvents {
+    style?: StyleProp;
+    anchor?: ElementHandle | null;
+    placement?: PopoverPlacement;
+    offset?: number;
+    viewportMargin?: number;
+    dismissOnOutsidePress?: boolean;
     onDismiss?: () => void;
     children?: JSX.Children;
   }
@@ -423,6 +479,8 @@ declare module "cppsh" {
   export function Image(props: ImageProps): JSX.Element;
   export function Icon(props: IconProps): JSX.Element;
   export function Overlay(props: OverlayProps): JSX.Element;
+  /** Non-modal anchored overlay with automatic flipping/clamping and pass-through outside clicks. */
+  export function Popover(props: PopoverProps): JSX.Element;
   export function Native(props: NativeProps): JSX.Element;
   export function Selectable(props: SelectableProps): JSX.Element;
   export function List<T>(props: ListProps<T>): JSX.Element;
@@ -527,6 +585,38 @@ declare module "cppsh/desktop" {
   }
 
   export type WindowTarget = string | ElementHandle;
+
+  export type MenuItemKind = "item" | "separator" | "submenu";
+
+  export interface MenuItem {
+    /** Stable identifier (defaults to `item-<index>`). */
+    id?: string;
+    label?: string;
+    shortcut?: string;
+    type?: MenuItemKind;
+    checked?: boolean;
+    enabled?: boolean;
+    submenu?: MenuItem[];
+    onSelect?: () => void;
+  }
+
+  export interface PopupMenuOptions {
+    anchor?: ElementHandle | null;
+    /** Viewport coordinates when no anchor element is supplied. */
+    x?: number;
+    y?: number;
+    width?: number;
+    height?: number;
+    placement?: PopoverPlacement;
+    offset?: number;
+    items: MenuItem[];
+    onClose?: () => void;
+  }
+
+  /** Shows a native GtkPopoverMenu with nested submenus and checkable items; returns a menu id. */
+  export function popupMenu(options: PopupMenuOptions): number;
+  /** Closes a popup menu by id (or all popup menus when omitted). */
+  export function closeMenu(menuId?: number): void;
 
   export function Window(props: WindowProps): JSX.Element;
   export function openFileDialog(options?: OpenFileDialogOptions): Promise<string[] | null>;

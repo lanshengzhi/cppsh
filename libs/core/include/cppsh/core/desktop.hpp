@@ -10,6 +10,34 @@
 
 namespace cppsh {
 
+enum class MenuItemKind : uint8_t {
+  Item = 0,
+  Separator = 1,
+  Submenu = 2,
+};
+
+struct MenuItem {
+  std::string id;
+  std::string label;
+  std::string shortcut;
+  MenuItemKind kind = MenuItemKind::Item;
+  bool checked = false;
+  bool enabled = true;
+  std::vector<MenuItem> submenu;
+
+  bool operator==(const MenuItem&) const = default;
+};
+
+struct PopupMenuOptions {
+  NodeId anchor = kInvalidNodeId;
+  std::optional<Bounds> anchor_rect;
+  std::vector<MenuItem> items;
+  PopoverPlacement placement = PopoverPlacement::BottomStart;
+  Points offset = 4.0f;
+
+  bool operator==(const PopupMenuOptions&) const = default;
+};
+
 enum class TitlebarStyle : uint8_t {
   Default = 0,
   Custom = 1,

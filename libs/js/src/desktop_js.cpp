@@ -87,7 +87,75 @@ bool parse_window_action_name(std::string_view name, WindowAction& out) noexcept
   return false;
 }
 
+std::vector<MenuItem> parse_menu_items_and_handlers(
+    JSContext* ctx,
+    JSValueConst arr,
+    uint32_t& next_auto_id,
+    std::unordered_map<std::string, uint32_t>& select_handlers,
+    const std::function<uint32_t(JSValueConst)>& retain_fn) {
+  std::vector<MenuItem> out;
+  if (!JS_IsArray(arr)) return out;
+  JSValue lv = JS_GetPropertyStr(ctx, arr, "length");
+  uint32_t len = 0;
+  if (JS_ToUint32(ctx, &len, lv) == 0) {
+    out.reserve(len);
+    for (uint32_t i = 0; i < len; ++i) {
+      JSValue item = JS_GetPropertyUint32(ctx, arr, i);
+      if (JS_IsObject(item) && !JS_IsNull(item)) {
+        MenuItem m;
+        m.id = "item-" + std::to_string(next_auto_id++);
+        JSValue id_v = JS_GetPropertyStr(ctx, item, "id");
+        if (JS_IsString(id_v)) m.id = js_to_std_string(ctx, id_v);
+        JS_FreeValue(ctx, id_v);
+        JSValue type_v = JS_GetPropertyStr(ctx, item, "type");
+        if (JS_IsString(type_v)) {
+          const std::string tv = js_to_std_string(ctx, type_v);
+          if (tv == "separator") m.kind = MenuItemKind::Separator;
+          else if (tv == "submenu") m.kind = MenuItemKind::Submenu;
+        }
+        JS_FreeValue(ctx, type_v);
+        JSValue label_v = JS_GetPropertyStr(ctx, item, "label");
+        if (JS_IsString(label_v)) m.label = js_to_std_string(ctx, label_v);
+        JS_FreeValue(ctx, label_v);
+        JSValue sc_v = JS_GetPropertyStr(ctx, item, "shortcut");
+        if (JS_IsString(sc_v)) m.shortcut = js_to_std_string(ctx, sc_v);
+        JS_FreeValue(ctx, sc_v);
+        JSValue chk_v = JS_GetPropertyStr(ctx, item, "checked");
+        m.checked = JS_ToBool(ctx, chk_v) > 0;
+        JS_FreeValue(ctx, chk_v);
+        JSValue en_v = JS_GetPropertyStr(ctx, item, "enabled");
+        m.enabled = JS_IsUndefined(en_v) ? true : (JS_ToBool(ctx, en_v) > 0);
+        JS_FreeValue(ctx, en_v);
+        JSValue sel_v = JS_GetPropertyStr(ctx, item, "onSelect");
+        if (JS_IsFunction(ctx, sel_v)) {
+          select_handlers[m.id] = retain_fn(sel_v);
+        }
+        JS_FreeValue(ctx, sel_v);
+        JSValue sub_v = JS_GetPropertyStr(ctx, item, "submenu");
+        if (JS_IsArray(sub_v)) {
+          m.submenu = parse_menu_items_and_handlers(
+              ctx, sub_v, next_auto_id, select_handlers, retain_fn);
+          m.kind = MenuItemKind::Submenu;
+        }
+        JS_FreeValue(ctx, sub_v);
+        out.push_back(std::move(m));
+      }
+      JS_FreeValue(ctx, item);
+    }
+  }
+  JS_FreeValue(ctx, lv);
+  return out;
+}
+
 }  // namespace
+
+void JsRuntime::Impl::release_popup_menu(uint64_t menu_id) {
+  auto it = popup_menus.find(menu_id);
+  if (it == popup_menus.end()) return;
+  for (auto& [_, h] : it->second.select_handlers) release(h);
+  release(it->second.close_handle);
+  popup_menus.erase(it);
+}
 
 void JsRuntime::Impl::settle_desktop_promise_internal(uint64_t promise_id,
                                                       const DesktopAsyncResult& result) {
@@ -496,6 +564,91 @@ JSValue JsRuntime::Impl::js_desktop_window_action(JSContext* ctx,
   return self->dispatch_window_action_js(action, argc - 1, argc > 1 ? argv + 1 : nullptr);
 }
 
+JSValue JsRuntime::Impl::js_desktop_popup_menu(JSContext* ctx,
+                                               JSValueConst /*this_val*/,
+                                               int argc,
+                                               JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  if (argc < 1 || !JS_IsObject(argv[0]) || JS_IsNull(argv[0])) {
+    return JS_ThrowTypeError(ctx, "popupMenu expects an options object");
+  }
+
+  PopupMenuOptions opts;
+  JSValue anchor_v = JS_GetPropertyStr(ctx, argv[0], "anchor");
+  opts.anchor = self->unwrap_node(anchor_v);
+  JS_FreeValue(ctx, anchor_v);
+
+  JSValue x_v = JS_GetPropertyStr(ctx, argv[0], "x");
+  JSValue y_v = JS_GetPropertyStr(ctx, argv[0], "y");
+  JSValue w_v = JS_GetPropertyStr(ctx, argv[0], "width");
+  JSValue h_v = JS_GetPropertyStr(ctx, argv[0], "height");
+  double x = 0, y = 0, w = 0, h = 0;
+  if (JS_ToFloat64(ctx, &x, x_v) == 0 && JS_ToFloat64(ctx, &y, y_v) == 0 &&
+      std::isfinite(x) && std::isfinite(y)) {
+    JS_ToFloat64(ctx, &w, w_v);
+    JS_ToFloat64(ctx, &h, h_v);
+    opts.anchor_rect = Bounds{static_cast<float>(x),
+                              static_cast<float>(y),
+                              static_cast<float>(std::max(0.0, w)),
+                              static_cast<float>(std::max(0.0, h))};
+  }
+  JS_FreeValue(ctx, x_v);
+  JS_FreeValue(ctx, y_v);
+  JS_FreeValue(ctx, w_v);
+  JS_FreeValue(ctx, h_v);
+
+  JSValue place_v = JS_GetPropertyStr(ctx, argv[0], "placement");
+  if (JS_IsString(place_v)) {
+    opts.placement =
+        parse_popover_placement(js_to_std_string(ctx, place_v), PopoverPlacement::BottomStart);
+  }
+  JS_FreeValue(ctx, place_v);
+
+  JSValue off_v = JS_GetPropertyStr(ctx, argv[0], "offset");
+  double off = 4.0;
+  if (JS_ToFloat64(ctx, &off, off_v) == 0 && std::isfinite(off)) {
+    opts.offset = static_cast<float>(off);
+  }
+  JS_FreeValue(ctx, off_v);
+
+  JSValue items_v = JS_GetPropertyStr(ctx, argv[0], "items");
+  uint64_t menu_id = self->next_menu_id++;
+  PopupMenuHandlers handlers;
+  uint32_t next_auto_id = 0;
+  opts.items = parse_menu_items_and_handlers(
+      ctx, items_v, next_auto_id, handlers.select_handlers,
+      [self](JSValueConst fn) { return self->retain(fn); });
+  JS_FreeValue(ctx, items_v);
+
+  JSValue close_v = JS_GetPropertyStr(ctx, argv[0], "onClose");
+  if (JS_IsFunction(ctx, close_v)) {
+    handlers.close_handle = self->retain(close_v);
+  }
+  JS_FreeValue(ctx, close_v);
+
+  self->popup_menus[menu_id] = std::move(handlers);
+  self->graph.on_cleanup([self, menu_id]() { self->release_popup_menu(menu_id); });
+
+  self->ops.push_back(OpShowMenu{menu_id, std::make_shared<const PopupMenuOptions>(std::move(opts))});
+  return JS_NewFloat64(ctx, static_cast<double>(menu_id));
+}
+
+JSValue JsRuntime::Impl::js_desktop_close_menu(JSContext* ctx,
+                                               JSValueConst /*this_val*/,
+                                               int argc,
+                                               JSValueConst* argv) {
+  auto* self = from_ctx(ctx);
+  uint64_t menu_id = 0;
+  if (argc >= 1 && JS_IsNumber(argv[0])) {
+    double id = 0.0;
+    if (JS_ToFloat64(ctx, &id, argv[0]) == 0 && id > 0) {
+      menu_id = static_cast<uint64_t>(id);
+    }
+  }
+  self->ops.push_back(OpCloseMenu{menu_id});
+  return JS_UNDEFINED;
+}
+
 int JsRuntime::Impl::init_mod_desktop(JSContext* ctx, JSModuleDef* m) {
   JS_SetModuleExport(ctx,
                      m,
@@ -546,6 +699,10 @@ int JsRuntime::Impl::init_mod_desktop(JSContext* ctx, JSModuleDef* m) {
 
   JS_SetModuleExport(
       ctx, m, "windowAction", JS_NewCFunction(ctx, &Impl::js_desktop_window_action, "windowAction", 2));
+  JS_SetModuleExport(
+      ctx, m, "popupMenu", JS_NewCFunction(ctx, &Impl::js_desktop_popup_menu, "popupMenu", 1));
+  JS_SetModuleExport(
+      ctx, m, "closeMenu", JS_NewCFunction(ctx, &Impl::js_desktop_close_menu, "closeMenu", 1));
   return 0;
 }
 

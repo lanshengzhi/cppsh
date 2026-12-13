@@ -26,6 +26,7 @@ struct TextProps {
   EllipsizeMode ellipsize_mode = EllipsizeMode::Tail;
   std::optional<bool> selectable;  // nullopt => inherit from enclosing <Selectable> (false otherwise)
   std::optional<Color> selection_color;
+  bool has_on_selection_change = false;
 
   constexpr bool operator==(const TextProps&) const = default;
 };
@@ -33,8 +34,17 @@ struct TextProps {
 struct SelectableProps {
   bool enabled = true;
   std::optional<Color> selection_color;
+  bool has_on_selection_change = false;
 
   constexpr bool operator==(const SelectableProps&) const = default;
+};
+
+struct SelectionChangeEvent {
+  NodeId scope_root = kInvalidNodeId;
+  std::string text;
+  Bounds bounds;
+  bool has_bounds = false;
+  bool dragging = false;
 };
 
 struct InputProps {
@@ -90,6 +100,12 @@ struct OverlayProps {
   bool modal = true;
   bool dismiss_on_outside_press = true;
   Color backdrop_color = Color::rgba(0.0f, 0.0f, 0.0f, 0.35f);
+  // When set (typically via <Popover> / non-modal <Overlay>), positions the overlay's content
+  // relative to the anchor's viewport rect with automatic flipping and viewport clamping.
+  NodeId anchor = kInvalidNodeId;
+  PopoverPlacement placement = PopoverPlacement::BottomStart;
+  Points offset = 6.0f;
+  Points viewport_margin = 8.0f;
 
   bool operator==(const OverlayProps&) const = default;
 };
@@ -192,6 +208,39 @@ struct OpCreateTemplate {
 struct OpSetStyle {
   NodeId id = kInvalidNodeId;
   Style style;
+};
+
+// Optional per-state style overrides (resolved natively in Core without JS dispatch).
+struct StateStyleSet {
+  Style hover;
+  Style active;
+  Style focus;
+  Style disabled;
+  bool has_hover = false;
+  bool has_active = false;
+  bool has_focus = false;
+  bool has_disabled = false;
+
+  bool operator==(const StateStyleSet&) const = default;
+};
+
+struct OpSetStateStyles {
+  NodeId id = kInvalidNodeId;
+  std::shared_ptr<const StateStyleSet> styles;
+};
+
+struct OpSetDisabled {
+  NodeId id = kInvalidNodeId;
+  bool disabled = false;
+};
+
+struct OpShowMenu {
+  uint64_t menu_id = 0;
+  std::shared_ptr<const struct PopupMenuOptions> options;
+};
+
+struct OpCloseMenu {
+  uint64_t menu_id = 0;  // 0 => close all popup menus
 };
 
 struct OpSetText {
@@ -297,6 +346,10 @@ using Op = std::variant<OpCreateElement,
                         OpCreateText,
                         OpCreateTemplate,
                         OpSetStyle,
+                        OpSetStateStyles,
+                        OpSetDisabled,
+                        OpShowMenu,
+                        OpCloseMenu,
                         OpSetText,
                         OpSetTextProps,
                         OpSetSelectableProps,

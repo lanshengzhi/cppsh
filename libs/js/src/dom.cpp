@@ -34,6 +34,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   if (was_overlay && live_overlay_count > 0) {
     --live_overlay_count;
   }
+  state_styles.erase(id);
   clear_node_tag(id);
 
   release_handler(press_handlers, id);
@@ -56,6 +57,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
   release_handler(pointer_up_handlers, id);
   release_handler(context_menu_handlers, id);
   release_handler(file_drop_handlers, id);
+  release_handler(selection_change_handlers, id);
   for (auto it = pointer_captures.begin(); it != pointer_captures.end();) {
     if (it->second == id) {
       ops.push_back(OpSetPointerCapture{id, it->first, false});
@@ -357,6 +359,64 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     }
     if (focusable && !modal_overlays.empty()) {
       check_provisional_modal_focus(id);
+    }
+    return;
+  }
+
+  if (key == "hoverStyle" || key == "activeStyle" || key == "focusStyle" ||
+      key == "disabledStyle") {
+    bool present = JS_IsObject(val) && !JS_IsNull(val);
+    auto& ss = state_styles[id];
+    Style decoded = present ? detail::decode_style_value(ctx, val, atoms, nullptr) : Style{};
+    if (key == "hoverStyle") {
+      ss.hover = std::move(decoded);
+      ss.has_hover = present;
+    } else if (key == "activeStyle") {
+      ss.active = std::move(decoded);
+      ss.has_active = present;
+    } else if (key == "focusStyle") {
+      ss.focus = std::move(decoded);
+      ss.has_focus = present;
+    } else {
+      ss.disabled = std::move(decoded);
+      ss.has_disabled = present;
+    }
+    if (!ss.has_hover && !ss.has_active && !ss.has_focus && !ss.has_disabled) {
+      state_styles.erase(id);
+      ops.push_back(OpSetStateStyles{id, nullptr});
+    } else {
+      ops.push_back(OpSetStateStyles{id, std::make_shared<const StateStyleSet>(ss)});
+    }
+    return;
+  }
+
+  if (key == "disabled") {
+    ops.push_back(OpSetDisabled{id, JS_ToBool(ctx, val) > 0});
+    return;
+  }
+
+  if (key == "onSelectionChange") {
+    bool is_fn = JS_IsFunction(ctx, val);
+    if (is_fn) {
+      auto it = selection_change_handlers.find(id);
+      if (it != selection_change_handlers.end()) set_retained(it->second, val);
+      else selection_change_handlers[id] = retain(val);
+    } else {
+      release_handler(selection_change_handlers, id);
+    }
+    Tag t = get_node_tag(id);
+    if (t == Tag::Selectable) {
+      auto& sp = selectable_props[id];
+      if (sp.has_on_selection_change != is_fn) {
+        sp.has_on_selection_change = is_fn;
+        ops.push_back(OpSetSelectableProps{id, sp});
+      }
+    } else if (t == Tag::Text) {
+      auto& tp = text_props[id];
+      if (tp.has_on_selection_change != is_fn) {
+        tp.has_on_selection_change = is_fn;
+        ops.push_back(OpSetTextProps{id, tp});
+      }
     }
     return;
   }
@@ -725,13 +785,43 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
         ov.backdrop_color = *c;
         changed = true;
       }
+    } else if (key == "anchor") {
+      NodeId aid = unwrap_node(val);
+      if (ov.anchor != aid) {
+        ov.anchor = aid;
+        changed = true;
+      }
+    } else if (key == "placement" && JS_IsString(val)) {
+      const std::string sv = js_to_std_string(ctx, val);
+      PopoverPlacement p = parse_popover_placement(sv, ov.placement);
+      if (ov.placement != p) {
+        ov.placement = p;
+        changed = true;
+      }
+    } else if (key == "offset" && JS_IsNumber(val)) {
+      double off = 0.0;
+      if (JS_ToFloat64(ctx, &off, val) == 0 && std::isfinite(off)) {
+        ov.offset = static_cast<float>(off);
+        changed = true;
+      }
+    } else if (key == "viewportMargin" && JS_IsNumber(val)) {
+      double m = 0.0;
+      if (JS_ToFloat64(ctx, &m, val) == 0 && std::isfinite(m)) {
+        ov.viewport_margin = static_cast<float>(m);
+        changed = true;
+      }
     }
     if (changed) ops.push_back(OpSetOverlayProps{id, ov});
     if (prev_modal != ov.modal && is_attached_to_root(id)) {
       if (ov.modal) {
+        std::erase(nonmodal_overlays, id);
         activate_modal_overlay(id);
       } else {
         deactivate_modal_overlay(id);
+        if (std::find(nonmodal_overlays.begin(), nonmodal_overlays.end(), id) ==
+            nonmodal_overlays.end()) {
+          nonmodal_overlays.push_back(id);
+        }
       }
     }
     return;
@@ -1588,6 +1678,46 @@ JSValue JsRuntime::Impl::js_host_component(JSContext* ctx,
     JS_FreeValue(ctx, deferred_ref);
   }
   return self->wrap_node(id);
+}
+
+JSValue JsRuntime::Impl::js_popover_component(JSContext* ctx,
+                                              JSValueConst /*this_val*/,
+                                              int argc,
+                                              JSValueConst* argv) {
+  JSValue props = JS_NewObject(ctx);
+  // Set Popover defaults before copying caller props so caller overrides (e.g. dismissOnOutsidePress: false) win.
+  JS_DefinePropertyValueStr(ctx, props, "dismissOnOutsidePress", JS_TRUE, JS_PROP_C_W_E);
+  JS_DefinePropertyValueStr(ctx, props, "backdropColor", JS_NewString(ctx, "transparent"), JS_PROP_C_W_E);
+  if (argc >= 1 && JS_IsObject(argv[0]) && !JS_IsNull(argv[0])) {
+    JSPropertyEnum* props_enum = nullptr;
+    uint32_t count = 0;
+    if (JS_GetOwnPropertyNames(
+            ctx, &props_enum, &count, argv[0], JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
+      for (uint32_t i = 0; i < count; ++i) {
+        JSPropertyDescriptor desc;
+        if (JS_GetOwnProperty(ctx, &desc, argv[0], props_enum[i].atom) > 0) {
+          // Delete any pre-populated default so DefinePropertyGetSet / DefinePropertyValue succeeds cleanly.
+          JS_DeleteProperty(ctx, props, props_enum[i].atom, 0);
+          if (JS_IsFunction(ctx, desc.getter) || JS_IsFunction(ctx, desc.setter)) {
+            JS_DefinePropertyGetSet(
+                ctx, props, props_enum[i].atom, desc.getter, desc.setter, desc.flags);
+            JS_FreeValue(ctx, desc.value);
+          } else {
+            JS_DefinePropertyValue(ctx, props, props_enum[i].atom, desc.value, desc.flags);
+            JS_FreeValue(ctx, desc.getter);
+            JS_FreeValue(ctx, desc.setter);
+          }
+        }
+        JS_FreeAtom(ctx, props_enum[i].atom);
+      }
+      js_free(ctx, props_enum);
+    }
+  }
+  // <Popover> is always non-modal.
+  JS_SetPropertyStr(ctx, props, "modal", JS_FALSE);
+  JSValue res = js_host_component(ctx, JS_UNDEFINED, 1, &props, static_cast<int>(Tag::Overlay));
+  JS_FreeValue(ctx, props);
+  return res;
 }
 
 JSValue JsRuntime::Impl::js_if_component(JSContext* ctx,

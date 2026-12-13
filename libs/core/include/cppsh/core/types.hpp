@@ -31,6 +31,21 @@ enum class ColorScheme : uint8_t {
   Dark = 1,
 };
 
+enum class PopoverPlacement : uint8_t {
+  BottomStart = 0,
+  Bottom = 1,
+  BottomEnd = 2,
+  TopStart = 3,
+  Top = 4,
+  TopEnd = 5,
+  RightStart = 6,
+  Right = 7,
+  RightEnd = 8,
+  LeftStart = 9,
+  Left = 10,
+  LeftEnd = 11,
+};
+
 struct Color {
   float r = 0.0f;
   float g = 0.0f;
@@ -161,6 +176,10 @@ struct EventMask {
   static constexpr uint32_t kFileDrop = 1u << 17;
   static constexpr uint32_t kPaste = 1u << 18;
   static constexpr uint32_t kBoundsChange = 1u << 19;
+  static constexpr uint32_t kNativeHover = 1u << 20;
+  static constexpr uint32_t kNativeActive = 1u << 21;
+  static constexpr uint32_t kSpanPress = 1u << 22;
+  static constexpr uint32_t kSpanHover = 1u << 23;
 
   constexpr bool operator==(const EventMask&) const = default;
 

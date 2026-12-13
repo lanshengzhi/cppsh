@@ -283,6 +283,11 @@ void JsRuntime::Impl::on_subtree_attached(NodeId child) {
     if (!is_node_alive(cur)) continue;
     if (is_overlay_modal(cur)) {
       activate_modal_overlay(cur);
+    } else if (has_node_tag(cur) && get_node_tag(cur) == Tag::Overlay) {
+      if (std::find(nonmodal_overlays.begin(), nonmodal_overlays.end(), cur) ==
+          nonmodal_overlays.end()) {
+        nonmodal_overlays.push_back(cur);
+      }
     }
     if (cur < node_children.size()) {
       const auto& kids = node_children[cur];
@@ -307,6 +312,10 @@ void JsRuntime::Impl::on_subtree_attached(NodeId child) {
 }
 
 void JsRuntime::Impl::on_subtree_detached(NodeId child) {
+  if (!nonmodal_overlays.empty()) {
+    std::erase_if(nonmodal_overlays,
+                  [&](NodeId ov) { return ov == child || is_descendant_of(ov, child); });
+  }
   if (modal_overlays.empty()) return;
   // Deactivate from top of stack down so nested modals unwind cleanly.
   std::vector<NodeId> to_deactivate;
@@ -534,6 +543,8 @@ int JsRuntime::Impl::init_mod_cppsh(JSContext* ctx, JSModuleDef* m) {
   export_host("Image", Tag::Image);
   export_host("Icon", Tag::Icon);
   export_host("Overlay", Tag::Overlay);
+  JS_SetModuleExport(
+      ctx, m, "Popover", JS_NewCFunction(ctx, &Impl::js_popover_component, "Popover", 1));
   export_host("Native", Tag::Native);
   export_host("Selectable", Tag::Selectable);
 
@@ -657,6 +668,7 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
                             "Image",
                             "Icon",
                             "Overlay",
+                            "Popover",
                             "Native",
                             "Selectable",
                             "List",
@@ -705,7 +717,9 @@ JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_n
                             "fullscreenWindow",
                             "unfullscreenWindow",
                             "requestAttention",
-                            "windowAction"}) {
+                            "windowAction",
+                            "popupMenu",
+                            "closeMenu"}) {
       JS_AddModuleExport(ctx, m, exp);
     }
     return m;
@@ -856,6 +870,7 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
 JsRuntime::Impl::~Impl() {
   shutdown_fetch_api();
   modal_overlays.clear();
+  nonmodal_overlays.clear();
   overlay_pre_open_focus.clear();
   focused_node = kInvalidNodeId;
   if (mount_owner.has_value()) {
@@ -873,6 +888,9 @@ JsRuntime::Impl::~Impl() {
   host_subscriptions.clear();
   pending_copy_texts.clear();
   cleanup_websockets();
+  while (!popup_menus.empty()) {
+    release_popup_menu(popup_menus.begin()->first);
+  }
 
   for (auto& v : signal_values) {
     JS_FreeValue(ctx, v);
@@ -906,6 +924,7 @@ JsRuntime::Impl::~Impl() {
   pointer_up_handlers.clear();
   context_menu_handlers.clear();
   file_drop_handlers.clear();
+  selection_change_handlers.clear();
   pointer_captures.clear();
 
   JSValue global = JS_GetGlobalObject(ctx);
@@ -1551,6 +1570,23 @@ JsEvalResult JsRuntime::Impl::dispatch_key_event(NodeId node_id,
           JS_FreeValue(ctx, res);
         }
       }
+    } else if (key_event.key == "Escape" && !nonmodal_overlays.empty()) {
+      NodeId top_pop = nonmodal_overlays.back();
+      if (auto dit = dismiss_handlers.find(top_pop); dit != dismiss_handlers.end()) {
+        JSValueConst fn = get_retained(dit->second);
+        if (JS_IsFunction(ctx, fn)) {
+          JSValue fn_dup = JS_DupValue(ctx, fn);
+          JSValue res = JS_UNDEFINED;
+          graph.batch([&]() { res = JS_Call(ctx, fn_dup, JS_UNDEFINED, 0, nullptr); });
+          JS_FreeValue(ctx, fn_dup);
+          if (JS_IsException(res)) {
+            out.ok = false;
+            out.error = format_js_exception(ctx);
+            return out;
+          }
+          JS_FreeValue(ctx, res);
+        }
+      }
     } else if (apply_input_default && has_node_tag(target) && get_node_tag(target) == Tag::Input) {
       auto& ip = input_props[target];
       if (ip.editable) {
@@ -1760,6 +1796,87 @@ JsEvalResult JsRuntime::dispatch_file_drop(NodeId node_id, const FileDropEvent& 
   JS_FreeValue(impl_->ctx, ev);
   if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
   JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_selection_change(const SelectionChangeEvent& event) {
+  NodeId cur = event.scope_root;
+  uint32_t handle = 0;
+  for (int depth = 0; depth < 512 && cur != kInvalidNodeId; ++depth) {
+    auto it = impl_->selection_change_handlers.find(cur);
+    if (it != impl_->selection_change_handlers.end()) {
+      handle = it->second;
+      break;
+    }
+    if (cur == kRootNodeId) break;
+    cur = impl_->get_node_parent(cur);
+  }
+  if (handle == 0) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(handle);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+
+  const auto& atoms = impl_->atoms;
+  JSValue bounds = JS_NULL;
+  if (event.has_bounds) {
+    bounds = JS_NewObject(impl_->ctx);
+    JS_DefinePropertyValue(impl_->ctx, bounds, atoms.x, JS_NewFloat64(impl_->ctx, event.bounds.x), JS_PROP_C_W_E);
+    JS_DefinePropertyValue(impl_->ctx, bounds, atoms.y, JS_NewFloat64(impl_->ctx, event.bounds.y), JS_PROP_C_W_E);
+    JS_DefinePropertyValue(impl_->ctx, bounds, atoms.width, JS_NewFloat64(impl_->ctx, event.bounds.width), JS_PROP_C_W_E);
+    JS_DefinePropertyValue(impl_->ctx, bounds, atoms.height, JS_NewFloat64(impl_->ctx, event.bounds.height), JS_PROP_C_W_E);
+  }
+
+  JSValue ev = JS_NewObject(impl_->ctx);
+  JS_DefinePropertyValue(
+      impl_->ctx, ev, atoms.text, JS_NewStringLen(impl_->ctx, event.text.data(), event.text.size()), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, atoms.dragging, JS_NewBool(impl_->ctx, event.dragging ? 1 : 0), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, atoms.bounds, JS_DupValue(impl_->ctx, bounds), JS_PROP_C_W_E);
+  JS_DefinePropertyValue(impl_->ctx, ev, atoms.pageBounds, bounds, JS_PROP_C_W_E);
+
+  JSValue fn_dup = JS_DupValue(impl_->ctx, fn);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn_dup, JS_UNDEFINED, 1, &ev); });
+  JS_FreeValue(impl_->ctx, fn_dup);
+  JS_FreeValue(impl_->ctx, ev);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_menu_select(uint64_t menu_id, std::string_view item_id) {
+  auto it = impl_->popup_menus.find(menu_id);
+  if (it == impl_->popup_menus.end()) return JsEvalResult{true, {}};
+  auto hit = it->second.select_handlers.find(std::string(item_id));
+  if (hit == it->second.select_handlers.end()) return JsEvalResult{true, {}};
+  JSValueConst fn = impl_->get_retained(hit->second);
+  if (!JS_IsFunction(impl_->ctx, fn)) return JsEvalResult{true, {}};
+  JSValue fn_dup = JS_DupValue(impl_->ctx, fn);
+  JSValue res = JS_UNDEFINED;
+  impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn_dup, JS_UNDEFINED, 0, nullptr); });
+  JS_FreeValue(impl_->ctx, fn_dup);
+  if (JS_IsException(res)) return JsEvalResult{false, format_js_exception(impl_->ctx)};
+  JS_FreeValue(impl_->ctx, res);
+  return drain_jobs();
+}
+
+JsEvalResult JsRuntime::dispatch_menu_close(uint64_t menu_id) {
+  auto it = impl_->popup_menus.find(menu_id);
+  if (it == impl_->popup_menus.end()) return JsEvalResult{true, {}};
+  uint32_t close_h = it->second.close_handle;
+  JSValue fn_dup =
+      close_h != 0 ? JS_DupValue(impl_->ctx, impl_->get_retained(close_h)) : JS_UNDEFINED;
+  impl_->release_popup_menu(menu_id);
+  JsEvalResult out{true, {}};
+  if (JS_IsFunction(impl_->ctx, fn_dup)) {
+    JSValue res = JS_UNDEFINED;
+    impl_->graph.batch([&]() { res = JS_Call(impl_->ctx, fn_dup, JS_UNDEFINED, 0, nullptr); });
+    if (JS_IsException(res)) {
+      out = JsEvalResult{false, format_js_exception(impl_->ctx)};
+    } else {
+      JS_FreeValue(impl_->ctx, res);
+    }
+  }
+  JS_FreeValue(impl_->ctx, fn_dup);
+  if (!out.ok) return out;
   return drain_jobs();
 }
 

@@ -220,6 +220,7 @@ void decode_single_style_obj(JSContext* ctx,
           else if (sv == "column") s.flex_direction = FlexDirection::Column;
           else if (sv == "row-reverse") s.flex_direction = FlexDirection::RowReverse;
           else if (sv == "column-reverse") s.flex_direction = FlexDirection::ColumnReverse;
+          s.explicit_mask |= kExplicitFlexDirection;
         }
         break;
       case StyleKey::JustifyContent:
@@ -231,6 +232,7 @@ void decode_single_style_obj(JSContext* ctx,
           else if (sv == "space-between") s.justify_content = JustifyContent::SpaceBetween;
           else if (sv == "space-around") s.justify_content = JustifyContent::SpaceAround;
           else if (sv == "space-evenly") s.justify_content = JustifyContent::SpaceEvenly;
+          s.explicit_mask |= kExplicitJustifyContent;
         }
         break;
       case StyleKey::AlignItems:
@@ -241,6 +243,7 @@ void decode_single_style_obj(JSContext* ctx,
           else if (sv == "center") s.align_items = AlignItems::Center;
           else if (sv == "flex-end" || sv == "end") s.align_items = AlignItems::FlexEnd;
           else if (sv == "baseline") s.align_items = AlignItems::Baseline;
+          s.explicit_mask |= kExplicitAlignItems;
         }
         break;
       case StyleKey::AlignSelf:
@@ -252,6 +255,7 @@ void decode_single_style_obj(JSContext* ctx,
           else if (sv == "center") s.align_self = AlignSelf::Center;
           else if (sv == "flex-end" || sv == "end") s.align_self = AlignSelf::FlexEnd;
           else if (sv == "baseline") s.align_self = AlignSelf::Baseline;
+          s.explicit_mask |= kExplicitAlignSelf;
         }
         break;
       case StyleKey::FlexWrap:
@@ -260,6 +264,7 @@ void decode_single_style_obj(JSContext* ctx,
           if (sv == "nowrap") s.flex_wrap = FlexWrap::NoWrap;
           else if (sv == "wrap") s.flex_wrap = FlexWrap::Wrap;
           else if (sv == "wrap-reverse") s.flex_wrap = FlexWrap::WrapReverse;
+          s.explicit_mask |= kExplicitFlexWrap;
         }
         break;
       case StyleKey::Position:
@@ -267,6 +272,7 @@ void decode_single_style_obj(JSContext* ctx,
           auto sv = str.view();
           if (sv == "absolute") s.position = PositionType::Absolute;
           else if (sv == "relative") s.position = PositionType::Relative;
+          s.explicit_mask |= kExplicitPosition;
         }
         break;
       case StyleKey::Top:
@@ -284,7 +290,10 @@ void decode_single_style_obj(JSContext* ctx,
       case StyleKey::ZIndex:
         if (JS_IsNumber(v)) {
           int32_t z = 0;
-          if (JS_ToInt32(ctx, &z, v) == 0) s.z_index = z;
+          if (JS_ToInt32(ctx, &z, v) == 0) {
+            s.z_index = z;
+            s.explicit_mask |= kExplicitZIndex;
+          }
         }
         break;
       case StyleKey::Gap:
@@ -361,67 +370,69 @@ void decode_single_style_obj(JSContext* ctx,
           if (auto c = Color::parse(str.view())) {
             s.view.background_color = *c;
             s.inline_background_color = *c;
+            s.explicit_mask |= kExplicitBackgroundColor;
           }
         }
         break;
       case StyleKey::BorderRadius:
-        if (read_float(ctx, v, f)) br_all = f;
+        if (read_float(ctx, v, f)) { br_all = f; s.explicit_mask |= kExplicitBorderRadii; }
         break;
       case StyleKey::BorderTopLeftRadius:
-        if (read_float(ctx, v, f)) br_tl = f;
+        if (read_float(ctx, v, f)) { br_tl = f; s.explicit_mask |= kExplicitBorderRadii; }
         break;
       case StyleKey::BorderTopRightRadius:
-        if (read_float(ctx, v, f)) br_tr = f;
+        if (read_float(ctx, v, f)) { br_tr = f; s.explicit_mask |= kExplicitBorderRadii; }
         break;
       case StyleKey::BorderBottomRightRadius:
-        if (read_float(ctx, v, f)) br_br = f;
+        if (read_float(ctx, v, f)) { br_br = f; s.explicit_mask |= kExplicitBorderRadii; }
         break;
       case StyleKey::BorderBottomLeftRadius:
-        if (read_float(ctx, v, f)) br_bl = f;
+        if (read_float(ctx, v, f)) { br_bl = f; s.explicit_mask |= kExplicitBorderRadii; }
         break;
       case StyleKey::BorderWidth:
-        if (read_float(ctx, v, f)) bw_all = f;
+        if (read_float(ctx, v, f)) { bw_all = f; s.explicit_mask |= kExplicitBorderWidths; }
         break;
       case StyleKey::BorderTopWidth:
-        if (read_float(ctx, v, f)) bw_t = f;
+        if (read_float(ctx, v, f)) { bw_t = f; s.explicit_mask |= kExplicitBorderWidths; }
         break;
       case StyleKey::BorderRightWidth:
-        if (read_float(ctx, v, f)) bw_r = f;
+        if (read_float(ctx, v, f)) { bw_r = f; s.explicit_mask |= kExplicitBorderWidths; }
         break;
       case StyleKey::BorderBottomWidth:
-        if (read_float(ctx, v, f)) bw_b = f;
+        if (read_float(ctx, v, f)) { bw_b = f; s.explicit_mask |= kExplicitBorderWidths; }
         break;
       case StyleKey::BorderLeftWidth:
-        if (read_float(ctx, v, f)) bw_l = f;
+        if (read_float(ctx, v, f)) { bw_l = f; s.explicit_mask |= kExplicitBorderWidths; }
         break;
       case StyleKey::BorderColor:
         if (ScopedJsStr str(ctx, v); str) {
-          if (auto c = Color::parse(str.view())) bc_all = *c;
+          if (auto c = Color::parse(str.view())) { bc_all = *c; s.explicit_mask |= kExplicitBorderColors; }
         }
         break;
       case StyleKey::BorderTopColor:
         if (ScopedJsStr str(ctx, v); str) {
-          if (auto c = Color::parse(str.view())) bc_t = *c;
+          if (auto c = Color::parse(str.view())) { bc_t = *c; s.explicit_mask |= kExplicitBorderColors; }
         }
         break;
       case StyleKey::BorderRightColor:
         if (ScopedJsStr str(ctx, v); str) {
-          if (auto c = Color::parse(str.view())) bc_r = *c;
+          if (auto c = Color::parse(str.view())) { bc_r = *c; s.explicit_mask |= kExplicitBorderColors; }
         }
         break;
       case StyleKey::BorderBottomColor:
         if (ScopedJsStr str(ctx, v); str) {
-          if (auto c = Color::parse(str.view())) bc_b = *c;
+          if (auto c = Color::parse(str.view())) { bc_b = *c; s.explicit_mask |= kExplicitBorderColors; }
         }
         break;
       case StyleKey::BorderLeftColor:
         if (ScopedJsStr str(ctx, v); str) {
-          if (auto c = Color::parse(str.view())) bc_l = *c;
+          if (auto c = Color::parse(str.view())) { bc_l = *c; s.explicit_mask |= kExplicitBorderColors; }
         }
         break;
       case StyleKey::Opacity:
         if (read_float(ctx, v, f)) {
           s.view.opacity = f;
+          s.explicit_mask |= kExplicitOpacity;
         } else if (JS_IsObject(v)) {
           try_extract_anim(ctx, v, AnimProp::Opacity, atoms, out_anim);
         }
@@ -431,11 +442,13 @@ void decode_single_style_obj(JSContext* ctx,
           auto sv = str.view();
           if (sv == "hidden") s.view.overflow = Overflow::Hidden;
           else if (sv == "visible") s.view.overflow = Overflow::Visible;
+          s.explicit_mask |= kExplicitOverflow;
         }
         break;
       case StyleKey::BoxShadow:
         if (ScopedJsStr str(ctx, v); str) {
           s.view.box_shadow = parse_box_shadow_string(str.view());
+          s.explicit_mask |= kExplicitBoxShadow;
         } else if (JS_IsObject(v)) {
           BoxShadow bs;
           JSValue ox = JS_GetProperty(ctx, v, atoms.offsetX);
@@ -459,10 +472,12 @@ void decode_single_style_obj(JSContext* ctx,
           JS_FreeValue(ctx, col);
           JS_FreeValue(ctx, ins);
           if (!bs.color.is_transparent()) s.view.box_shadow = bs;
+          s.explicit_mask |= kExplicitBoxShadow;
         }
         break;
       case StyleKey::Focusable:
         s.view.focusable = JS_ToBool(ctx, v) > 0;
+        s.explicit_mask |= kExplicitFocusable;
         break;
       case StyleKey::Cursor:
         if (ScopedJsStr str(ctx, v); str) {
@@ -476,6 +491,7 @@ void decode_single_style_obj(JSContext* ctx,
           else if (sv == "grab") s.view.cursor = Cursor::Grab;
           else if (sv == "grabbing") s.view.cursor = Cursor::Grabbing;
           else if (sv == "not-allowed") s.view.cursor = Cursor::NotAllowed;
+          s.explicit_mask |= kExplicitCursor;
         }
         break;
       case StyleKey::Transform:
@@ -533,6 +549,7 @@ void decode_single_style_obj(JSContext* ctx,
           } else if (sv == "none") {
             s.text_decoration_line = TextDecorationLine::None;
           }
+          s.explicit_mask |= kExplicitTextDecorationLine;
         }
         break;
       case StyleKey::LetterSpacing:

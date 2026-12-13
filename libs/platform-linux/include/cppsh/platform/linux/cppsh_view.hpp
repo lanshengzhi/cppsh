@@ -23,12 +23,16 @@ namespace cppsh::linux_platform {
 
 struct ViewEventCallbacks {
   std::function<void(NodeId)> on_press;
+  std::function<void(NodeId, Points, Points)> on_span_press;
+  std::function<void(NodeId, Points, Points, bool)> on_span_hover;
   std::function<void(NodeId, std::string)> on_change_text;
   std::function<void(NodeId, std::string)> on_submit;
   std::function<void(NodeId, ScrollMetrics)> on_scroll;
   std::function<void(NodeId)> on_dismiss;
   std::function<void(NodeId)> on_hover_in;
   std::function<void(NodeId)> on_hover_out;
+  std::function<void(NodeId, bool)> on_native_hover;
+  std::function<void(NodeId, bool)> on_native_active;
   std::function<void(NodeId)> on_focus;
   std::function<void(NodeId)> on_blur;
   std::function<void(NodeId, PointerEvent)> on_pointer_down;
@@ -137,6 +141,8 @@ void cppsh_view_set_resize_callback(CppshView* self, std::function<void(Size)> o
 [[nodiscard]] NodeId cppsh_view_get_node_id(CppshView* self);
 [[nodiscard]] ViewKind cppsh_view_get_kind(CppshView* self);
 [[nodiscard]] bool cppsh_view_has_native_widget(CppshView* self);
+[[nodiscard]] bool cppsh_view_is_modal_overlay(CppshView* self) noexcept;
+[[nodiscard]] bool cppsh_view_dismisses_on_outside_press(CppshView* self) noexcept;
 [[nodiscard]] bool cppsh_view_is_text_selectable(CppshView* self) noexcept;
 [[nodiscard]] bool cppsh_view_has_pointer_down_handler(CppshView* self) noexcept;
 [[nodiscard]] const char* cppsh_cursor_to_gtk_name(Cursor cursor) noexcept;

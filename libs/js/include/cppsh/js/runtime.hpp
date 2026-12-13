@@ -165,6 +165,9 @@ class JsRuntime {
   JsEvalResult dispatch_pointer_up(NodeId node_id, const PointerEvent& event);
   JsEvalResult dispatch_context_menu(NodeId node_id, const ContextMenuEvent& event);
   JsEvalResult dispatch_file_drop(NodeId node_id, const FileDropEvent& event);
+  JsEvalResult dispatch_menu_select(uint64_t menu_id, std::string_view item_id);
+  JsEvalResult dispatch_menu_close(uint64_t menu_id);
+  JsEvalResult dispatch_selection_change(const SelectionChangeEvent& event);
 
   [[nodiscard]] NodeId pointer_capture_target(int32_t pointer_id) const noexcept;
 

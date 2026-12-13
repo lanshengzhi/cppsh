@@ -195,11 +195,31 @@ void settle_dynamic_lists(Core& core, JsRuntime& js, MountBatch& batch) {
   }
 }
 
+void deliver_selection_events(Core& core, JsRuntime& js, MountBatch& batch) {
+  // Selection changes are produced and consumed entirely on the Engine thread (no GTK round-trip).
+  for (int iter = 0; iter < 8; ++iter) {
+    auto ev = core.take_pending_selection_event();
+    if (!ev.has_value()) break;
+    auto res = js.dispatch_selection_change(*ev);
+    auto ops = js.take_ops();
+    if (!ops.empty()) {
+      core.apply(ops);
+      MountBatch extra = core.commit();
+      settle_dynamic_lists(core, js, extra);
+      for (auto& item : extra.items) {
+        batch.items.push_back(std::move(item));
+      }
+    }
+    (void)res;
+  }
+}
+
 MountBatch commit_and_settle(Core& core, JsRuntime& js) {
   auto ops = js.take_ops();
   core.apply(ops);
   MountBatch batch = core.commit();
   settle_dynamic_lists(core, js, batch);
+  deliver_selection_events(core, js, batch);
   return batch;
 }
 
@@ -407,7 +427,25 @@ TurnResult HeadlessEngine::reload_module(std::string_view source, std::string_vi
 
 TurnResult HeadlessEngine::dispatch_press(NodeId node_id) {
   TurnResult res;
+  if (core_.is_node_disabled(node_id)) return res;
   res.js = js_->dispatch_press(node_id);
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_span_press(NodeId text_node, Points x, Points y) {
+  TurnResult res;
+  NodeId span = core_.hit_test_span(text_node, x, y);
+  if (span != kInvalidNodeId && !core_.is_node_disabled(span)) {
+    res.js = js_->dispatch_press(span);
+  }
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_span_hover(NodeId text_node, Points x, Points y, bool inside) {
+  TurnResult res;
+  core_.handle_span_hover(text_node, x, y, inside);
   res.batch = commit_and_settle(core_, *js_);
   return res;
 }
@@ -567,6 +605,7 @@ TurnResult HeadlessEngine::dispatch_key_up(NodeId node_id, const KeyEvent& key_e
 
 TurnResult HeadlessEngine::dispatch_hover_in(NodeId node_id) {
   TurnResult res;
+  core_.set_node_hovered(node_id, true);
   res.js = js_->dispatch_hover_in(node_id);
   res.batch = commit_and_settle(core_, *js_);
   return res;
@@ -574,13 +613,29 @@ TurnResult HeadlessEngine::dispatch_hover_in(NodeId node_id) {
 
 TurnResult HeadlessEngine::dispatch_hover_out(NodeId node_id) {
   TurnResult res;
+  core_.set_node_hovered(node_id, false);
   res.js = js_->dispatch_hover_out(node_id);
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_native_hover(NodeId node_id, bool hovered) {
+  TurnResult res;
+  core_.set_node_hovered(node_id, hovered);
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_native_active(NodeId node_id, bool pressed) {
+  TurnResult res;
+  core_.set_node_pressed(node_id, pressed);
   res.batch = commit_and_settle(core_, *js_);
   return res;
 }
 
 TurnResult HeadlessEngine::dispatch_focus(NodeId node_id) {
   TurnResult res;
+  if (core_.is_node_disabled(node_id)) return res;
   res.js = js_->dispatch_focus(node_id);
   auto ops = js_->take_ops();
   core_.apply(ops);
@@ -620,6 +675,7 @@ TurnResult HeadlessEngine::dispatch_pointer_down(NodeId node_id,
     }
     core_.handle_input_pointer_down(node_id, ev.x, ev.y, ev.shift, effective_click_count);
   } else if (js_->pointer_capture_target(ev.pointer_id) == kInvalidNodeId) {
+    if (ev.button == 0) core_.set_node_pressed(node_id, true);
     core_.handle_pointer_down(node_id, ev);
     if (core_.is_selecting(ev.pointer_id) && core_.is_input_node(js_->focused_node())) {
       auto br = js_->blur_focused();
@@ -664,6 +720,7 @@ TurnResult HeadlessEngine::dispatch_pointer_up(NodeId node_id, const PointerEven
   res.js = js_->dispatch_pointer_up(node_id, adjusted);
   auto ops = js_->take_ops();
   core_.apply(ops);
+  core_.set_node_pressed(target, false);
   if (core_.is_input_node(target)) {
     core_.handle_input_pointer_up(target);
   }
@@ -697,6 +754,20 @@ TurnResult HeadlessEngine::dispatch_window_bounds_change(NodeId window_id,
                                                          const WindowBounds& bounds) {
   TurnResult res;
   res.js = js_->dispatch_window_bounds_change(window_id, bounds);
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_menu_select(uint64_t menu_id, std::string_view item_id) {
+  TurnResult res;
+  res.js = js_->dispatch_menu_select(menu_id, item_id);
+  res.batch = commit_and_settle(core_, *js_);
+  return res;
+}
+
+TurnResult HeadlessEngine::dispatch_menu_close(uint64_t menu_id) {
+  TurnResult res;
+  res.js = js_->dispatch_menu_close(menu_id);
   res.batch = commit_and_settle(core_, *js_);
   return res;
 }
@@ -843,6 +914,28 @@ void Engine::dispatch_press(NodeId node_id) {
   inbox_->push(CmdPress{node_id});
 }
 
+void Engine::dispatch_span_press(NodeId text_node, Points x, Points y) {
+  inbox_->push(CmdSpanPress{text_node, x, y});
+}
+
+void Engine::dispatch_span_hover(NodeId text_node, Points x, Points y, bool inside) {
+  {
+    std::lock_guard lock(inbox_->mu);
+    if (inbox_->stopped) return;
+    if (!inbox_->queue.empty()) {
+      if (auto* prev = std::get_if<CmdSpanHover>(&inbox_->queue.back());
+          prev && prev->text_node == text_node) {
+        prev->x = x;
+        prev->y = y;
+        prev->inside = inside;
+        return;
+      }
+    }
+    inbox_->queue.push_back(CmdSpanHover{text_node, x, y, inside});
+  }
+  inbox_->cv.notify_one();
+}
+
 void Engine::dispatch_change_text(NodeId node_id, std::string text) {
   inbox_->push(CmdChangeText{node_id, std::move(text)});
 }
@@ -893,6 +986,26 @@ void Engine::dispatch_hover_in(NodeId node_id) {
 
 void Engine::dispatch_hover_out(NodeId node_id) {
   inbox_->push(CmdHoverOut{node_id});
+}
+
+void Engine::dispatch_native_hover(NodeId node_id, bool hovered) {
+  {
+    std::lock_guard lock(inbox_->mu);
+    if (inbox_->stopped) return;
+    if (!inbox_->queue.empty()) {
+      if (auto* prev = std::get_if<CmdNativeHover>(&inbox_->queue.back());
+          prev && prev->node_id == node_id) {
+        prev->hovered = hovered;
+        return;
+      }
+    }
+    inbox_->queue.push_back(CmdNativeHover{node_id, hovered});
+  }
+  inbox_->cv.notify_one();
+}
+
+void Engine::dispatch_native_active(NodeId node_id, bool pressed) {
+  inbox_->push(CmdNativeActive{node_id, pressed});
 }
 
 void Engine::dispatch_focus(NodeId node_id) {
@@ -964,6 +1077,14 @@ void Engine::dispatch_window_bounds_change(NodeId window_id, WindowBounds bounds
     inbox_->queue.push_back(CmdWindowBounds{window_id, bounds});
   }
   inbox_->cv.notify_one();
+}
+
+void Engine::dispatch_menu_select(uint64_t menu_id, std::string item_id) {
+  inbox_->push(CmdMenuSelect{menu_id, std::move(item_id)});
+}
+
+void Engine::dispatch_menu_close(uint64_t menu_id) {
+  inbox_->push(CmdMenuClose{menu_id});
 }
 
 void Engine::emit_host_event(std::string module, std::string event, NativeValue payload) {
@@ -1333,7 +1454,18 @@ void Engine::thread_main() {
           }
         }
       } else if (auto* press = std::get_if<CmdPress>(&cmd)) {
-        report_eval(js->dispatch_press(press->node_id), false);
+        if (!core.is_node_disabled(press->node_id)) {
+          report_eval(js->dispatch_press(press->node_id), false);
+          needs_commit = true;
+        }
+      } else if (auto* sp = std::get_if<CmdSpanPress>(&cmd)) {
+        NodeId span = core.hit_test_span(sp->text_node, sp->x, sp->y);
+        if (span != kInvalidNodeId && !core.is_node_disabled(span)) {
+          report_eval(js->dispatch_press(span), false);
+          needs_commit = true;
+        }
+      } else if (auto* sh = std::get_if<CmdSpanHover>(&cmd)) {
+        core.handle_span_hover(sh->text_node, sh->x, sh->y, sh->inside);
         needs_commit = true;
       } else if (auto* chg = std::get_if<CmdChangeText>(&cmd)) {
         report_eval(js->dispatch_change_text(chg->node_id, chg->text), false);
@@ -1469,19 +1601,29 @@ void Engine::thread_main() {
         report_eval(js->dispatch_key_up(ku->node_id, ku->key_event), false);
         needs_commit = true;
       } else if (auto* hi = std::get_if<CmdHoverIn>(&cmd)) {
+        core.set_node_hovered(hi->node_id, true);
         report_eval(js->dispatch_hover_in(hi->node_id), false);
         needs_commit = true;
       } else if (auto* ho = std::get_if<CmdHoverOut>(&cmd)) {
+        core.set_node_hovered(ho->node_id, false);
         report_eval(js->dispatch_hover_out(ho->node_id), false);
         needs_commit = true;
-      } else if (auto* foc = std::get_if<CmdFocus>(&cmd)) {
-        report_eval(js->dispatch_focus(foc->node_id), false);
-        {
-          auto ops = js->take_ops();
-          core.apply(ops);
-        }
-        core.set_focused_node(js->focused_node());
+      } else if (auto* nh = std::get_if<CmdNativeHover>(&cmd)) {
+        core.set_node_hovered(nh->node_id, nh->hovered);
         needs_commit = true;
+      } else if (auto* na = std::get_if<CmdNativeActive>(&cmd)) {
+        core.set_node_pressed(na->node_id, na->pressed);
+        needs_commit = true;
+      } else if (auto* foc = std::get_if<CmdFocus>(&cmd)) {
+        if (!core.is_node_disabled(foc->node_id)) {
+          report_eval(js->dispatch_focus(foc->node_id), false);
+          {
+            auto ops = js->take_ops();
+            core.apply(ops);
+          }
+          core.set_focused_node(js->focused_node());
+          needs_commit = true;
+        }
       } else if (auto* bl = std::get_if<CmdBlur>(&cmd)) {
         report_eval(js->dispatch_blur(bl->node_id), false);
         {
@@ -1511,6 +1653,7 @@ void Engine::thread_main() {
           core.handle_input_pointer_down(
               pd->node_id, ev.x, ev.y, ev.shift, effective_click_count);
         } else if (js->pointer_capture_target(ev.pointer_id) == kInvalidNodeId) {
+          if (ev.button == 0) core.set_node_pressed(pd->node_id, true);
           core.handle_pointer_down(pd->node_id, ev);
           if (core.is_selecting(ev.pointer_id) && core.is_input_node(js->focused_node())) {
             report_eval(js->blur_focused(), false);
@@ -1550,6 +1693,7 @@ void Engine::thread_main() {
           auto ops = js->take_ops();
           core.apply(ops);
         }
+        core.set_node_pressed(target, false);
         if (core.is_input_node(target)) {
           core.handle_input_pointer_up(target);
         }
@@ -1605,6 +1749,12 @@ void Engine::thread_main() {
         needs_commit = true;
       } else if (auto* he = std::get_if<CmdHostEvent>(&cmd)) {
         report_eval(js->dispatch_host_event(he->module, he->event, he->payload), false);
+        needs_commit = true;
+      } else if (auto* ms = std::get_if<CmdMenuSelect>(&cmd)) {
+        report_eval(js->dispatch_menu_select(ms->menu_id, ms->item_id), false);
+        needs_commit = true;
+      } else if (auto* mc = std::get_if<CmdMenuClose>(&cmd)) {
+        report_eval(js->dispatch_menu_close(mc->menu_id), false);
         needs_commit = true;
       } else if (std::holds_alternative<CmdClearSelection>(cmd)) {
         core.clear_selection();

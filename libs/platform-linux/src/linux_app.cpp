@@ -206,6 +206,25 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   std::unordered_set<NodeId> active_selection_nodes;
   ClickTracker primary_click_tracker;
   std::vector<NodeId> active_overlays;
+  struct WeakPopoverRef {
+    GWeakRef ref{};
+    explicit WeakPopoverRef(GtkPopover* pop) { g_weak_ref_init(&ref, pop); }
+    ~WeakPopoverRef() { g_weak_ref_clear(&ref); }
+    WeakPopoverRef(const WeakPopoverRef&) = delete;
+    WeakPopoverRef& operator=(const WeakPopoverRef&) = delete;
+    GtkPopover* lock() {
+      gpointer obj = g_weak_ref_get(&ref);
+      return obj ? GTK_POPOVER(obj) : nullptr;
+    }
+  };
+  struct MenuWeakBox {
+    std::weak_ptr<State> state;
+    uint64_t menu_id = 0;
+  };
+  static void delete_menu_weak_box(gpointer data, GClosure*) {
+    delete static_cast<MenuWeakBox*>(data);
+  }
+  std::unordered_map<uint64_t, std::unique_ptr<WeakPopoverRef>> open_menus;
   std::unordered_map<NodeId, GtkWidget*> views;
   std::unordered_map<NodeId, GtkWindow*> secondary_windows;
   std::unordered_map<NodeId, std::string> window_ids;
@@ -468,6 +487,27 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         }
         // Claim primary press on <Input> so user onPointerDown handlers never double-fire.
         return TRUE;
+      }
+
+      // Outside-press dismissal for topmost non-modal anchored popover (click still passes through).
+      for (auto it = s->active_overlays.rbegin(); it != s->active_overlays.rend(); ++it) {
+        auto vit = s->views.find(*it);
+        if (vit == s->views.end() || !CPPSH_IS_VIEW(vit->second)) continue;
+        CppshView* ov_view = CPPSH_VIEW(vit->second);
+        if (cppsh_view_is_modal_overlay(ov_view)) {
+          break;
+        }
+        bool inside = false;
+        for (GtkWidget* cur = hit_view; cur != nullptr; cur = gtk_widget_get_parent(cur)) {
+          if (cur == vit->second) {
+            inside = true;
+            break;
+          }
+        }
+        if (!inside && cppsh_view_dismisses_on_outside_press(ov_view)) {
+          s->engine->dispatch_dismiss(*it);
+        }
+        break;
       }
 
       bool in_selectable = false;
@@ -753,6 +793,218 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
         &State::on_bounds_debounce,
         new WeakBox{weak_from_this(), id},
         &State::destroy_weak_box);
+  }
+
+  static std::string format_gtk_accel(std::string_view shortcut) {
+    if (shortcut.empty()) return {};
+    if (shortcut.find('<') != std::string_view::npos) return std::string(shortcut);
+    std::string out;
+    size_t start = 0;
+    while (start < shortcut.size()) {
+      size_t plus = shortcut.find('+', start);
+      std::string_view tok =
+          (plus == std::string_view::npos) ? shortcut.substr(start) : shortcut.substr(start, plus - start);
+      if (tok == "Ctrl" || tok == "Control" || tok == "CmdOrCtrl") out += "<Control>";
+      else if (tok == "Shift") out += "<Shift>";
+      else if (tok == "Alt") out += "<Alt>";
+      else if (tok == "Meta" || tok == "Super" || tok == "Cmd") out += "<Super>";
+      else if (tok == "Enter") out += "Return";
+      else if (tok == "Esc") out += "Escape";
+      else out.append(tok);
+      if (plus == std::string_view::npos) break;
+      start = plus + 1;
+    }
+    return out;
+  }
+
+  static void populate_gmenu(GMenu* menu,
+                             const std::vector<MenuItem>& items,
+                             GSimpleActionGroup* ag,
+                             const std::string& prefix,
+                             const std::weak_ptr<State>& weak_self,
+                             uint64_t menu_id,
+                             uint32_t& next_action_idx) {
+    for (const auto& item : items) {
+      if (item.kind == MenuItemKind::Separator) {
+        GMenu* section = g_menu_new();
+        g_menu_append_section(menu, nullptr, G_MENU_MODEL(section));
+        g_object_unref(section);
+        continue;
+      }
+      if (item.kind == MenuItemKind::Submenu) {
+        GMenu* sub = g_menu_new();
+        populate_gmenu(sub, item.submenu, ag, prefix, weak_self, menu_id, next_action_idx);
+        g_menu_append_submenu(menu, item.label.c_str(), G_MENU_MODEL(sub));
+        g_object_unref(sub);
+        continue;
+      }
+
+      std::string action_name = "item-" + std::to_string(next_action_idx++);
+      GSimpleAction* action = nullptr;
+      if (item.checked) {
+        action = g_simple_action_new_stateful(
+            action_name.c_str(), nullptr, g_variant_new_boolean(TRUE));
+      } else {
+        action = g_simple_action_new(action_name.c_str(), nullptr);
+      }
+      g_simple_action_set_enabled(action, item.enabled ? TRUE : FALSE);
+
+      // Store the stable item id on the action for the activation handler.
+      g_object_set_data_full(G_OBJECT(action),
+                             "cppsh-item-id",
+                             g_strdup(item.id.c_str()),
+                             [](gpointer p) { g_free(p); });
+
+      if (item.checked) {
+        g_signal_connect_data(
+            action,
+            "change-state",
+            G_CALLBACK(+[](GSimpleAction* act, GVariant* val, gpointer data) {
+              g_simple_action_set_state(act, val);
+              auto* box = static_cast<MenuWeakBox*>(data);
+              auto s = box ? box->state.lock() : nullptr;
+              if (s && s->alive.load() && s->engine) {
+                const char* raw_id = static_cast<const char*>(g_object_get_data(G_OBJECT(act), "cppsh-item-id"));
+                s->engine->dispatch_menu_select(box->menu_id, raw_id ? raw_id : "");
+              }
+            }),
+            new MenuWeakBox{weak_self, menu_id},
+            &State::delete_menu_weak_box,
+            static_cast<GConnectFlags>(0));
+      } else {
+        g_signal_connect_data(
+            action,
+            "activate",
+            G_CALLBACK(+[](GSimpleAction* act, GVariant*, gpointer data) {
+              auto* box = static_cast<MenuWeakBox*>(data);
+              auto s = box ? box->state.lock() : nullptr;
+              if (s && s->alive.load() && s->engine) {
+                const char* raw_id = static_cast<const char*>(g_object_get_data(G_OBJECT(act), "cppsh-item-id"));
+                s->engine->dispatch_menu_select(box->menu_id, raw_id ? raw_id : "");
+              }
+            }),
+            new MenuWeakBox{weak_self, menu_id},
+            &State::delete_menu_weak_box,
+            static_cast<GConnectFlags>(0));
+      }
+
+      g_action_map_add_action(G_ACTION_MAP(ag), G_ACTION(action));
+      GMenuItem* mi = g_menu_item_new(item.label.c_str(), nullptr);
+      std::string full_action = prefix + "." + action_name;
+      g_menu_item_set_action_and_target(mi, full_action.c_str(), nullptr);
+      if (std::string accel = format_gtk_accel(item.shortcut); !accel.empty()) {
+        g_menu_item_set_attribute(mi, "accel", "s", accel.c_str());
+      }
+      g_menu_append_item(menu, mi);
+      g_object_unref(mi);
+      g_object_unref(action);
+    }
+  }
+
+  void show_popup_menu(const MountShowMenu& sm) {
+    close_popup_menu(sm.menu_id);
+    const auto& opts = *sm.options;
+
+    GtkWidget* parent_w = GTK_WIDGET(root_view);
+    GdkRectangle point{0, 0, 1, 1};
+    if (opts.anchor != kInvalidNodeId) {
+      if (auto it = views.find(opts.anchor); it != views.end()) {
+        parent_w = it->second;
+        point.width = std::max(1, gtk_widget_get_width(parent_w));
+        point.height = std::max(1, gtk_widget_get_height(parent_w));
+      }
+    } else if (opts.anchor_rect.has_value()) {
+      point.x = static_cast<int>(std::lround(opts.anchor_rect->x));
+      point.y = static_cast<int>(std::lround(opts.anchor_rect->y));
+      point.width = std::max(1, static_cast<int>(std::lround(opts.anchor_rect->width)));
+      point.height = std::max(1, static_cast<int>(std::lround(opts.anchor_rect->height)));
+    }
+
+    GMenu* model = g_menu_new();
+    GSimpleActionGroup* ag = g_simple_action_group_new();
+    std::string prefix = "cppsh-menu-" + std::to_string(sm.menu_id);
+    uint32_t next_action_idx = 0;
+    populate_gmenu(model, opts.items, ag, prefix, weak_from_this(), sm.menu_id, next_action_idx);
+
+    GtkPopoverMenu* pop = GTK_POPOVER_MENU(
+        gtk_popover_menu_new_from_model_full(G_MENU_MODEL(model), GTK_POPOVER_MENU_NESTED));
+    gtk_popover_set_autohide(GTK_POPOVER(pop), TRUE);
+    gtk_popover_set_has_arrow(GTK_POPOVER(pop), FALSE);
+    gtk_popover_set_pointing_to(GTK_POPOVER(pop), &point);
+    GtkPositionType pos = GTK_POS_BOTTOM;
+    switch (opts.placement) {
+      case PopoverPlacement::TopStart:
+      case PopoverPlacement::Top:
+      case PopoverPlacement::TopEnd:
+        pos = GTK_POS_TOP;
+        break;
+      case PopoverPlacement::LeftStart:
+      case PopoverPlacement::Left:
+      case PopoverPlacement::LeftEnd:
+        pos = GTK_POS_LEFT;
+        break;
+      case PopoverPlacement::RightStart:
+      case PopoverPlacement::Right:
+      case PopoverPlacement::RightEnd:
+        pos = GTK_POS_RIGHT;
+        break;
+      default:
+        pos = GTK_POS_BOTTOM;
+        break;
+    }
+    gtk_popover_set_position(GTK_POPOVER(pop), pos);
+    gtk_widget_insert_action_group(GTK_WIDGET(pop), prefix.c_str(), G_ACTION_GROUP(ag));
+    g_object_unref(ag);
+    g_object_unref(model);
+
+    g_signal_connect_data(
+        pop,
+        "closed",
+        G_CALLBACK(+[](GtkPopover* /*popover*/, gpointer data) {
+          auto* box = static_cast<MenuWeakBox*>(data);
+          auto s = box ? box->state.lock() : nullptr;
+          if (!s || !s->alive.load()) return;
+          uint64_t mid = box->menu_id;
+          auto it = s->open_menus.find(mid);
+          if (it == s->open_menus.end()) return;
+          GtkPopover* p = it->second->lock();
+          s->open_menus.erase(it);
+          if (p) {
+            if (gtk_widget_get_parent(GTK_WIDGET(p)) != nullptr) {
+              gtk_widget_unparent(GTK_WIDGET(p));
+            }
+            g_object_unref(p);
+          }
+          if (s->engine) s->engine->dispatch_menu_close(mid);
+        }),
+        new MenuWeakBox{weak_from_this(), sm.menu_id},
+        &State::delete_menu_weak_box,
+        static_cast<GConnectFlags>(0));
+
+    gtk_widget_set_parent(GTK_WIDGET(pop), parent_w);
+    open_menus[sm.menu_id] = std::make_unique<WeakPopoverRef>(GTK_POPOVER(pop));
+    gtk_popover_popup(GTK_POPOVER(pop));
+  }
+
+  void close_popup_menu(uint64_t menu_id) {
+    auto it = open_menus.find(menu_id);
+    if (it == open_menus.end()) return;
+    GtkPopover* pop = it->second->lock();
+    open_menus.erase(it);
+    if (pop) {
+      gtk_popover_popdown(pop);
+      if (gtk_widget_get_parent(GTK_WIDGET(pop)) != nullptr) {
+        gtk_widget_unparent(GTK_WIDGET(pop));
+      }
+      g_object_unref(pop);
+    }
+    if (engine) engine->dispatch_menu_close(menu_id);
+  }
+
+  void close_all_popup_menus() {
+    while (!open_menus.empty()) {
+      close_popup_menu(open_menus.begin()->first);
+    }
   }
 
   void remove_from_overlay_if_present(NodeId id, GtkWidget* w) {
@@ -1128,6 +1380,14 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
             if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
               s->engine->dispatch_press(nid);
           };
+          cbs.on_span_press = [weak_self](NodeId nid, Points x, Points y) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_span_press(nid, x, y);
+          };
+          cbs.on_span_hover = [weak_self](NodeId nid, Points x, Points y, bool inside) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_span_hover(nid, x, y, inside);
+          };
           cbs.on_change_text = [weak_self](NodeId nid, std::string txt) {
             if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
               s->engine->dispatch_change_text(nid, std::move(txt));
@@ -1151,6 +1411,14 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
           cbs.on_hover_out = [weak_self](NodeId nid) {
             if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
               s->engine->dispatch_hover_out(nid);
+          };
+          cbs.on_native_hover = [weak_self](NodeId nid, bool hovered) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_native_hover(nid, hovered);
+          };
+          cbs.on_native_active = [weak_self](NodeId nid, bool pressed) {
+            if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
+              s->engine->dispatch_native_active(nid, pressed);
           };
           cbs.on_focus = [weak_self](NodeId nid) {
             if (auto s = weak_self.lock(); s && s->alive.load() && s->engine)
@@ -1186,6 +1454,11 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
           };
           cppsh_view_set_event_mask(CPPSH_VIEW(it->second), mask->mask, std::move(cbs));
         }
+      } else if (const auto* sm = std::get_if<MountShowMenu>(&item)) {
+        show_popup_menu(*sm);
+      } else if (const auto* cm = std::get_if<MountCloseMenu>(&item)) {
+        if (cm->menu_id == 0) close_all_popup_menus();
+        else close_popup_menu(cm->menu_id);
       } else if (const auto* title = std::get_if<MountSetWindowTitle>(&item)) {
         if (primary_window) {
           gtk_window_set_title(primary_window, title->title.c_str());
@@ -1339,6 +1612,7 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     secondary_windows.clear();
     window_ids.clear();
     active_overlays.clear();
+    close_all_popup_menus();
 
     for (auto& [id, w] : views) {
       if (id == kRootNodeId) continue;

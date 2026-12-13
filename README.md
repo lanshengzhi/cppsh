@@ -100,3 +100,8 @@ Install TSX compiler dependency once:
    # Optional: run the zero-dependency local mock server and click "Simulator" → "Live WS+SSE" in the titlebar
    bun examples/ade/server.ts
    ```
+6. **Native State Styles, Anchored Popover, Popup Menus & Inline Span Press** (`examples/popover/App.tsx` — zero-JS `hoverStyle`/`activeStyle`/`focusStyle`/`disabledStyle`, flipping `<Popover>`, `popupMenu` with submenus/checkmarks, `<Selectable onSelectionChange>`, and inline `<Span onPress>` with pill backgrounds):
+   ```bash
+   bun run tools/compiler/compile.ts examples/popover/App.tsx -o examples/popover/dist/app.js
+   ./build/release/apps/host/cppsh-host examples/popover/dist/app.js --watch
+   ```

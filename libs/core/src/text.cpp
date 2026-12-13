@@ -624,6 +624,14 @@ std::shared_ptr<const PreparedText> FallbackTextEngine::layout(const AttributedT
   prepared->content = text;
   prepared->wrap_width = width;
   prepared->measured_size = Size{width, height};
+  uint32_t span_acc = 0;
+  for (const auto& sp : text.spans) {
+    uint32_t next = span_acc + static_cast<uint32_t>(sp.text.size());
+    if (sp.owner_element != kInvalidNodeId) {
+      prepared->span_ranges.push_back(TextSpanRange{span_acc, next, sp.owner_element});
+    }
+    span_acc = next;
+  }
   if (include_selection_geometry) {
     populate_fallback_prepared(*prepared, text, width, /*include_metrics=*/false,
                                /*respect_number_of_lines=*/true);

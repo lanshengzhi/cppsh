@@ -69,6 +69,15 @@ class Core {
   [[nodiscard]] bool is_input_node(NodeId id) const noexcept;
   [[nodiscard]] bool input_has_on_paste(NodeId id) const noexcept;
   void set_focused_node(NodeId id);
+
+  // Native interaction state styles (hover/active/focus/disabled) resolved on the Engine thread.
+  void set_node_hovered(NodeId id, bool hovered);
+  void set_node_pressed(NodeId id, bool pressed);
+  void set_node_disabled(NodeId id, bool disabled);
+  [[nodiscard]] bool is_node_disabled(NodeId id) const noexcept;
+  [[nodiscard]] bool node_wants_hover(NodeId id) const noexcept;
+  [[nodiscard]] bool node_wants_active(NodeId id) const noexcept;
+
   InputEditResult handle_input_key_down(NodeId id, const KeyEvent& ev);
   InputEditResult handle_input_paste(NodeId id, std::string_view text);
   bool handle_input_ime_preedit(NodeId id, std::string_view preedit, uint32_t cursor_bytes);
@@ -81,6 +90,13 @@ class Core {
   bool handle_input_pointer_move(NodeId id, Points local_x, Points local_y);
   void handle_input_pointer_up(NodeId id);
   bool handle_input_scroll(NodeId id, Points dx, Points dy);
+  // Hit-tests an inline <Span onPress> inside a <Text> paragraph (layout-local coordinates).
+  [[nodiscard]] NodeId hit_test_span(NodeId text_node, Points local_x, Points local_y) const;
+  // Updates native hover state for inline <Span hoverStyle> children of a <Text> paragraph.
+  void handle_span_hover(NodeId text_node, Points local_x, Points local_y, bool inside);
+  // Consumes any pending selection-change event produced during the latest turn (Engine thread).
+  [[nodiscard]] std::optional<SelectionChangeEvent> take_pending_selection_event();
+
   [[nodiscard]] std::optional<Bounds> node_caret_rect(
       NodeId id,
       const InputProps* override_props = nullptr);
@@ -98,6 +114,9 @@ class Core {
     std::shared_ptr<const PreparedText> last_prepared_text;
     bool last_emitted_selectable = false;
     bool has_emitted_selectable = false;
+    bool has_interactive_spans = false;
+    bool has_hover_spans = false;
+    NodeId hovered_span = kInvalidNodeId;
   };
 
   struct ScrollExtra {
@@ -144,6 +163,7 @@ class Core {
     OverlayProps props;
     OverlayProps last_props;
     bool has_last_props = false;
+    Bounds popover_frame;
   };
 
   struct WindowExtra {
@@ -161,6 +181,15 @@ class Core {
 
   struct SelectableExtra {
     SelectableProps props;
+  };
+
+  struct InteractionExtra {
+    Style base_style;
+    std::shared_ptr<const StateStyleSet> state_styles;
+    bool hovered = false;
+    bool pressed = false;
+    bool focused = false;
+    bool disabled = false;
   };
 
   using ExtraData = std::variant<std::monostate,
@@ -191,6 +220,8 @@ class Core {
     YGNode* content_yg_node = nullptr;
 
     std::unique_ptr<ExtraData> extra;
+    // On-demand interaction state styles sidecar (independent of tag-specific `extra`).
+    std::unique_ptr<InteractionExtra> interaction;
 
     // Optional absolute slot positioning override (used by virtualized <List> without extra wrappers)
     bool has_slot_offset = false;
@@ -251,9 +282,17 @@ class Core {
     return std::get_if<T>(node.extra.get());
   }
 
+  InteractionExtra& ensure_interaction(Node& node) {
+    if (!node.interaction) node.interaction = std::make_unique<InteractionExtra>();
+    return *node.interaction;
+  }
+
   void mark_dirty_node(NodeId id);
   void mark_subtree_dirty(NodeId id);
   void mark_dirty_text(NodeId id);
+
+  void apply_effective_style(Node& node, const Style& next);
+  void recompute_interactive_style(Node& node);
 
   bool is_inside_text(NodeId parent_id) const noexcept;
   NodeId find_enclosing_root_text(NodeId id) const noexcept;
@@ -270,6 +309,8 @@ class Core {
                           NodeId& last_span_owner,
                           std::vector<TextSpan>& out) const;
   void layout_detached_subtrees_recursive(NodeId id, Size active_viewport);
+  void position_anchored_popover(Node& node, Size active_viewport);
+  [[nodiscard]] NodeId hit_test_span_owner(NodeId text_node, Points local_x, Points local_y) const;
 
   void emit_node_updates(Node& node, bool check_frame, MountBatch& batch);
   void reconcile_children(Node& node, MountBatch& batch);
@@ -326,6 +367,11 @@ class Core {
     int32_t pointer_id = 1;
     Point scroll_shift{};
     std::unordered_map<NodeId, SelectionVisual> active_visuals;
+    bool last_notified_empty = true;
+    std::string last_notified_text;
+    bool last_notified_has_bounds = false;
+    Bounds last_notified_bounds;
+    bool last_notified_dragging = false;
   };
 
   bool is_text_node_selectable(const Node& node) const noexcept;
@@ -339,6 +385,7 @@ class Core {
                                                Point scroll_shift,
                                                bool char_box) const;
   void recompute_selection_visuals();
+  void notify_selection_change(NodeId cleared_scope = kInvalidNodeId);
   void queue_selection_update(NodeId id, std::vector<Bounds> rects, Color color);
   void invalidate_selection_for_node(NodeId id);
 
@@ -363,6 +410,8 @@ class Core {
   std::vector<OpSetPointerCapture> pending_pointer_captures_;
   std::vector<OpSetScrollOffset> pending_scroll_offsets_;
   std::vector<MountSetTextSelection> pending_selection_updates_;
+  std::vector<MountItem> pending_menu_ops_;
+  std::optional<SelectionChangeEvent> pending_selection_event_;
   SelectionState selection_;
   uint32_t selectable_container_count_ = 0;
   uint64_t commit_counter_ = 0;

@@ -131,6 +131,9 @@ struct TextStyle {
   std::optional<Points> line_height;
   TextAlign text_align = TextAlign::Left;
   std::string font_family;
+  // Visual-only inline pill background insets/corner radius (does not affect text metrics).
+  Points bg_padding_x = 0.0f;
+  Points bg_radius = 0.0f;
 
   bool operator==(const TextStyle&) const = default;
 
@@ -196,7 +199,30 @@ struct ViewStyle {
   constexpr bool operator==(const ViewStyle&) const = default;
 };
 
+enum StyleExplicitBit : uint32_t {
+  kExplicitFlexDirection = 1u << 0,
+  kExplicitJustifyContent = 1u << 1,
+  kExplicitAlignItems = 1u << 2,
+  kExplicitAlignSelf = 1u << 3,
+  kExplicitFlexWrap = 1u << 4,
+  kExplicitPosition = 1u << 5,
+  kExplicitZIndex = 1u << 6,
+  kExplicitBackgroundColor = 1u << 7,
+  kExplicitBorderRadii = 1u << 8,
+  kExplicitBorderWidths = 1u << 9,
+  kExplicitBorderColors = 1u << 10,
+  kExplicitOpacity = 1u << 11,
+  kExplicitOverflow = 1u << 12,
+  kExplicitBoxShadow = 1u << 13,
+  kExplicitFocusable = 1u << 14,
+  kExplicitCursor = 1u << 15,
+  kExplicitTextDecorationLine = 1u << 16,
+};
+
 struct Style {
+  // Bitmask of non-optional fields explicitly set in a style object (used by state-style merging).
+  uint32_t explicit_mask = 0;
+
   // Layout (Flexbox & Positioning)
   std::optional<float> flex;
   std::optional<float> flex_grow;
@@ -262,6 +288,68 @@ struct Style {
            font_style == o.font_style && letter_spacing == o.letter_spacing &&
            line_height == o.line_height && text_align == o.text_align &&
            font_family == o.font_family;
+  }
+
+  // Overlays `over`'s explicitly-set properties on top of `base` (for hover/active/focus/disabled).
+  [[nodiscard]] Style merged_with(const Style& over) const noexcept {
+    Style out = *this;
+    out.explicit_mask |= over.explicit_mask;
+    if (over.flex.has_value()) out.flex = over.flex;
+    if (over.flex_grow.has_value()) out.flex_grow = over.flex_grow;
+    if (over.flex_shrink.has_value()) out.flex_shrink = over.flex_shrink;
+    if (over.explicit_mask & kExplicitFlexDirection) out.flex_direction = over.flex_direction;
+    if (over.explicit_mask & kExplicitJustifyContent) out.justify_content = over.justify_content;
+    if (over.explicit_mask & kExplicitAlignItems) out.align_items = over.align_items;
+    if (over.explicit_mask & kExplicitAlignSelf) out.align_self = over.align_self;
+    if (over.explicit_mask & kExplicitFlexWrap) out.flex_wrap = over.flex_wrap;
+    if (over.explicit_mask & kExplicitPosition) out.position = over.position;
+    if (over.top.unit != Dimension::Unit::Undefined) out.top = over.top;
+    if (over.right.unit != Dimension::Unit::Undefined) out.right = over.right;
+    if (over.bottom.unit != Dimension::Unit::Undefined) out.bottom = over.bottom;
+    if (over.left.unit != Dimension::Unit::Undefined) out.left = over.left;
+    if (over.explicit_mask & kExplicitZIndex) out.z_index = over.z_index;
+    if (over.gap.has_value()) out.gap = over.gap;
+    if (over.row_gap.has_value()) out.row_gap = over.row_gap;
+    if (over.column_gap.has_value()) out.column_gap = over.column_gap;
+    if (over.width.unit != Dimension::Unit::Undefined) out.width = over.width;
+    if (over.height.unit != Dimension::Unit::Undefined) out.height = over.height;
+    if (over.min_width.unit != Dimension::Unit::Undefined) out.min_width = over.min_width;
+    if (over.max_width.unit != Dimension::Unit::Undefined) out.max_width = over.max_width;
+    if (over.min_height.unit != Dimension::Unit::Undefined) out.min_height = over.min_height;
+    if (over.max_height.unit != Dimension::Unit::Undefined) out.max_height = over.max_height;
+    if (over.padding.top.has_value()) out.padding.top = over.padding.top;
+    if (over.padding.right.has_value()) out.padding.right = over.padding.right;
+    if (over.padding.bottom.has_value()) out.padding.bottom = over.padding.bottom;
+    if (over.padding.left.has_value()) out.padding.left = over.padding.left;
+    if (over.margin.top.has_value()) out.margin.top = over.margin.top;
+    if (over.margin.right.has_value()) out.margin.right = over.margin.right;
+    if (over.margin.bottom.has_value()) out.margin.bottom = over.margin.bottom;
+    if (over.margin.left.has_value()) out.margin.left = over.margin.left;
+
+    if (over.explicit_mask & kExplicitBackgroundColor) {
+      out.view.background_color = over.view.background_color;
+      out.inline_background_color = over.inline_background_color;
+    }
+    if (over.explicit_mask & kExplicitBorderRadii) out.view.border_radii = over.view.border_radii;
+    if (over.explicit_mask & kExplicitBorderWidths) out.view.border_widths = over.view.border_widths;
+    if (over.explicit_mask & kExplicitBorderColors) out.view.border_colors = over.view.border_colors;
+    if (over.explicit_mask & kExplicitOpacity) out.view.opacity = over.view.opacity;
+    if (over.explicit_mask & kExplicitOverflow) out.view.overflow = over.view.overflow;
+    if (over.explicit_mask & kExplicitBoxShadow) out.view.box_shadow = over.view.box_shadow;
+    if (over.explicit_mask & kExplicitFocusable) out.view.focusable = over.view.focusable;
+    if (over.explicit_mask & kExplicitCursor) out.view.cursor = over.view.cursor;
+
+    if (over.color.has_value()) out.color = over.color;
+    if (over.inline_background_color.has_value()) out.inline_background_color = over.inline_background_color;
+    if (over.font_size.has_value()) out.font_size = over.font_size;
+    if (over.font_weight.has_value()) out.font_weight = over.font_weight;
+    if (over.font_style.has_value()) out.font_style = over.font_style;
+    if (over.explicit_mask & kExplicitTextDecorationLine) out.text_decoration_line = over.text_decoration_line;
+    if (over.letter_spacing.has_value()) out.letter_spacing = over.letter_spacing;
+    if (over.line_height.has_value()) out.line_height = over.line_height;
+    if (over.text_align.has_value()) out.text_align = over.text_align;
+    if (over.font_family.has_value()) out.font_family = over.font_family;
+    return out;
   }
 };
 

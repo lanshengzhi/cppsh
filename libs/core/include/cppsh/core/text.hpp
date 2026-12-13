@@ -15,8 +15,18 @@ namespace cppsh {
 struct TextSpan {
   std::string text;
   TextStyle style;
+  NodeId owner_element = kInvalidNodeId;
 
   bool operator==(const TextSpan&) const = default;
+};
+
+// Maps a UTF-8 byte range of a shaped paragraph back to its originating <Text>/<Span> element.
+struct TextSpanRange {
+  uint32_t start_byte = 0;
+  uint32_t end_byte = 0;
+  NodeId owner_element = kInvalidNodeId;
+
+  bool operator==(const TextSpanRange&) const = default;
 };
 
 struct AttributedText {
@@ -87,6 +97,8 @@ struct GlyphRun {
   Points strikethrough_thickness = 1.0f;
   Color color = Color::black();
   Color background_color = Color::transparent();
+  Points bg_padding_x = 0.0f;
+  Points bg_radius = 0.0f;
   TextDecorationLine decoration = TextDecorationLine::None;
   uint32_t span_index = 0;
   bool has_visible_glyphs = true;
@@ -156,6 +168,7 @@ struct PreparedText {
   Points wrap_width = 0.0f;  // 0 means unconstrained / single-line natural width
   Size measured_size;
   std::vector<GlyphRun> runs;
+  std::vector<TextSpanRange> span_ranges;
   std::vector<TextLine> lines;
   std::vector<TextCluster> clusters;
   std::vector<TextLineMetrics> line_metrics;
@@ -350,6 +363,8 @@ class TextEngine {
           const auto& st = text.spans[run.span_index].style;
           run.color = st.color;
           run.background_color = st.background_color;
+          run.bg_padding_x = st.bg_padding_x;
+          run.bg_radius = st.bg_radius;
           run.decoration = st.text_decoration_line;
         }
       }
