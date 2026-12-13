@@ -326,6 +326,7 @@ void Core::reset() {
   pending_scroll_offsets_.clear();
   pending_focus_.reset();
   focused_node_ = kInvalidNodeId;
+  keyboard_focus_modality_ = false;
   pending_selection_updates_.clear();
   selection_ = SelectionState{};
   selectable_container_count_ = 0;
@@ -753,6 +754,7 @@ void Core::collect_text_spans(NodeId id,
   if (node->style.font_size.has_value()) current.font_size = *node->style.font_size;
   if (node->style.font_weight.has_value()) current.font_weight = *node->style.font_weight;
   if (node->style.font_style.has_value()) current.font_style = *node->style.font_style;
+  if (node->style.font_variant.has_value()) current.font_variant = *node->style.font_variant;
   if (node->style.text_decoration_line.has_value()) {
     current.text_decoration_line = *node->style.text_decoration_line;
   }
@@ -778,6 +780,7 @@ void Core::rebuild_root_text(Node& root_text) {
   if (root_text.style.font_size.has_value()) base.font_size = *root_text.style.font_size;
   if (root_text.style.font_weight.has_value()) base.font_weight = *root_text.style.font_weight;
   if (root_text.style.font_style.has_value()) base.font_style = *root_text.style.font_style;
+  if (root_text.style.font_variant.has_value()) base.font_variant = *root_text.style.font_variant;
   if (root_text.style.text_decoration_line.has_value()) {
     base.text_decoration_line = *root_text.style.text_decoration_line;
   }
@@ -999,6 +1002,12 @@ void Core::apply_op(const Op& op) {
     auto& ix = ensure_interaction(*node);
     if (!had_interaction) {
       ix.base_style = node->style;
+      if (focused_node_ != kInvalidNodeId) {
+        bool is_self = (focused_node_ == node->id);
+        ix.focused = is_self && !ix.disabled;
+        ix.focus_visible = ix.focused && (keyboard_focus_modality_ || node->tag == Tag::Input);
+        ix.focus_within = (is_self || is_node_descendant_of(focused_node_, node->id));
+      }
     }
     if (ix.state_styles == ss->styles) return;
     ix.state_styles = ss->styles;
@@ -1362,7 +1371,7 @@ void Core::apply_op(const Op& op) {
       pending_destroys_.push_back(node->id);
     }
     if (focused_node_ == node->id) {
-      focused_node_ = kInvalidNodeId;
+      set_focused_node(kInvalidNodeId);
     }
     detach_yoga_node(*node);
     slots_[destroy->id].reset();
@@ -1537,10 +1546,12 @@ void Core::recompute_interactive_style(Node& node) {
   const auto& ss = *ix->state_styles;
 
   Style eff = ix->base_style;
-  // Precedence: disabled > active (pressed) > focus > hover > base.
+  // Precedence: disabled > active (pressed) > focusVisible > focus > focusWithin > hover > base.
   if (!ix->disabled) {
     if (ix->hovered && ss.has_hover) eff = eff.merged_with(ss.hover);
+    if (ix->focus_within && ss.has_focus_within) eff = eff.merged_with(ss.focus_within);
     if (ix->focused && ss.has_focus) eff = eff.merged_with(ss.focus);
+    if (ix->focus_visible && ss.has_focus_visible) eff = eff.merged_with(ss.focus_visible);
     if (ix->pressed && ss.has_active) eff = eff.merged_with(ss.active);
   } else if (ss.has_disabled) {
     eff = eff.merged_with(ss.disabled);
@@ -3084,10 +3095,33 @@ bool Core::is_input_node(NodeId id) const noexcept {
   return node != nullptr && node->kind == NodeKind::Element && node->tag == Tag::Input;
 }
 
+void Core::set_keyboard_focus_modality(bool keyboard) {
+  keyboard_focus_modality_ = keyboard;
+}
+
 void Core::set_focused_node(NodeId id) {
-  if (focused_node_ == id) return;
-  if (focused_node_ != kInvalidNodeId) {
-    if (Node* prev = get_node(focused_node_)) {
+  const bool same_node = (focused_node_ == id);
+  if (same_node) {
+    // Even if focused node didn't change, modality (pointer -> keyboard) may update focus_visible.
+    if (focused_node_ != kInvalidNodeId) {
+      if (Node* cur = get_node(focused_node_); cur && cur->interaction && cur->interaction->focused) {
+        bool want_vis = keyboard_focus_modality_ || cur->tag == Tag::Input;
+        if (cur->interaction->focus_visible != want_vis) {
+          cur->interaction->focus_visible = want_vis;
+          recompute_interactive_style(*cur);
+        }
+      }
+    }
+    return;
+  }
+
+  NodeId prev_id = focused_node_;
+  focused_node_ = id;
+
+  // Clear direct focus + focus_visible on previous focused node, and walk its ancestors to clear
+  // focus_within (except ancestors that remain ancestors of the new focused node).
+  if (prev_id != kInvalidNodeId) {
+    if (Node* prev = get_node(prev_id)) {
       if (prev->tag == Tag::Input) {
         auto& ix = ensure_extra<InputExtra>(*prev);
         if (ix.focused) {
@@ -3096,13 +3130,40 @@ void Core::set_focused_node(NodeId id) {
           mark_dirty_node(prev->id);
         }
       }
-      if (prev->interaction && prev->interaction->focused) {
-        prev->interaction->focused = false;
-        recompute_interactive_style(*prev);
+      if (prev->interaction) {
+        bool changed = false;
+        if (prev->interaction->focused) {
+          prev->interaction->focused = false;
+          changed = true;
+        }
+        if (prev->interaction->focus_visible) {
+          prev->interaction->focus_visible = false;
+          changed = true;
+        }
+        bool still_within = (focused_node_ != kInvalidNodeId) &&
+                            (focused_node_ == prev->id || is_node_descendant_of(focused_node_, prev->id));
+        if (prev->interaction->focus_within != still_within) {
+          prev->interaction->focus_within = still_within;
+          changed = true;
+        }
+        if (changed) recompute_interactive_style(*prev);
+      }
+      NodeId anc = prev->parent;
+      while (anc != kInvalidNodeId) {
+        Node* a = get_node(anc);
+        if (!a) break;
+        bool still_within = (focused_node_ != kInvalidNodeId) &&
+                            (focused_node_ == a->id || is_node_descendant_of(focused_node_, a->id));
+        if (a->interaction && a->interaction->focus_within != still_within) {
+          a->interaction->focus_within = still_within;
+          recompute_interactive_style(*a);
+        }
+        anc = a->parent;
       }
     }
   }
-  focused_node_ = id;
+
+  // Apply direct focus + focus_visible on new focused node, and walk ancestors for focus_within.
   if (focused_node_ != kInvalidNodeId) {
     if (Node* next = get_node(focused_node_)) {
       if (next->tag == Tag::Input) {
@@ -3113,9 +3174,33 @@ void Core::set_focused_node(NodeId id) {
           mark_dirty_node(next->id);
         }
       }
-      if (next->interaction && !next->interaction->disabled && !next->interaction->focused) {
-        next->interaction->focused = true;
-        recompute_interactive_style(*next);
+      if (next->interaction) {
+        bool changed = false;
+        bool want_focus = !next->interaction->disabled;
+        bool want_vis = want_focus && (keyboard_focus_modality_ || next->tag == Tag::Input);
+        if (next->interaction->focused != want_focus) {
+          next->interaction->focused = want_focus;
+          changed = true;
+        }
+        if (next->interaction->focus_visible != want_vis) {
+          next->interaction->focus_visible = want_vis;
+          changed = true;
+        }
+        if (!next->interaction->focus_within) {
+          next->interaction->focus_within = true;
+          changed = true;
+        }
+        if (changed) recompute_interactive_style(*next);
+      }
+      NodeId anc = next->parent;
+      while (anc != kInvalidNodeId) {
+        Node* a = get_node(anc);
+        if (!a) break;
+        if (a->interaction && !a->interaction->focus_within) {
+          a->interaction->focus_within = true;
+          recompute_interactive_style(*a);
+        }
+        anc = a->parent;
       }
     }
   }

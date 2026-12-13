@@ -1,6 +1,9 @@
 #include "protocol.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <string_view>
@@ -167,6 +170,128 @@ void try_extract_anim(JSContext* ctx,
   JS_FreeValue(ctx, id_val);
 }
 
+std::optional<float> parse_duration_ms_str(std::string_view sv) noexcept {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+  if (sv.empty()) return std::nullopt;
+  float mult = 1.0f;
+  if (sv.ends_with("ms")) {
+    sv.remove_suffix(2);
+    mult = 1.0f;
+  } else if (sv.ends_with("s")) {
+    sv.remove_suffix(1);
+    mult = 1000.0f;
+  }
+  float v = 0.0f;
+  auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+  if (ec != std::errc{} || ptr != sv.data() + sv.size() || !std::isfinite(v)) return std::nullopt;
+  return std::max(0.0f, v * mult);
+}
+
+std::optional<EasingKind> parse_easing_str(std::string_view sv) noexcept {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+  if (sv == "linear") return EasingKind::Linear;
+  if (sv == "ease-in" || sv == "easeIn") return EasingKind::EaseIn;
+  if (sv == "ease-out" || sv == "easeOut" || sv == "ease") return EasingKind::EaseOut;
+  if (sv == "ease-in-out" || sv == "easeInOut") return EasingKind::EaseInOut;
+  return std::nullopt;
+}
+
+uint32_t parse_transition_props_str(std::string_view sv) noexcept {
+  uint32_t mask = kTransNone;
+  size_t i = 0;
+  while (i < sv.size()) {
+    while (i < sv.size() &&
+           (sv[i] == ',' || std::isspace(static_cast<unsigned char>(sv[i])))) {
+      ++i;
+    }
+    size_t start = i;
+    while (i < sv.size() && sv[i] != ',' &&
+           !std::isspace(static_cast<unsigned char>(sv[i]))) {
+      ++i;
+    }
+    if (i <= start) break;
+    std::string_view tok = sv.substr(start, i - start);
+    if (tok == "none") return kTransNone;
+    if (tok == "all") mask |= kTransAll;
+    else if (tok == "colors") mask |= kTransColors;
+    else if (tok == "backgroundColor" || tok == "background-color" || tok == "background") {
+      mask |= kTransBackgroundColor;
+    } else if (tok == "borderColor" || tok == "border-color") {
+      mask |= kTransBorderColor;
+    } else if (tok == "borderRadius" || tok == "border-radius") {
+      mask |= kTransBorderRadius;
+    } else if (tok == "opacity") {
+      mask |= kTransOpacity;
+    } else if (tok == "outlineColor" || tok == "outline-color") {
+      mask |= kTransOutlineColor;
+    } else if (tok == "outlineWidth" || tok == "outline-width" || tok == "outlineOffset" ||
+               tok == "outline-offset") {
+      mask |= kTransOutlineWidth;
+    } else if (tok == "outline") {
+      mask |= (kTransOutlineColor | kTransOutlineWidth);
+    } else if (tok == "boxShadow" || tok == "box-shadow") {
+      mask |= kTransBoxShadow;
+    }
+  }
+  return mask;
+}
+
+std::optional<StyleTransition> parse_transition_shorthand(std::string_view sv) noexcept {
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.front()))) sv.remove_prefix(1);
+  while (!sv.empty() && std::isspace(static_cast<unsigned char>(sv.back()))) sv.remove_suffix(1);
+  if (sv.empty()) return std::nullopt;
+  if (sv == "none") return StyleTransition{kTransNone, 0.0f, 0.0f, EasingKind::EaseOut};
+
+  StyleTransition out;
+  out.props = kTransNone;
+  bool seen_duration = false;
+  bool seen_prop = false;
+
+  // Support comma-separated clauses (union props, take max duration).
+  size_t pos = 0;
+  while (pos < sv.size()) {
+    size_t comma = sv.find(',', pos);
+    std::string_view clause =
+        (comma == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, comma - pos);
+    pos = (comma == std::string_view::npos) ? sv.size() : (comma + 1);
+
+    uint32_t clause_props = kTransNone;
+    bool clause_has_dur = false;
+    size_t i = 0;
+    while (i < clause.size()) {
+      while (i < clause.size() && std::isspace(static_cast<unsigned char>(clause[i]))) ++i;
+      size_t start = i;
+      while (i < clause.size() && !std::isspace(static_cast<unsigned char>(clause[i]))) ++i;
+      if (i <= start) break;
+      std::string_view tok = clause.substr(start, i - start);
+      if (auto ms = parse_duration_ms_str(tok); ms.has_value()) {
+        if (!clause_has_dur) {
+          out.duration_ms = std::max(out.duration_ms, *ms);
+          clause_has_dur = true;
+          seen_duration = true;
+        } else {
+          out.delay_ms = *ms;
+        }
+      } else if (auto ease = parse_easing_str(tok); ease.has_value()) {
+        out.easing = *ease;
+      } else if (uint32_t p = parse_transition_props_str(tok); p != kTransNone) {
+        clause_props |= p;
+        seen_prop = true;
+      }
+    }
+    if (clause_props != kTransNone) {
+      out.props |= clause_props;
+    } else if (clause_has_dur && !seen_prop) {
+      out.props |= kTransAll;
+    }
+  }
+  if (!seen_duration && !seen_prop) return std::nullopt;
+  if (out.props == kTransNone && seen_duration) out.props = kTransAll;
+  return out;
+}
+
 void decode_single_style_obj(JSContext* ctx,
                              JSValueConst obj,
                              const AtomTable& atoms,
@@ -186,6 +311,11 @@ void decode_single_style_obj(JSContext* ctx,
   std::optional<float> bw_all, bw_t, bw_r, bw_b, bw_l;
   std::optional<Color> bc_all, bc_t, bc_r, bc_b, bc_l;
   std::optional<float> br_all, br_tl, br_tr, br_br, br_bl;
+  std::optional<StyleTransition> tr_short;
+  std::optional<uint32_t> tr_props;
+  std::optional<float> tr_dur;
+  std::optional<float> tr_delay;
+  std::optional<EasingKind> tr_timing;
 
   for (uint32_t i = 0; i < count; ++i) {
     JSAtom atom = props[i].atom;
@@ -374,6 +504,18 @@ void decode_single_style_obj(JSContext* ctx,
           }
         }
         break;
+      case StyleKey::BackgroundImage:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "none" || sv.empty()) {
+            if (s.view.extra) s.view.ensure_extra().background_gradient.reset();
+            s.explicit_mask |= kExplicitBackgroundGradient;
+          } else if (auto g = LinearGradient::parse(sv)) {
+            s.view.ensure_extra().background_gradient = std::move(*g);
+            s.explicit_mask |= kExplicitBackgroundGradient;
+          }
+        }
+        break;
       case StyleKey::BorderRadius:
         if (read_float(ctx, v, f)) { br_all = f; s.explicit_mask |= kExplicitBorderRadii; }
         break;
@@ -429,6 +571,26 @@ void decode_single_style_obj(JSContext* ctx,
           if (auto c = Color::parse(str.view())) { bc_l = *c; s.explicit_mask |= kExplicitBorderColors; }
         }
         break;
+      case StyleKey::OutlineWidth:
+        if (read_float(ctx, v, f)) {
+          s.view.ensure_extra().outline.width = std::max(0.0f, f);
+          s.explicit_mask |= kExplicitOutlineWidth;
+        }
+        break;
+      case StyleKey::OutlineColor:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto c = Color::parse(str.view())) {
+            s.view.ensure_extra().outline.color = *c;
+            s.explicit_mask |= kExplicitOutlineColor;
+          }
+        }
+        break;
+      case StyleKey::OutlineOffset:
+        if (read_float(ctx, v, f)) {
+          s.view.ensure_extra().outline.offset = f;
+          s.explicit_mask |= kExplicitOutlineOffset;
+        }
+        break;
       case StyleKey::Opacity:
         if (read_float(ctx, v, f)) {
           s.view.opacity = f;
@@ -475,9 +637,46 @@ void decode_single_style_obj(JSContext* ctx,
           s.explicit_mask |= kExplicitBoxShadow;
         }
         break;
+      case StyleKey::Transition:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto t = parse_transition_shorthand(str.view())) {
+            tr_short = *t;
+          }
+        }
+        break;
+      case StyleKey::TransitionProperty:
+        if (ScopedJsStr str(ctx, v); str) {
+          tr_props = parse_transition_props_str(str.view());
+        }
+        break;
+      case StyleKey::TransitionDuration:
+        if (read_float(ctx, v, f)) {
+          tr_dur = std::max(0.0f, f);
+        } else if (ScopedJsStr str(ctx, v); str) {
+          if (auto ms = parse_duration_ms_str(str.view())) tr_dur = *ms;
+        }
+        break;
+      case StyleKey::TransitionDelay:
+        if (read_float(ctx, v, f)) {
+          tr_delay = std::max(0.0f, f);
+        } else if (ScopedJsStr str(ctx, v); str) {
+          if (auto ms = parse_duration_ms_str(str.view())) tr_delay = *ms;
+        }
+        break;
+      case StyleKey::TransitionTimingFunction:
+        if (ScopedJsStr str(ctx, v); str) {
+          if (auto e = parse_easing_str(str.view())) tr_timing = *e;
+        }
+        break;
       case StyleKey::Focusable:
         s.view.focusable = JS_ToBool(ctx, v) > 0;
         s.explicit_mask |= kExplicitFocusable;
+        break;
+      case StyleKey::PointerEvents:
+        if (ScopedJsStr str(ctx, v); str) {
+          s.view.pointer_events_none = (str.view() == "none");
+          s.explicit_mask |= kExplicitPointerEvents;
+        }
         break;
       case StyleKey::Cursor:
         if (ScopedJsStr str(ctx, v); str) {
@@ -537,6 +736,27 @@ void decode_single_style_obj(JSContext* ctx,
           auto sv = str.view();
           if (sv == "italic") s.font_style = FontStyle::Italic;
           else if (sv == "normal") s.font_style = FontStyle::Normal;
+        }
+        break;
+      case StyleKey::FontVariant:
+        if (ScopedJsStr str(ctx, v); str) {
+          auto sv = str.view();
+          if (sv == "tabular-nums") s.font_variant = FontVariant::TabularNums;
+          else if (sv == "normal") s.font_variant = FontVariant::Normal;
+        } else if (JS_IsArray(v)) {
+          JSValue lv = JS_GetProperty(ctx, v, atoms.length);
+          uint32_t len = 0;
+          JS_ToUint32(ctx, &len, lv);
+          JS_FreeValue(ctx, lv);
+          FontVariant fv = FontVariant::Normal;
+          for (uint32_t j = 0; j < len; ++j) {
+            JSValue item = JS_GetPropertyUint32(ctx, v, j);
+            if (ScopedJsStr s2(ctx, item); s2 && s2.view() == "tabular-nums") {
+              fv = FontVariant::TabularNums;
+            }
+            JS_FreeValue(ctx, item);
+          }
+          s.font_variant = fv;
         }
         break;
       case StyleKey::TextDecorationLine:
@@ -610,6 +830,35 @@ void decode_single_style_obj(JSContext* ctx,
   if (br_tr) s.view.border_radii.top_right = *br_tr;
   if (br_br) s.view.border_radii.bottom_right = *br_br;
   if (br_bl) s.view.border_radii.bottom_left = *br_bl;
+
+  if (tr_short || tr_props || tr_dur || tr_delay || tr_timing) {
+    auto& tr = s.view.ensure_extra().transition;
+    if (tr_short) {
+      tr = *tr_short;
+      s.explicit_mask |= (kExplicitTransitionProps | kExplicitTransitionDuration |
+                          kExplicitTransitionDelay | kExplicitTransitionTiming);
+    }
+    if (tr_props) {
+      tr.props = *tr_props;
+      s.explicit_mask |= kExplicitTransitionProps;
+    }
+    if (tr_dur) {
+      tr.duration_ms = *tr_dur;
+      s.explicit_mask |= kExplicitTransitionDuration;
+      if (!tr_short && !tr_props && tr.props == kTransNone && *tr_dur > 0.0f) {
+        tr.props = kTransAll;
+        s.explicit_mask |= kExplicitTransitionProps;
+      }
+    }
+    if (tr_delay) {
+      tr.delay_ms = *tr_delay;
+      s.explicit_mask |= kExplicitTransitionDelay;
+    }
+    if (tr_timing) {
+      tr.easing = *tr_timing;
+      s.explicit_mask |= kExplicitTransitionTiming;
+    }
+  }
 }
 
 void decode_style_recursive(JSContext* ctx,

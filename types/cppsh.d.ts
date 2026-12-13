@@ -210,6 +210,8 @@ declare module "cppsh" {
     marginBottom?: number;
     marginLeft?: number;
     backgroundColor?: string;
+    /** CSS `linear-gradient(...)` or `"none"` rendered natively via GskLinearGradientNode. */
+    backgroundImage?: string;
     borderRadius?: number;
     borderTopLeftRadius?: number;
     borderTopRightRadius?: number;
@@ -225,16 +227,34 @@ declare module "cppsh" {
     borderRightColor?: string;
     borderBottomColor?: string;
     borderLeftColor?: string;
+    /** Outer focus ring width (purely visual, never triggers Yoga layout). */
+    outlineWidth?: number;
+    outlineColor?: string;
+    /** Distance between the border box and the outline ring (can be negative for inset). */
+    outlineOffset?: number;
     opacity?: number | AnimExpr;
     overflow?: "visible" | "hidden";
     boxShadow?: string | BoxShadowObject;
+    /** Declarative CSS-like visual transition shorthand, e.g. `"background-color 150ms ease-out"`. Runs natively on the platform frame clock with zero JS/Yoga per frame. */
+    transition?: string;
+    /** Comma- or space-separated visual properties to transition (`"all" | "none" | "colors" | "backgroundColor" | "borderColor" | "borderRadius" | "opacity" | "outlineColor" | "outlineWidth" | "boxShadow"`). */
+    transitionProperty?: string;
+    /** Transition duration in milliseconds (or CSS time string like `"150ms"` / `"0.15s"`). */
+    transitionDuration?: number | string;
+    /** Transition delay in milliseconds (or CSS time string). */
+    transitionDelay?: number | string;
+    transitionTimingFunction?: "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out";
     focusable?: boolean;
+    /** Controls whether this element intercepts pointer/scroll hit-testing (`"none"` passes through). */
+    pointerEvents?: "auto" | "none";
     cursor?: CursorStyle;
     transform?: TransformStyle;
     color?: string;
     fontSize?: number;
     fontWeight?: "normal" | "bold" | 400 | 500 | 600 | 700;
     fontStyle?: "normal" | "italic";
+    /** OpenType numeric alignment: `"tabular-nums"` enables fixed-width digits (`tnum=1`). */
+    fontVariant?: "normal" | "tabular-nums" | ("tabular-nums")[];
     textDecorationLine?: "none" | "underline" | "line-through" | "underline line-through";
     letterSpacing?: number;
     lineHeight?: number;
@@ -287,6 +307,10 @@ declare module "cppsh" {
     activeStyle?: StyleProp;
     /** Applied while the element has keyboard focus. */
     focusStyle?: StyleProp;
+    /** Applied while the element (or any descendant) currently holds keyboard focus. */
+    focusWithinStyle?: StyleProp;
+    /** Applied while the element holds focus via keyboard navigation (or for focused `<Input>`). */
+    focusVisibleStyle?: StyleProp;
     /** Applied while `disabled` is true (wins over hover/active/focus). */
     disabledStyle?: StyleProp;
     /** Blocks press and focus interactions; pairs with `disabledStyle`. */

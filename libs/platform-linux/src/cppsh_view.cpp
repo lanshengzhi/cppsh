@@ -1,3 +1,4 @@
+#include "cppsh/core/transition.hpp"
 #include "cppsh/platform/linux/cppsh_view.hpp"
 #include "cppsh/platform/linux/linux_desktop_services.hpp"
 #include "cppsh/platform/linux/pango_text.hpp"
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <numbers>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -20,6 +22,9 @@ struct CppshViewData {
   std::shared_ptr<cppsh::linux_platform::SurfaceRenderCache> render_cache;
   cppsh::Bounds frame;
   cppsh::ViewStyle style;
+  bool has_style = false;
+  std::unique_ptr<cppsh::StyleTransitionState> style_transition;
+  guint transition_tick_id = 0;
   cppsh::AnimTransform anim_transform;
   cppsh::EventMask event_mask;
   cppsh::linux_platform::ViewEventCallbacks callbacks;
@@ -396,6 +401,40 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     }
   }
 
+  // Linear gradient background (`backgroundImage: linear-gradient(...)`) via GskLinearGradientNode
+  if (const auto* grad = s.background_gradient(); grad && grad->stops.size() >= 2 && w > 0.0f &&
+      h > 0.0f) {
+    const auto& g = *grad;
+    const float rad = g.angle_deg * (std::numbers::pi_v<float> / 180.0f);
+    const float dx = std::sin(rad);
+    const float dy = -std::cos(rad);
+    const float half_len = 0.5f * (std::fabs(w * dx) + std::fabs(h * dy));
+    const float cx = w * 0.5f;
+    const float cy = h * 0.5f;
+    graphene_point_t start_pt{cx - dx * half_len, cy - dy * half_len};
+    graphene_point_t end_pt{cx + dx * half_len, cy + dy * half_len};
+
+    std::vector<GskColorStop> stops;
+    stops.reserve(g.stops.size());
+    for (const auto& st : g.stops) {
+      stops.push_back(GskColorStop{
+          std::clamp(st.offset, 0.0f, 1.0f),
+          GdkRGBA{st.color.r, st.color.g, st.color.b, st.color.a},
+      });
+    }
+    if (s.border_radii.any()) {
+      GskRoundedRect rr;
+      init_rounded_rect(&rr, &rect, s.border_radii);
+      gtk_snapshot_push_rounded_clip(snapshot, &rr);
+      gtk_snapshot_append_linear_gradient(
+          snapshot, &rect, &start_pt, &end_pt, stops.data(), stops.size());
+      gtk_snapshot_pop(snapshot);
+    } else {
+      gtk_snapshot_append_linear_gradient(
+          snapshot, &rect, &start_pt, &end_pt, stops.data(), stops.size());
+    }
+  }
+
   // Inset box shadow (drawn inside background)
   if (s.box_shadow.has_value() && s.box_shadow->inset && !s.box_shadow->color.is_transparent() &&
       w > 0.0f && h > 0.0f) {
@@ -630,6 +669,30 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
     gtk_snapshot_append_border(snapshot, &rr, widths, colors);
   }
 
+  // Zero-layout outer focus ring (`outlineWidth` / `outlineColor` / `outlineOffset`)
+  if (const auto& ol = s.outline(); ol.visible() && w > 0.0f && h > 0.0f) {
+    const float outset = ol.offset + ol.width;
+    graphene_rect_t orect{{-outset, -outset}, {w + 2.0f * outset, h + 2.0f * outset}};
+    if (orect.size.width > 0.0f && orect.size.height > 0.0f) {
+      auto expand_r = [outset](float r) -> float {
+        return r > 0.0f ? std::max(0.0f, r + outset) : 0.0f;
+      };
+      cppsh::BorderRadii oradii{
+          expand_r(s.border_radii.top_left),
+          expand_r(s.border_radii.top_right),
+          expand_r(s.border_radii.bottom_right),
+          expand_r(s.border_radii.bottom_left),
+      };
+      GskRoundedRect orr;
+      init_rounded_rect(&orr, &orect, oradii);
+      float ow = ol.width;
+      float owidths[4] = {ow, ow, ow, ow};
+      GdkRGBA oc{ol.color.r, ol.color.g, ol.color.b, ol.color.a};
+      GdkRGBA ocolors[4] = {oc, oc, oc, oc};
+      gtk_snapshot_append_border(snapshot, &orr, owidths, ocolors);
+    }
+  }
+
   if (d->kind == cppsh::ViewKind::Scroll && d->scroll_config.shows_indicator && w > 0.0f &&
       h > 0.0f) {
     const float alpha = d->scrollbar_dragging  ? 0.76f
@@ -683,6 +746,10 @@ static void cppsh_view_snapshot(GtkWidget* widget, GtkSnapshot* snapshot) {
 static void cppsh_view_dispose(GObject* object) {
   auto* self = CPPSH_VIEW(object);
   if (self->data) {
+    if (self->data->transition_tick_id != 0) {
+      gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->data->transition_tick_id);
+      self->data->transition_tick_id = 0;
+    }
     if (self->data->scroll_tick_id != 0) {
       gtk_widget_remove_tick_callback(GTK_WIDGET(self), self->data->scroll_tick_id);
       self->data->scroll_tick_id = 0;
@@ -2007,14 +2074,74 @@ void cppsh_view_set_frame(CppshView* self, Bounds frame) {
   gtk_widget_queue_draw(GTK_WIDGET(self));
 }
 
+static gboolean cppsh_view_transition_tick(GtkWidget* widget,
+                                           GdkFrameClock* frame_clock,
+                                           gpointer /*user_data*/) {
+  auto* self = CPPSH_VIEW(widget);
+  auto* d = self ? self->data : nullptr;
+  if (!d || !d->style_transition || !d->style_transition->is_running()) {
+    if (d) d->transition_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  const double now_ms =
+      static_cast<double>(frame_clock ? gdk_frame_clock_get_frame_time(frame_clock)
+                                      : g_get_monotonic_time()) /
+      1000.0;
+  if (d->style_transition->step(now_ms)) {
+    d->style = d->style_transition->current();
+    gtk_widget_queue_draw(widget);
+  }
+  if (!d->style_transition->is_running()) {
+    d->transition_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
 void cppsh_view_set_style(CppshView* self, ViewStyle style) {
   if (!self || !self->data) return;
-  self->data->style = style;
-  if (self->data->kind != ViewKind::Scroll && self->data->kind != ViewKind::Input) {
+  auto* d = self->data;
+
+  if (!d->has_style) {
+    d->has_style = true;
+    d->style = style;
+    if (d->style_transition) {
+      d->style_transition->reset(style);
+    }
+  } else if (d->style_transition || style.transition().active()) {
+    if (!d->style_transition) {
+      d->style_transition = std::make_unique<cppsh::StyleTransitionState>();
+      d->style_transition->reset(d->style);
+    }
+    GdkFrameClock* clock = gtk_widget_get_frame_clock(GTK_WIDGET(self));
+    const double now_ms =
+        static_cast<double>(clock ? gdk_frame_clock_get_frame_time(clock)
+                                  : g_get_monotonic_time()) /
+        1000.0;
+    bool running = d->style_transition->set_target(style, now_ms);
+    d->style = d->style_transition->current();
+    if (running) {
+      if (d->transition_tick_id == 0) {
+        d->transition_tick_id = gtk_widget_add_tick_callback(
+            GTK_WIDGET(self), cppsh_view_transition_tick, nullptr, nullptr);
+      }
+    } else if (d->transition_tick_id != 0) {
+      gtk_widget_remove_tick_callback(GTK_WIDGET(self), d->transition_tick_id);
+      d->transition_tick_id = 0;
+    }
+  } else {
+    d->style = style;
+  }
+
+  if (d->kind != ViewKind::Scroll && d->kind != ViewKind::Input) {
+    const bool allow_outset_paint = d->style.outline().visible() ||
+                                    (d->style.box_shadow.has_value() && !d->style.box_shadow->inset);
     gtk_widget_set_overflow(
         GTK_WIDGET(self),
-        style.overflow == Overflow::Hidden ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
+        (d->style.overflow == Overflow::Hidden && !allow_outset_paint) ? GTK_OVERFLOW_HIDDEN
+                                                                       : GTK_OVERFLOW_VISIBLE);
   }
+  gtk_widget_set_can_target(GTK_WIDGET(self), d->style.pointer_events_none ? FALSE : TRUE);
   sync_focus_controller(self);
   cppsh_view_sync_cursor(self);
   gtk_widget_queue_draw(GTK_WIDGET(self));

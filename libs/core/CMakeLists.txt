@@ -3,6 +3,7 @@ add_library(cppsh_core STATIC
   src/text.cpp
   src/reactive.cpp
   src/animation.cpp
+  src/transition.cpp
   src/input_editor.cpp
   src/core.cpp
 )

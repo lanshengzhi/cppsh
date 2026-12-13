@@ -467,11 +467,11 @@ function App() {
                 />
               </If>
               <If when={telemetryLabel().length > 0}>
-                <Text style={{ fontSize: 11, fontWeight: 600, color: theme().accentText }}>
+                <Text style={{ fontSize: 11, fontWeight: 600, fontVariant: "tabular-nums", color: theme().accentText }}>
                   {telemetryLabel()}
                 </Text>
               </If>
-              <Text style={{ fontSize: 11, color: theme().textMuted }}>
+              <Text style={{ fontSize: 11, fontVariant: "tabular-nums", color: theme().textMuted }}>
                 {activeThread()?.messages.length ?? 0} messages
               </Text>
               <IconButton
@@ -525,7 +525,15 @@ function App() {
                   onKeyDown={handleFindKeyDown}
                   style={{ width: 180, height: 22, fontSize: 12, color: theme().text }}
                 />
-                <Text style={{ fontSize: 10, color: theme().textMuted, minWidth: 40, textAlign: "right" }}>
+                <Text
+                  style={{
+                    fontSize: 10,
+                    fontVariant: "tabular-nums",
+                    color: theme().textMuted,
+                    minWidth: 40,
+                    textAlign: "right",
+                  }}
+                >
                   {findQuery().trim().length === 0
                     ? ""
                     : findMatches().length === 0
@@ -560,24 +568,38 @@ function App() {
             </If>
 
             {/* Variable-height Virtualized <List> inside <Selectable> */}
-            <Selectable
-              selectionColor={theme().selection}
-              onSelectionChange={handleTimelineSelection}
-              style={{ flex: 1, flexDirection: "column", overflow: "hidden" }}
-            >
-              <List
-                ref={timelineListRef}
-                data={activeThread()?.messages ?? []}
-                estimatedItemHeight={132}
-                overscan={6}
-                stickToBottom={stickToBottom()}
-                key={(m) => m.id}
-                onScroll={handleTimelineScroll}
-                style={{ flex: 1 }}
+            <View style={{ flex: 1, position: "relative", overflow: "hidden" }}>
+              <Selectable
+                selectionColor={theme().selection}
+                onSelectionChange={handleTimelineSelection}
+                style={{ flex: 1, flexDirection: "column", overflow: "hidden" }}
               >
-                {(msg) => <MessageCard message={msg} />}
-              </List>
-            </Selectable>
+                <List
+                  ref={timelineListRef}
+                  data={activeThread()?.messages ?? []}
+                  estimatedItemHeight={132}
+                  overscan={6}
+                  stickToBottom={stickToBottom()}
+                  key={(m) => m.id}
+                  onScroll={handleTimelineScroll}
+                  style={{ flex: 1 }}
+                >
+                  {(msg) => <MessageCard message={msg} />}
+                </List>
+              </Selectable>
+              {/* Subtle top scroll-edge fade (t3code workspace-titlebar-scroll-fade) */}
+              <View
+                style={{
+                  position: "absolute",
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: 14,
+                  pointerEvents: "none",
+                  backgroundImage: `linear-gradient(to bottom, ${theme().bg}, transparent)`,
+                }}
+              />
+            </View>
 
             {/* Jump-to-bottom Floating Pill */}
             <If when={!stickToBottom()}>

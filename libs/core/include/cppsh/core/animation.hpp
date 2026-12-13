@@ -21,13 +21,6 @@ enum class AnimProp : uint8_t {
   Rotation = 4,  // degrees
 };
 
-enum class EasingKind : uint8_t {
-  Linear = 0,
-  EaseIn = 1,
-  EaseOut = 2,
-  EaseInOut = 3,
-};
-
 struct InterpolateRange {
   double in_min = 0.0;
   double in_max = 1.0;

@@ -479,6 +479,11 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
 
       {/* Main Composer Card */}
       <View
+        focusWithinStyle={{
+          borderColor: theme().borderFocus,
+          outlineWidth: 1,
+          outlineColor: theme().borderFocus,
+        }}
         style={{
           backgroundColor: theme().bgComposer,
           borderRadius: 12,
@@ -486,6 +491,7 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
           borderColor: theme().border,
           padding: 10,
           gap: 8,
+          transition: "border-color 140ms ease-out, outline-color 140ms ease-out",
         }}
       >
         {/* Queued Prompts Shelf (Pike follow_up / steer) */}

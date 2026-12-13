@@ -3,8 +3,11 @@
 #include "cppsh/core/types.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace cppsh {
 
@@ -81,6 +84,11 @@ enum class FontStyle : uint8_t {
   Italic = 1,
 };
 
+enum class FontVariant : uint8_t {
+  Normal = 0,
+  TabularNums = 1,
+};
+
 enum class TextDecorationLine : uint8_t {
   None = 0,
   Underline = 1,
@@ -126,6 +134,7 @@ struct TextStyle {
   Points font_size = 16.0f;
   FontWeight font_weight = FontWeight::Normal;
   FontStyle font_style = FontStyle::Normal;
+  FontVariant font_variant = FontVariant::Normal;
   TextDecorationLine text_decoration_line = TextDecorationLine::None;
   Points letter_spacing = 0.0f;
   std::optional<Points> line_height;
@@ -139,9 +148,9 @@ struct TextStyle {
 
   [[nodiscard]] bool metrics_equal(const TextStyle& other) const noexcept {
     return font_size == other.font_size && font_weight == other.font_weight &&
-           font_style == other.font_style && letter_spacing == other.letter_spacing &&
-           line_height == other.line_height && text_align == other.text_align &&
-           font_family == other.font_family;
+           font_style == other.font_style && font_variant == other.font_variant &&
+           letter_spacing == other.letter_spacing && line_height == other.line_height &&
+           text_align == other.text_align && font_family == other.font_family;
   }
 };
 
@@ -185,6 +194,69 @@ struct BorderRadii {
   static constexpr BorderRadii all(Points r) noexcept { return {r, r, r, r}; }
 };
 
+struct Outline {
+  Points width = 0.0f;
+  Color color = Color::transparent();
+  Points offset = 0.0f;
+
+  constexpr bool operator==(const Outline&) const = default;
+  [[nodiscard]] constexpr bool visible() const noexcept {
+    return width > 0.0f && !color.is_transparent();
+  }
+};
+
+struct GradientStop {
+  float offset = 0.0f;  // Normalized [0, 1]
+  Color color = Color::transparent();
+
+  constexpr bool operator==(const GradientStop&) const = default;
+};
+
+struct LinearGradient {
+  // CSS angle in degrees: 0deg = to top, 90deg = to right, 180deg = to bottom.
+  float angle_deg = 180.0f;
+  std::vector<GradientStop> stops;
+
+  bool operator==(const LinearGradient&) const = default;
+
+  // Parses CSS `linear-gradient(...)`. Returns nullopt on "none" or malformed input.
+  static std::optional<LinearGradient> parse(std::string_view input);
+};
+
+enum TransitionPropBit : uint32_t {
+  kTransNone = 0,
+  kTransBackgroundColor = 1u << 0,
+  kTransBorderColor = 1u << 1,
+  kTransBorderRadius = 1u << 2,
+  kTransOpacity = 1u << 3,
+  kTransOutlineColor = 1u << 4,
+  kTransOutlineWidth = 1u << 5,
+  kTransBoxShadow = 1u << 6,
+  kTransColors = kTransBackgroundColor | kTransBorderColor | kTransOutlineColor,
+  kTransAll = kTransBackgroundColor | kTransBorderColor | kTransBorderRadius | kTransOpacity |
+              kTransOutlineColor | kTransOutlineWidth | kTransBoxShadow,
+};
+
+struct StyleTransition {
+  uint32_t props = kTransNone;
+  float duration_ms = 0.0f;
+  float delay_ms = 0.0f;
+  EasingKind easing = EasingKind::EaseOut;
+
+  constexpr bool operator==(const StyleTransition&) const = default;
+  [[nodiscard]] constexpr bool active() const noexcept {
+    return props != kTransNone && duration_ms > 0.0f;
+  }
+};
+
+struct ViewVisualExtra {
+  Outline outline;
+  std::optional<LinearGradient> background_gradient;
+  StyleTransition transition;
+
+  bool operator==(const ViewVisualExtra&) const = default;
+};
+
 struct ViewStyle {
   Color background_color = Color::transparent();
   BorderRadii border_radii;
@@ -193,10 +265,44 @@ struct ViewStyle {
   float opacity = 1.0f;
   Overflow overflow = Overflow::Visible;
   std::optional<BoxShadow> box_shadow;
+  std::shared_ptr<const ViewVisualExtra> extra;
   bool focusable = false;
+  bool pointer_events_none = false;
   Cursor cursor = Cursor::Auto;
 
-  constexpr bool operator==(const ViewStyle&) const = default;
+  [[nodiscard]] const Outline& outline() const noexcept {
+    static const Outline kEmpty{};
+    return extra ? extra->outline : kEmpty;
+  }
+  [[nodiscard]] const LinearGradient* background_gradient() const noexcept {
+    return (extra && extra->background_gradient.has_value()) ? &*extra->background_gradient
+                                                             : nullptr;
+  }
+  [[nodiscard]] const StyleTransition& transition() const noexcept {
+    static const StyleTransition kEmpty{};
+    return extra ? extra->transition : kEmpty;
+  }
+  [[nodiscard]] ViewVisualExtra& ensure_extra() {
+    auto copy = extra ? std::make_shared<ViewVisualExtra>(*extra)
+                      : std::make_shared<ViewVisualExtra>();
+    ViewVisualExtra& ref = *copy;
+    extra = std::move(copy);
+    return ref;
+  }
+
+  bool operator==(const ViewStyle& o) const noexcept {
+    auto eq_extra = [](const std::shared_ptr<const ViewVisualExtra>& a,
+                       const std::shared_ptr<const ViewVisualExtra>& b) -> bool {
+      if (a == b) return true;
+      if (!a || !b) return false;
+      return *a == *b;
+    };
+    return background_color == o.background_color && border_radii == o.border_radii &&
+           border_widths == o.border_widths && border_colors == o.border_colors &&
+           opacity == o.opacity && overflow == o.overflow && box_shadow == o.box_shadow &&
+           eq_extra(extra, o.extra) && focusable == o.focusable &&
+           pointer_events_none == o.pointer_events_none && cursor == o.cursor;
+  }
 };
 
 enum StyleExplicitBit : uint32_t {
@@ -217,6 +323,15 @@ enum StyleExplicitBit : uint32_t {
   kExplicitFocusable = 1u << 14,
   kExplicitCursor = 1u << 15,
   kExplicitTextDecorationLine = 1u << 16,
+  kExplicitOutlineWidth = 1u << 17,
+  kExplicitOutlineColor = 1u << 18,
+  kExplicitOutlineOffset = 1u << 19,
+  kExplicitBackgroundGradient = 1u << 20,
+  kExplicitTransitionProps = 1u << 21,
+  kExplicitTransitionDuration = 1u << 22,
+  kExplicitTransitionDelay = 1u << 23,
+  kExplicitTransitionTiming = 1u << 24,
+  kExplicitPointerEvents = 1u << 25,
 };
 
 struct Style {
@@ -263,6 +378,7 @@ struct Style {
   std::optional<Points> font_size;
   std::optional<FontWeight> font_weight;
   std::optional<FontStyle> font_style;
+  std::optional<FontVariant> font_variant;
   std::optional<TextDecorationLine> text_decoration_line;
   std::optional<Points> letter_spacing;
   std::optional<Points> line_height;
@@ -285,9 +401,9 @@ struct Style {
 
   [[nodiscard]] bool text_metrics_equal(const Style& o) const noexcept {
     return font_size == o.font_size && font_weight == o.font_weight &&
-           font_style == o.font_style && letter_spacing == o.letter_spacing &&
-           line_height == o.line_height && text_align == o.text_align &&
-           font_family == o.font_family;
+           font_style == o.font_style && font_variant == o.font_variant &&
+           letter_spacing == o.letter_spacing && line_height == o.line_height &&
+           text_align == o.text_align && font_family == o.font_family;
   }
 
   // Overlays `over`'s explicitly-set properties on top of `base` (for hover/active/focus/disabled).
@@ -333,10 +449,39 @@ struct Style {
     if (over.explicit_mask & kExplicitBorderRadii) out.view.border_radii = over.view.border_radii;
     if (over.explicit_mask & kExplicitBorderWidths) out.view.border_widths = over.view.border_widths;
     if (over.explicit_mask & kExplicitBorderColors) out.view.border_colors = over.view.border_colors;
+    constexpr uint32_t kExtraBits = kExplicitBackgroundGradient | kExplicitOutlineWidth |
+                                    kExplicitOutlineColor | kExplicitOutlineOffset |
+                                    kExplicitTransitionProps | kExplicitTransitionDuration |
+                                    kExplicitTransitionDelay | kExplicitTransitionTiming;
+    if (over.explicit_mask & kExtraBits) {
+      auto& ex = out.view.ensure_extra();
+      if (over.explicit_mask & kExplicitBackgroundGradient) {
+        ex.background_gradient =
+            over.view.extra ? over.view.extra->background_gradient : std::nullopt;
+      }
+      if (over.explicit_mask & kExplicitOutlineWidth) ex.outline.width = over.view.outline().width;
+      if (over.explicit_mask & kExplicitOutlineColor) ex.outline.color = over.view.outline().color;
+      if (over.explicit_mask & kExplicitOutlineOffset) ex.outline.offset = over.view.outline().offset;
+      if (over.explicit_mask & kExplicitTransitionProps) {
+        ex.transition.props = over.view.transition().props;
+      }
+      if (over.explicit_mask & kExplicitTransitionDuration) {
+        ex.transition.duration_ms = over.view.transition().duration_ms;
+      }
+      if (over.explicit_mask & kExplicitTransitionDelay) {
+        ex.transition.delay_ms = over.view.transition().delay_ms;
+      }
+      if (over.explicit_mask & kExplicitTransitionTiming) {
+        ex.transition.easing = over.view.transition().easing;
+      }
+    }
     if (over.explicit_mask & kExplicitOpacity) out.view.opacity = over.view.opacity;
     if (over.explicit_mask & kExplicitOverflow) out.view.overflow = over.view.overflow;
     if (over.explicit_mask & kExplicitBoxShadow) out.view.box_shadow = over.view.box_shadow;
     if (over.explicit_mask & kExplicitFocusable) out.view.focusable = over.view.focusable;
+    if (over.explicit_mask & kExplicitPointerEvents) {
+      out.view.pointer_events_none = over.view.pointer_events_none;
+    }
     if (over.explicit_mask & kExplicitCursor) out.view.cursor = over.view.cursor;
 
     if (over.color.has_value()) out.color = over.color;
@@ -344,6 +489,7 @@ struct Style {
     if (over.font_size.has_value()) out.font_size = over.font_size;
     if (over.font_weight.has_value()) out.font_weight = over.font_weight;
     if (over.font_style.has_value()) out.font_style = over.font_style;
+    if (over.font_variant.has_value()) out.font_variant = over.font_variant;
     if (over.explicit_mask & kExplicitTextDecorationLine) out.text_decoration_line = over.text_decoration_line;
     if (over.letter_spacing.has_value()) out.letter_spacing = over.letter_spacing;
     if (over.line_height.has_value()) out.line_height = over.line_height;

@@ -122,6 +122,7 @@ function DiffRow(props: { line: () => DiffLine }) {
           fontSize: 10,
           lineHeight: 16,
           fontFamily: "monospace",
+          fontVariant: "tabular-nums",
           color: theme().textMuted,
           textAlign: "right",
         }}
@@ -135,6 +136,7 @@ function DiffRow(props: { line: () => DiffLine }) {
           fontSize: 10,
           lineHeight: 16,
           fontFamily: "monospace",
+          fontVariant: "tabular-nums",
           color: theme().textMuted,
           textAlign: "right",
         }}
@@ -214,8 +216,8 @@ function DiffFileHeaderRow(props: {
       >
         {f().status === "renamed" ? `${f().oldPath} → ${f().newPath}` : f().path}
       </Text>
-      <Text style={{ fontSize: 10, fontWeight: "bold", color: theme().success }}>+{f().additions}</Text>
-      <Text style={{ fontSize: 10, fontWeight: "bold", color: theme().danger }}>-{f().deletions}</Text>
+      <Text style={{ fontSize: 10, fontWeight: "bold", fontVariant: "tabular-nums", color: theme().success }}>+{f().additions}</Text>
+      <Text style={{ fontSize: 10, fontWeight: "bold", fontVariant: "tabular-nums", color: theme().danger }}>-{f().deletions}</Text>
       <If when={f().path !== "/dev/null" && f().status !== "deleted"}>
         <IconButton
           svg={ICONS.file}
@@ -359,6 +361,11 @@ function PanelTabButton(props: { tab: RightPanelTab; label: string }) {
       activeStyle={{
         backgroundColor: active() ? theme().bgActiveHover : theme().bgPressed,
       }}
+      focusVisibleStyle={{
+        outlineWidth: 2,
+        outlineColor: theme().borderFocus,
+        outlineOffset: 1,
+      }}
       style={{
         flex: 1,
         alignItems: "center",
@@ -367,6 +374,8 @@ function PanelTabButton(props: { tab: RightPanelTab; label: string }) {
         backgroundColor: active() ? theme().accentSoft : "transparent",
         borderWidth: 1,
         borderColor: active() ? theme().accent : "transparent",
+        transition: "background-color 120ms ease-out, border-color 120ms ease-out",
+        focusable: true,
         cursor: "pointer",
       }}
     >

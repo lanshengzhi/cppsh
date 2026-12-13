@@ -431,6 +431,7 @@ TurnResult HeadlessEngine::reload_module(std::string_view source, std::string_vi
 TurnResult HeadlessEngine::dispatch_press(NodeId node_id) {
   TurnResult res;
   if (core_.is_node_disabled(node_id)) return res;
+  core_.set_keyboard_focus_modality(false);
   res.js = js_->dispatch_press(node_id);
   res.batch = commit_and_settle(core_, *js_);
   return res;
@@ -504,6 +505,10 @@ TurnResult HeadlessEngine::dispatch_native_event(NodeId node_id, const NativeVal
 
 TurnResult HeadlessEngine::dispatch_key_down(NodeId node_id, const KeyEvent& key_event) {
   TurnResult res;
+  if (key_event.key != "Shift" && key_event.key != "Control" && key_event.key != "Alt" &&
+      key_event.key != "Meta") {
+    core_.set_keyboard_focus_modality(true);
+  }
   NodeId js_target = node_id;
   if (js_target == kInvalidNodeId && js_->focused_node() == kInvalidNodeId &&
       core_.selection_scope_root() != kInvalidNodeId) {
@@ -667,6 +672,7 @@ TurnResult HeadlessEngine::dispatch_pointer_down(NodeId node_id,
                                                  const PointerEvent& event,
                                                  int click_count) {
   TurnResult res;
+  core_.set_keyboard_focus_modality(false);
   PointerEvent ev = event;
   int effective_click_count = (click_count > 1) ? click_count : ev.click_count;
   ev.click_count = effective_click_count;
@@ -1467,6 +1473,7 @@ void Engine::thread_main() {
         }
       } else if (auto* press = std::get_if<CmdPress>(&cmd)) {
         if (!core.is_node_disabled(press->node_id)) {
+          core.set_keyboard_focus_modality(false);
           report_eval(js->dispatch_press(press->node_id), false);
           needs_commit = true;
         }
@@ -1506,6 +1513,10 @@ void Engine::thread_main() {
         report_eval(js->dispatch_native_event(nev->node_id, nev->payload), false);
         needs_commit = true;
       } else if (auto* kd = std::get_if<CmdKeyDown>(&cmd)) {
+        if (kd->key_event.key != "Shift" && kd->key_event.key != "Control" &&
+            kd->key_event.key != "Alt" && kd->key_event.key != "Meta") {
+          core.set_keyboard_focus_modality(true);
+        }
         NodeId js_target = kd->node_id;
         if (js_target == kInvalidNodeId && js->focused_node() == kInvalidNodeId &&
             core.selection_scope_root() != kInvalidNodeId) {
@@ -1652,6 +1663,7 @@ void Engine::thread_main() {
         core.set_focused_node(js->focused_node());
         needs_commit = true;
       } else if (auto* pd = std::get_if<CmdPointerDown>(&cmd)) {
+        core.set_keyboard_focus_modality(false);
         PointerEvent ev = pd->event;
         int effective_click_count = (pd->click_count > 1) ? pd->click_count : ev.click_count;
         ev.click_count = effective_click_count;

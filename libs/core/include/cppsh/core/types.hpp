@@ -31,6 +31,13 @@ enum class ColorScheme : uint8_t {
   Dark = 1,
 };
 
+enum class EasingKind : uint8_t {
+  Linear = 0,
+  EaseIn = 1,
+  EaseOut = 2,
+  EaseInOut = 3,
+};
+
 enum class PopoverPlacement : uint8_t {
   BottomStart = 0,
   Bottom = 1,

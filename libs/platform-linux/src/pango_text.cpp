@@ -172,6 +172,9 @@ void configure_pango_layout(PangoLayout* layout,
     if (span.style.font_style != FontStyle::Normal) {
       insert_attr(pango_attr_style_new(to_pango_style(span.style.font_style)), metric_end);
     }
+    if (span.style.font_variant == FontVariant::TabularNums) {
+      insert_attr(pango_attr_font_features_new("tnum=1"), metric_end);
+    }
     if (span.style.letter_spacing != 0.0f) {
       insert_attr(pango_attr_letter_spacing_new(static_cast<int>(
                       std::lround(span.style.letter_spacing * static_cast<float>(PANGO_SCALE)))),
@@ -303,9 +306,10 @@ void PangoTextEngine::configure_fast(LayoutSlot& slot,
       (max_width > 0.0f && std::isfinite(max_width))
           ? static_cast<int>(std::ceil(max_width * static_cast<float>(PANGO_SCALE)))
           : -1;
-  // Fast path: 99% of texts have 1 span, no explicit line_height, and no letter_spacing -> ZERO PangoAttrList allocs!
+  // Fast path: 99% of texts have 1 span, no explicit line_height, no letter_spacing, and normal font_variant -> ZERO PangoAttrList allocs!
   if (text.spans.size() == 1 && !text.spans[0].style.line_height.has_value() &&
-      text.spans[0].style.letter_spacing == 0.0f) {
+      text.spans[0].style.letter_spacing == 0.0f &&
+      text.spans[0].style.font_variant == FontVariant::Normal) {
     const auto& span = text.spans[0];
     if (slot.has_attrs) {
       pango_layout_set_attributes(layout, nullptr);
@@ -354,6 +358,7 @@ uint64_t PangoTextEngine::hash_text_metrics(const AttributedText& text) noexcept
     hash_combine(h, float_bits(s.style.font_size));
     hash_combine(h, static_cast<uint64_t>(s.style.font_weight));
     hash_combine(h, static_cast<uint64_t>(s.style.font_style));
+    hash_combine(h, static_cast<uint64_t>(s.style.font_variant));
     hash_combine(h, float_bits(s.style.letter_spacing));
     hash_combine(h, s.style.line_height.has_value() ? float_bits(*s.style.line_height) : 0ULL);
     hash_combine(h, hash_bytes(s.style.font_family));

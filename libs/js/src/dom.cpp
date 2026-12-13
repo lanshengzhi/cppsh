@@ -364,7 +364,7 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
   }
 
   if (key == "hoverStyle" || key == "activeStyle" || key == "focusStyle" ||
-      key == "disabledStyle") {
+      key == "focusWithinStyle" || key == "focusVisibleStyle" || key == "disabledStyle") {
     bool present = JS_IsObject(val) && !JS_IsNull(val);
     auto& ss = state_styles[id];
     Style decoded = present ? detail::decode_style_value(ctx, val, atoms, nullptr) : Style{};
@@ -377,11 +377,18 @@ void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst v
     } else if (key == "focusStyle") {
       ss.focus = std::move(decoded);
       ss.has_focus = present;
+    } else if (key == "focusWithinStyle") {
+      ss.focus_within = std::move(decoded);
+      ss.has_focus_within = present;
+    } else if (key == "focusVisibleStyle") {
+      ss.focus_visible = std::move(decoded);
+      ss.has_focus_visible = present;
     } else {
       ss.disabled = std::move(decoded);
       ss.has_disabled = present;
     }
-    if (!ss.has_hover && !ss.has_active && !ss.has_focus && !ss.has_disabled) {
+    if (!ss.has_hover && !ss.has_active && !ss.has_focus && !ss.has_focus_within &&
+        !ss.has_focus_visible && !ss.has_disabled) {
       state_styles.erase(id);
       ops.push_back(OpSetStateStyles{id, nullptr});
     } else {

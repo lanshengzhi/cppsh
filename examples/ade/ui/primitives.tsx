@@ -166,6 +166,7 @@ export function Button(props: ButtonProps) {
       backgroundColor: c.bg,
       borderWidth: variant() === "ghost" ? 0 : 1,
       borderColor: c.border,
+      transition: "background-color 120ms ease-out, border-color 120ms ease-out, opacity 120ms ease-out, outline-color 120ms ease-out",
       focusable: props.focusable ?? true,
       cursor: disabled() ? "not-allowed" : "pointer",
     };
@@ -183,8 +184,10 @@ export function Button(props: ButtonProps) {
       activeStyle={{
         backgroundColor: colors().activeBg,
       }}
-      focusStyle={{
-        borderColor: theme().borderFocus,
+      focusVisibleStyle={{
+        outlineWidth: 2,
+        outlineColor: theme().borderFocus,
+        outlineOffset: 1,
       }}
       disabledStyle={{
         opacity: 0.45,
@@ -311,8 +314,10 @@ export function IconButton(props: IconButtonProps) {
       activeStyle={{
         backgroundColor: activeBg(),
       }}
-      focusStyle={{
-        borderColor: theme().borderFocus,
+      focusVisibleStyle={{
+        outlineWidth: 2,
+        outlineColor: theme().borderFocus,
+        outlineOffset: 1,
       }}
       disabledStyle={{
         opacity: 0.4,
@@ -326,6 +331,7 @@ export function IconButton(props: IconButtonProps) {
           backgroundColor: bg(),
           borderWidth: variant() === "surface" || active() || variant() === "accent" ? 1 : 0,
           borderColor: borderColor(),
+          transition: "background-color 120ms ease-out, border-color 120ms ease-out, opacity 120ms ease-out, outline-color 120ms ease-out",
           focusable: true,
           cursor: disabled() ? "not-allowed" : "pointer",
         },
@@ -378,7 +384,9 @@ export function Badge(props: BadgeProps) {
       <If when={Boolean(props.icon)}>
         <Icon svg={props.icon ?? ""} size={10} color={palette().fg} />
       </If>
-      <Text style={{ fontSize: 10, fontWeight: 600, color: palette().fg }}>{props.label}</Text>
+      <Text style={{ fontSize: 10, fontWeight: 600, fontVariant: "tabular-nums", color: palette().fg }}>
+        {props.label}
+      </Text>
     </View>
   );
 }
@@ -461,6 +469,11 @@ export function MenuRow(props: MenuRowProps) {
             ? theme().dangerSoftHover
             : theme().bgPressed,
       }}
+      focusVisibleStyle={{
+        outlineWidth: 2,
+        outlineColor: theme().borderFocus,
+        outlineOffset: -1,
+      }}
       disabledStyle={{
         opacity: 0.45,
       }}
@@ -474,6 +487,7 @@ export function MenuRow(props: MenuRowProps) {
           borderRadius: 6,
           backgroundColor: selected() ? theme().bgActive : "transparent",
           gap: 8,
+          transition: "background-color 100ms ease-out, outline-color 100ms ease-out",
           cursor: disabled() ? "not-allowed" : "pointer",
         },
         props.style,

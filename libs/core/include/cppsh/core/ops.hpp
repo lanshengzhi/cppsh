@@ -216,10 +216,14 @@ struct StateStyleSet {
   Style hover;
   Style active;
   Style focus;
+  Style focus_within;
+  Style focus_visible;
   Style disabled;
   bool has_hover = false;
   bool has_active = false;
   bool has_focus = false;
+  bool has_focus_within = false;
+  bool has_focus_visible = false;
   bool has_disabled = false;
 
   bool operator==(const StateStyleSet&) const = default;

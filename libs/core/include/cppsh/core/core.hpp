@@ -71,6 +71,7 @@ class Core {
   // Custom-drawn <Input> editing & caret geometry (Engine thread)
   [[nodiscard]] bool is_input_node(NodeId id) const noexcept;
   [[nodiscard]] bool input_has_on_paste(NodeId id) const noexcept;
+  void set_keyboard_focus_modality(bool keyboard);
   void set_focused_node(NodeId id);
 
   // Native interaction state styles (hover/active/focus/disabled) resolved on the Engine thread.
@@ -192,6 +193,8 @@ class Core {
     bool hovered = false;
     bool pressed = false;
     bool focused = false;
+    bool focus_within = false;
+    bool focus_visible = false;
     bool disabled = false;
   };
 
@@ -409,6 +412,7 @@ class Core {
   std::optional<std::string> pending_window_title_;
   std::optional<NodeId> pending_focus_;
   NodeId focused_node_ = kInvalidNodeId;
+  bool keyboard_focus_modality_ = false;
   std::vector<AnimOp> pending_anim_ops_;
   std::vector<OpSetPointerCapture> pending_pointer_captures_;
   std::vector<OpSetScrollOffset> pending_scroll_offsets_;
