@@ -43,8 +43,8 @@ import {
   switchPikeModel,
 } from "../pike/controller";
 import { abortActiveStream, toggleTransportMode } from "../transport";
-import { contextMenu } from "../store";
 import type { CommandPaletteItem } from "../types";
+import { Kbd } from "../ui/primitives";
 
 interface PaletteRow extends CommandPaletteItem {
   category: "Actions" | "Models" | "Threads";
@@ -330,7 +330,7 @@ export function Overlays(props: { onFocusComposer: () => void }) {
               borderWidth: 1,
               borderColor: theme().border,
               overflow: "hidden",
-              boxShadow: { offsetX: 0, offsetY: 16, blurRadius: 36, color: "rgba(0,0,0,0.55)" },
+              boxShadow: theme().shadowModal,
             }}
           >
             <View
@@ -359,7 +359,7 @@ export function Overlays(props: { onFocusComposer: () => void }) {
                 onKeyDown={handlePaletteKey}
                 style={{ flex: 1, height: 26, fontSize: 14, color: theme().text }}
               />
-              <Text style={{ fontSize: 10, color: theme().textMuted }}>ESC</Text>
+              <Kbd label="ESC" />
             </View>
 
             <Scroll style={{ maxHeight: 420, padding: 6 }}>
@@ -375,6 +375,12 @@ export function Overlays(props: { onFocusComposer: () => void }) {
                     return (
                       <View
                         onPress={() => executeCommand(cmd())}
+                        hoverStyle={{
+                          backgroundColor: active() ? theme().bgActiveHover : theme().bgHover,
+                        }}
+                        activeStyle={{
+                          backgroundColor: theme().bgPressed,
+                        }}
                         style={{
                           flexDirection: "row",
                           alignItems: "center",
@@ -416,18 +422,7 @@ export function Overlays(props: { onFocusComposer: () => void }) {
                           </Text>
                         </View>
                         <If when={Boolean(cmd().shortcut)}>
-                          <Text
-                            style={{
-                              fontSize: 10,
-                              color: theme().textSecondary,
-                              backgroundColor: theme().bgHover,
-                              paddingHorizontal: 6,
-                              paddingVertical: 2,
-                              borderRadius: 4,
-                            }}
-                          >
-                            {cmd().shortcut ?? ""}
-                          </Text>
+                          <Kbd label={cmd().shortcut ?? ""} />
                         </If>
                       </View>
                     );
@@ -435,65 +430,6 @@ export function Overlays(props: { onFocusComposer: () => void }) {
                 </Each>
               </View>
             </Scroll>
-          </View>
-        </Overlay>
-      </If>
-
-      {/* Floating Right-Click Context Menu Overlay */}
-      <If when={contextMenu() !== null}>
-        <Overlay
-          modal={false}
-          dismissOnOutsidePress={true}
-          backdropColor="rgba(0,0,0,0)"
-          onDismiss={() => contextMenu.set(null)}
-        >
-          <View
-            style={{
-              position: "absolute",
-              left: Math.max(8, Math.round(contextMenu()?.x ?? 120)),
-              top: Math.max(8, Math.round(contextMenu()?.y ?? 120)),
-              width: 220,
-              backgroundColor: theme().bgCard,
-              borderRadius: 9,
-              borderWidth: 1,
-              borderColor: theme().border,
-              padding: 5,
-              gap: 2,
-              boxShadow: { offsetX: 0, offsetY: 10, blurRadius: 24, color: "rgba(0,0,0,0.45)" },
-            }}
-          >
-            <If when={Boolean(contextMenu()?.title)}>
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="tail"
-                style={{
-                  fontSize: 10,
-                  color: theme().textMuted,
-                  paddingHorizontal: 8,
-                  paddingVertical: 4,
-                  borderBottomWidth: 1,
-                  borderBottomColor: theme().borderSubtle,
-                }}
-              >
-                {contextMenu()?.title ?? ""}
-              </Text>
-            </If>
-            <Each of={contextMenu()?.actions ?? []} key={(a) => a.id}>
-              {(act) => (
-                <View
-                  onPress={() => {
-                    const fn = act().onSelect;
-                    contextMenu.set(null);
-                    fn();
-                  }}
-                  style={{ paddingHorizontal: 8, paddingVertical: 6, borderRadius: 6, cursor: "pointer" }}
-                >
-                  <Text style={{ fontSize: 12, color: act().danger ? theme().danger : theme().text }}>
-                    {act().label}
-                  </Text>
-                </View>
-              )}
-            </Each>
           </View>
         </Overlay>
       </If>

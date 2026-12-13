@@ -7,7 +7,6 @@ import {
   type SyntaxTokenKind,
 } from "../markdown/highlight";
 import {
-  collectInlineLinks,
   createMarkdownStream,
   type InlineSpan,
   type MarkdownBlock,
@@ -16,16 +15,10 @@ import {
 } from "../markdown/parser";
 import { ICONS } from "../icons";
 import { showToast, theme } from "../store";
+import { Button } from "../ui/primitives";
 
 export interface MarkdownFileTarget {
   path: string;
-  line?: number;
-}
-
-interface LinkItem {
-  label: string;
-  href?: string;
-  path?: string;
   line?: number;
 }
 
@@ -33,77 +26,31 @@ function syntaxColor(kind: SyntaxTokenKind): string {
   return theme().syntax[kind] ?? theme().syntax.plain;
 }
 
-function openLinkItem(item: LinkItem, onOpenFile?: (path: string, line?: number) => void): void {
-  if (item.path) {
+function openInlineTarget(
+  span: InlineSpan,
+  onOpenFile?: (path: string, line?: number) => void
+): void {
+  if (span.filePath) {
     if (onOpenFile) {
-      onOpenFile(item.path, item.line);
+      onOpenFile(span.filePath, span.line);
     } else {
       showToast("No workspace available to open file");
     }
     return;
   }
-  if (item.href && /^(https?:|mailto:)/i.test(item.href)) {
-    void openExternal(item.href).catch((err: unknown) =>
+  if (span.href && /^(https?:|mailto:)/i.test(span.href)) {
+    void openExternal(span.href).catch((err: unknown) =>
       showToast(`Open link failed: ${err instanceof Error ? err.message : String(err)}`)
     );
   }
 }
 
-/** Clickable chips for external URLs and workspace file references found in an inline run. */
-function LinkChips(props: {
-  links: () => LinkItem[];
-  onOpenFile?: (path: string, line?: number) => void;
-}) {
-  return (
-    <If when={props.links().length > 0}>
-      <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5, marginTop: 2 }}>
-        <Each of={props.links()} key={(l) => `${l.href ?? l.path}:${l.line ?? 0}`}>
-          {(l) => (
-            <View
-              onPress={() => openLinkItem(l(), props.onOpenFile)}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 7,
-                paddingVertical: 2,
-                borderRadius: 5,
-                backgroundColor: theme().bgCode,
-                borderWidth: 1,
-                borderColor: theme().borderSubtle,
-                cursor: "pointer",
-              }}
-            >
-              <Icon
-                svg={l().path ? ICONS.file : ICONS.externalLink}
-                size={10}
-                color={theme().accentText}
-              />
-              <Text
-                numberOfLines={1}
-                ellipsizeMode="middle"
-                style={{
-                  fontSize: 10,
-                  fontFamily: l().path ? "monospace" : "sans-serif",
-                  color: theme().accentText,
-                  maxWidth: 320,
-                }}
-              >
-                {l().label}
-              </Text>
-            </View>
-          )}
-        </Each>
-      </View>
-    </If>
-  );
-}
-
-/** Recursive inline `<Span>` renderer (bold / italic / strike / inline code / links). */
+/** Recursive inline `<Span>` renderer with native `<Span onPress>` pills and hover states. */
 function InlineNodes(props: {
   spans: () => InlineSpan[];
   color: () => string;
   fontSize: () => number;
+  onOpenFile?: (path: string, line?: number) => void;
 }) {
   return (
     <Each of={props.spans()}>
@@ -116,6 +63,7 @@ function InlineNodes(props: {
                 spans={() => s().children ?? [{ kind: "text", text: s().text }]}
                 color={props.color}
                 fontSize={props.fontSize}
+                onOpenFile={props.onOpenFile}
               />
             </Span>
           );
@@ -127,6 +75,7 @@ function InlineNodes(props: {
                 spans={() => s().children ?? [{ kind: "text", text: s().text }]}
                 color={props.color}
                 fontSize={props.fontSize}
+                onOpenFile={props.onOpenFile}
               />
             </Span>
           );
@@ -138,19 +87,44 @@ function InlineNodes(props: {
                 spans={() => s().children ?? [{ kind: "text", text: s().text }]}
                 color={props.color}
                 fontSize={props.fontSize}
+                onOpenFile={props.onOpenFile}
               />
             </Span>
           );
         }
         if (kind() === "code") {
+          const isFile = () => Boolean(s().filePath);
+          if (isFile()) {
+            return (
+              <Span
+                onPress={() => openInlineTarget(s(), props.onOpenFile)}
+                hoverStyle={{
+                  backgroundColor: theme().inlinePillHoverBg,
+                  color: theme().text,
+                }}
+                style={{
+                  fontFamily: "monospace",
+                  fontSize: Math.max(10, props.fontSize() - 1),
+                  color: theme().accentText,
+                  backgroundColor: theme().inlinePillBg,
+                  borderRadius: 4,
+                  paddingHorizontal: 5,
+                  cursor: "pointer",
+                }}
+              >
+                {s().text}
+              </Span>
+            );
+          }
           return (
             <Span
               style={{
                 fontFamily: "monospace",
                 fontSize: Math.max(10, props.fontSize() - 1),
-                color: s().filePath ? theme().accentText : theme().text,
+                color: theme().text,
                 backgroundColor: theme().inlineCodeBg,
-                textDecorationLine: s().filePath ? "underline" : "none",
+                borderRadius: 4,
+                paddingHorizontal: 4,
               }}
             >
               {s().text}
@@ -158,17 +132,28 @@ function InlineNodes(props: {
           );
         }
         if (kind() === "link") {
+          const isFile = () => Boolean(s().filePath);
           return (
             <Span
+              onPress={() => openInlineTarget(s(), props.onOpenFile)}
+              hoverStyle={{
+                color: theme().text,
+                backgroundColor: theme().inlinePillHoverBg,
+              }}
               style={{
                 color: theme().accentText,
-                textDecorationLine: "underline",
+                textDecorationLine: isFile() ? "none" : "underline",
+                backgroundColor: isFile() ? theme().inlinePillBg : "transparent",
+                borderRadius: 4,
+                paddingHorizontal: isFile() ? 5 : 2,
+                cursor: "pointer",
               }}
             >
               <InlineNodes
                 spans={() => s().children ?? [{ kind: "text", text: s().text }]}
                 color={() => theme().accentText}
                 fontSize={props.fontSize}
+                onOpenFile={props.onOpenFile}
               />
             </Span>
           );
@@ -189,20 +174,21 @@ function InlineParagraph(props: {
   const fs = () => props.fontSize?.() ?? 13;
   const lh = () => props.lineHeight?.() ?? Math.round(fs() * 1.54);
   const col = () => props.color?.() ?? theme().text;
-  const links = () => collectInlineLinks(props.spans());
   return (
-    <View style={{ gap: 3 }}>
-      <Text
-        style={{
-          fontSize: fs(),
-          lineHeight: lh(),
-          color: col(),
-        }}
-      >
-        <InlineNodes spans={props.spans} color={col} fontSize={fs} />
-      </Text>
-      <LinkChips links={links} onOpenFile={props.onOpenFile} />
-    </View>
+    <Text
+      style={{
+        fontSize: fs(),
+        lineHeight: lh(),
+        color: col(),
+      }}
+    >
+      <InlineNodes
+        spans={props.spans}
+        color={col}
+        fontSize={fs}
+        onOpenFile={props.onOpenFile}
+      />
+    </Text>
   );
 }
 
@@ -266,23 +252,16 @@ function CodeBlockView(props: {
             </Text>
           </If>
         </View>
-        <View
+        <Button
+          variant="ghost"
+          size="xs"
+          icon={ICONS.copy}
+          iconColor={theme().textMuted}
+          label="Copy"
           onPress={() => {
             void Clipboard.writeText(b().code).then(() => showToast("Code copied"));
           }}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 6,
-            paddingVertical: 2,
-            borderRadius: 4,
-            cursor: "pointer",
-          }}
-        >
-          <Icon svg={ICONS.copy} size={10} color={theme().textMuted} />
-          <Text style={{ fontSize: 10, color: theme().accentText }}>Copy</Text>
-        </View>
+        />
       </View>
 
       {/* Horizontally scrollable highlighted code, chunked into bounded <Text> nodes */}
@@ -445,6 +424,7 @@ function TableView(props: {
                       spans={() => cell()}
                       color={() => theme().text}
                       fontSize={() => props.fontSize() - 1}
+                      onOpenFile={props.onOpenFile}
                     />
                   </Text>
                 </View>
@@ -487,6 +467,7 @@ function TableView(props: {
                           spans={() => cell()}
                           color={() => theme().textSecondary}
                           fontSize={() => props.fontSize() - 1}
+                          onOpenFile={props.onOpenFile}
                         />
                       </Text>
                     </View>
@@ -534,9 +515,13 @@ function HeadingView(props: {
           color: col(),
         }}
       >
-        <InlineNodes spans={() => b().spans} color={col} fontSize={size} />
+        <InlineNodes
+          spans={() => b().spans}
+          color={col}
+          fontSize={size}
+          onOpenFile={props.onOpenFile}
+        />
       </Text>
-      <LinkChips links={() => collectInlineLinks(b().spans)} onOpenFile={props.onOpenFile} />
     </View>
   );
 }

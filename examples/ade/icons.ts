@@ -66,4 +66,8 @@ export const ICONS = {
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.8" y="2.4" width="12.4" height="3.2" rx="0.8"/><path d="M3 5.6v7.2a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V5.6M6.2 8.4h3.6"/></svg>',
   worktree:
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="4" cy="3.2" r="1.5"/><circle cx="4" cy="12.8" r="1.5"/><circle cx="12" cy="3.2" r="1.5"/><path d="M4 4.7v6.6M12 4.7v1.8a3 3 0 0 1-3 3H5.5"/></svg>',
+  quote:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3.2 7.6h3.2v3.8H3.2zM9.6 7.6h3.2v3.8H9.6z"/><path d="M3.2 7.6c0-2 1-3.2 2.8-3.8M9.6 7.6c0-2 1-3.2 2.8-3.8"/></svg>',
+  moreHorizontal:
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="#ffffff"><circle cx="3.5" cy="8" r="1.2"/><circle cx="8" cy="8" r="1.2"/><circle cx="12.5" cy="8" r="1.2"/></svg>',
 } as const;

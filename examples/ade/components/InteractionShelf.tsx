@@ -12,49 +12,20 @@ import type {
   PikeStructuredQuestionWire,
 } from "../pike/protocol";
 import { activeThread, theme } from "../store";
+import { Button, type ButtonVariant } from "../ui/primitives";
 
 function ActionButton(props: {
   label: string;
   tone?: "accent" | "success" | "danger" | "muted";
   onPress: () => void;
 }) {
-  const bg = () => {
-    const t = theme();
-    if (props.tone === "success") return t.successSoft;
-    if (props.tone === "danger") return t.dangerSoft;
-    if (props.tone === "muted") return t.bgCardAlt;
-    return t.accentSoft;
+  const variant = (): ButtonVariant => {
+    if (props.tone === "success") return "success";
+    if (props.tone === "danger") return "danger";
+    if (props.tone === "muted") return "surface";
+    return "soft";
   };
-  const fg = () => {
-    const t = theme();
-    if (props.tone === "success") return t.success;
-    if (props.tone === "danger") return t.danger;
-    if (props.tone === "muted") return t.textSecondary;
-    return t.accentText;
-  };
-  const border = () => {
-    const t = theme();
-    if (props.tone === "success") return t.success;
-    if (props.tone === "danger") return t.danger;
-    if (props.tone === "muted") return t.borderSubtle;
-    return t.accent;
-  };
-  return (
-    <View
-      onPress={props.onPress}
-      style={{
-        paddingHorizontal: 10,
-        paddingVertical: 5,
-        borderRadius: 6,
-        backgroundColor: bg(),
-        borderWidth: 1,
-        borderColor: border(),
-        cursor: "pointer",
-      }}
-    >
-      <Text style={{ fontSize: 11, fontWeight: 600, color: fg() }}>{props.label}</Text>
-    </View>
-  );
+  return <Button variant={variant()} size="sm" label={props.label} onPress={props.onPress} />;
 }
 
 function ToolApprovalCard(props: { interaction: PikeInteractionWire }) {
@@ -201,6 +172,13 @@ function QuestionItem(props: {
               return (
                 <View
                   onPress={() => props.onToggle(val())}
+                  hoverStyle={{
+                    backgroundColor: active() ? theme().accentSoftHover : theme().bgHover,
+                    borderColor: active() ? theme().accent : theme().borderHover,
+                  }}
+                  activeStyle={{
+                    backgroundColor: active() ? theme().bgActiveHover : theme().bgPressed,
+                  }}
                   style={{
                     paddingHorizontal: 9,
                     paddingVertical: 5,

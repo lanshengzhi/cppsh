@@ -1,16 +1,20 @@
 import {
   cleanup,
+  Clipboard,
   Icon,
   List,
   mount,
   Selectable,
+  Selection,
   signal,
   Text,
   View,
+  windowSize,
   type FileDropEvent,
   type KeyEvent,
   type PointerEvent,
   type ScrollEvent,
+  type SelectionChangeEvent,
 } from "cppsh";
 import { Window, windowAction, type WindowBounds } from "cppsh/desktop";
 import { Composer } from "./components/Composer";
@@ -33,6 +37,7 @@ import { isRecoveryActive, recoveryStatusLabel } from "./pike/sync";
 import {
   activeThread,
   activeThreadId,
+  composerText,
   createNewThread,
   daemonConnectionState,
   daemonDisconnectReason,
@@ -56,6 +61,7 @@ import {
   workspacePath,
 } from "./store";
 import { abortActiveStream, disconnectLiveSocket } from "./transport";
+import { Badge, Button } from "./ui/primitives";
 
 function PaneSplitter(props: { onDelta: (dx: number) => void; onFinish: () => void }) {
   const dragging = signal(false);
@@ -86,6 +92,9 @@ function PaneSplitter(props: { onDelta: (dx: number) => void; onFinish: () => vo
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}
+      hoverStyle={{
+        backgroundColor: dragging() ? theme().accent : theme().borderHover,
+      }}
       style={{
         width: 5,
         backgroundColor: dragging() ? theme().accent : "transparent",
@@ -95,8 +104,17 @@ function PaneSplitter(props: { onDelta: (dx: number) => void; onFinish: () => vo
   );
 }
 
+function formatBlockquote(raw: string): string {
+  return raw
+    .trim()
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+}
+
 function App() {
   const isMaximized = windowMaximized;
+  const activeSelection = signal<SelectionChangeEvent | null>(null);
   let focusComposerFn: () => void = () => {};
   let lastAttachedThreadId = "";
 
@@ -132,8 +150,48 @@ function App() {
       return;
     }
     if (ev.key === "Escape" && !paletteOpen()) {
+      if (activeSelection()) {
+        Selection.clear();
+        activeSelection.set(null);
+        return;
+      }
       abortActiveStream();
     }
+  };
+
+  const handleTimelineSelection = (ev: SelectionChangeEvent) => {
+    if (!ev.dragging && ev.text.trim().length > 0 && ev.bounds) {
+      activeSelection.set(ev);
+    } else {
+      activeSelection.set(null);
+    }
+  };
+
+  const applySelectionToComposer = (suffix: string) => {
+    const sel = activeSelection();
+    if (!sel) return;
+    const block = `${formatBlockquote(sel.text)}\n\n${suffix}`;
+    composerText.update((prev) =>
+      prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${block}` : block
+    );
+    Selection.clear();
+    activeSelection.set(null);
+    focusComposerFn();
+  };
+
+  const selectionToolbarPos = () => {
+    const sel = activeSelection();
+    if (!sel?.bounds) return { left: 0, top: 0 };
+    const toolbarW = 216;
+    const toolbarH = 34;
+    const vw = windowSize().width || 1200;
+    const vh = windowSize().height || 800;
+    const rawLeft = sel.bounds.x + sel.bounds.width * 0.5 - toolbarW * 0.5;
+    const left = Math.max(12, Math.min(vw - toolbarW - 12, Math.round(rawLeft)));
+    const above = sel.bounds.y - toolbarH - 8;
+    const below = sel.bounds.y + sel.bounds.height + 8;
+    const top = above >= 48 ? Math.round(above) : Math.min(vh - toolbarH - 12, Math.round(below));
+    return { left, top };
   };
 
   const handleFileDrop = (ev: FileDropEvent) => {
@@ -258,27 +316,16 @@ function App() {
             >
               {daemonBannerMessage()}
             </Text>
-            <View
+            <Button
+              variant="warning"
+              size="xs"
+              icon={ICONS.refresh}
+              disabled={daemonConnectionState() === "reconnecting"}
+              label={daemonConnectionState() === "reconnecting" ? "Reconnecting…" : "Reconnect"}
               onPress={() => {
                 if (daemonConnectionState() !== "reconnecting") void reconnectPikeTransport();
               }}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: 10,
-                paddingVertical: 4,
-                borderRadius: 5,
-                backgroundColor: theme().warning,
-                opacity: daemonConnectionState() === "reconnecting" ? 0.7 : 1,
-                cursor: "pointer",
-              }}
-            >
-              <Icon svg={ICONS.refresh} size={11} color="#ffffff" />
-              <Text style={{ fontSize: 11, fontWeight: 600, color: "#ffffff" }}>
-                {daemonConnectionState() === "reconnecting" ? "Reconnecting…" : "Reconnect"}
-              </Text>
-            </View>
+            />
           </View>
         </If>
 
@@ -324,49 +371,18 @@ function App() {
                 {activeThread()?.title ?? "No Active Thread"}
               </Text>
               <If when={Boolean(activeThread()?.branch)}>
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 7,
-                    paddingVertical: 2,
-                    borderRadius: 5,
-                    backgroundColor: theme().bgCardAlt,
-                    borderWidth: 1,
-                    borderColor: theme().borderSubtle,
-                  }}
-                >
-                  <Icon
-                    svg={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
-                    size={10}
-                    color={theme().accentText}
-                  />
-                  <Text style={{ fontSize: 10, color: theme().accentText }}>
-                    {activeThread()?.branch}
-                    {activeThread()?.checkoutKind === "worktree" ? " · worktree" : ""}
-                  </Text>
-                </View>
+                <Badge
+                  tone={activeThread()?.checkoutKind === "worktree" ? "accent" : "neutral"}
+                  icon={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
+                  label={`${activeThread()?.branch ?? ""}${activeThread()?.checkoutKind === "worktree" ? " · worktree" : ""}`}
+                />
               </If>
               <If when={isRecoveryActive(activeThread()?.recovery)}>
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 7,
-                    paddingVertical: 2,
-                    borderRadius: 5,
-                    backgroundColor: theme().warningSoft,
-                    borderWidth: 1,
-                    borderColor: theme().warning,
-                  }}
-                >
-                  <Icon svg={ICONS.refresh} size={10} color={theme().warning} />
-                  <Text style={{ fontSize: 10, fontWeight: 600, color: theme().warning }}>
-                    {recoveryStatusLabel(activeThread()?.recovery)}
-                  </Text>
-                </View>
+                <Badge
+                  tone="warning"
+                  icon={ICONS.refresh}
+                  label={recoveryStatusLabel(activeThread()?.recovery)}
+                />
               </If>
               <If when={telemetryLabel().length > 0}>
                 <Text style={{ fontSize: 11, fontWeight: 600, color: theme().accentText }}>
@@ -381,6 +397,7 @@ function App() {
             {/* Variable-height Virtualized <List> inside <Selectable> */}
             <Selectable
               selectionColor={theme().selection}
+              onSelectionChange={handleTimelineSelection}
               style={{ flex: 1, flexDirection: "column", overflow: "hidden" }}
             >
               <List
@@ -398,28 +415,21 @@ function App() {
 
             {/* Jump-to-bottom Floating Pill */}
             <If when={!stickToBottom()}>
-              <View
+              <Button
+                variant="primary"
+                size="sm"
+                pill={true}
+                icon={ICONS.arrowDown}
+                label="Follow Latest"
                 onPress={() => stickToBottom.set(true)}
                 style={{
                   position: "absolute",
                   right: 24,
                   bottom: 136,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  paddingHorizontal: 12,
-                  paddingVertical: 6,
-                  borderRadius: 999,
-                  backgroundColor: theme().accent,
-                  cursor: "pointer",
                   zIndex: 10,
+                  boxShadow: theme().shadowPopover,
                 }}
-              >
-                <Icon svg={ICONS.arrowDown} size={12} color="#ffffff" />
-                <Text style={{ fontSize: 11, fontWeight: 600, color: "#ffffff" }}>
-                  Follow Latest
-                </Text>
-              </View>
+              />
             </If>
 
             {/* Non-blocking inline approvals / questions / MCP elicitations */}
@@ -446,6 +456,58 @@ function App() {
           </If>
         </View>
 
+        {/* Floating Selection Action Toolbar (Copy / Quote / Ask) */}
+        <If when={activeSelection() !== null}>
+          <View
+            style={{
+              position: "absolute",
+              left: selectionToolbarPos().left,
+              top: selectionToolbarPos().top,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              padding: 4,
+              borderRadius: 8,
+              backgroundColor: theme().bgCard,
+              borderWidth: 1,
+              borderColor: theme().border,
+              boxShadow: theme().shadowPopover,
+              zIndex: 38,
+            }}
+          >
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={ICONS.copy}
+              label="Copy"
+              onPress={() => {
+                const text = activeSelection()?.text ?? "";
+                if (!text) return;
+                void Clipboard.writeText(text).then(() =>
+                  showToast(`Copied ${text.length} selected chars`)
+                );
+                Selection.clear();
+                activeSelection.set(null);
+              }}
+            />
+            <View style={{ width: 1, height: 14, backgroundColor: theme().borderSubtle }} />
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={ICONS.quote}
+              label="Quote"
+              onPress={() => applySelectionToComposer("")}
+            />
+            <Button
+              variant="soft"
+              size="xs"
+              icon={ICONS.spark}
+              label="Ask"
+              onPress={() => applySelectionToComposer("Explain / review this: ")}
+            />
+          </View>
+        </If>
+
         {/* Bottom Status Toast */}
         <If when={statusToast().length > 0}>
           <View
@@ -459,6 +521,7 @@ function App() {
               backgroundColor: theme().bgCard,
               borderWidth: 1,
               borderColor: theme().accent,
+              boxShadow: theme().shadowPopover,
               zIndex: 40,
             }}
           >

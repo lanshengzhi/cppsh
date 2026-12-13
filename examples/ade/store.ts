@@ -5,7 +5,6 @@ import { DARK_THEME, LIGHT_THEME } from "./theme";
 import type {
   ChatMessage,
   CompletionItem,
-  ContextMenuState,
   FilePreviewState,
   GitDiffMode,
   MessageAttachment,
@@ -466,7 +465,6 @@ export const composerText = signal<string>("");
 export const pendingAttachments = signal<MessageAttachment[]>([]);
 export const stickToBottom = signal<boolean>(true);
 export const paletteOpen = signal<boolean>(false);
-export const contextMenu = signal<ContextMenuState | null>(null);
 export const windowMaximized = signal<boolean>(initialWindowGeometry.maximized);
 
 // Pike daemon disconnect / reconnect UX state.

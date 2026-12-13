@@ -215,20 +215,6 @@ export interface TransportLogEntry {
   summary: string;
 }
 
-export interface ContextMenuAction {
-  id: string;
-  label: string;
-  danger?: boolean;
-  onSelect: () => void;
-}
-
-export interface ContextMenuState {
-  x: number;
-  y: number;
-  title?: string;
-  actions: ContextMenuAction[];
-}
-
 export interface CompletionItem {
   id: string;
   trigger: "@" | "/" | "$";

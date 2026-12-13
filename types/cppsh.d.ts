@@ -494,9 +494,10 @@ declare module "cppsh/desktop" {
     FileDropEvent,
     KeyEvent,
     PointerEvent,
+    PopoverPlacement,
   } from "cppsh";
 
-  export type { FileDropEvent, KeyEvent };
+  export type { ElementHandle, FileDropEvent, KeyEvent, PopoverPlacement };
 
   export interface WindowBounds {
     width: number;

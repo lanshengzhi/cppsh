@@ -11,6 +11,8 @@
   "include": [
     "*.ts",
     "*.tsx",
+    "ui/*.ts",
+    "ui/*.tsx",
     "components/*.tsx",
     "markdown/**/*.ts",
     "pike/**/*.ts",

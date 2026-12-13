@@ -1,10 +1,11 @@
 import { Clipboard, Icon, Selection, signal, Text, View } from "cppsh";
+import { popupMenu, type MenuItem } from "cppsh/desktop";
 import { CodeBlock, MarkdownView } from "./MarkdownView";
 import { ICONS } from "../icons";
 import { switchPikeBranch } from "../pike/controller";
 import {
   activeThread,
-  contextMenu,
+  composerText,
   openFilePreview,
   showToast,
   theme,
@@ -12,6 +13,7 @@ import {
   transportMode,
 } from "../store";
 import type { ChatMessage, ToolCallItem } from "../types";
+import { Button } from "../ui/primitives";
 
 function looksLikeWorkspacePath(raw: string): string | null {
   const trimmed = raw.trim().replace(/^@/, "").replace(/[),.;]+$/, "");
@@ -72,7 +74,17 @@ function ThinkingBlock(props: { reasoning: string; streaming?: boolean }) {
     >
       <View
         onPress={() => expanded.update((v) => !v)}
-        style={{ flexDirection: "row", alignItems: "center", gap: 6, cursor: "pointer" }}
+        hoverStyle={{ backgroundColor: theme().bgHover }}
+        activeStyle={{ backgroundColor: theme().bgPressed }}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingHorizontal: 4,
+          paddingVertical: 2,
+          borderRadius: 5,
+          cursor: "pointer",
+        }}
       >
         <Icon svg={ICONS.spark} size={12} color={theme().accent} />
         <Text style={{ fontSize: 11, fontWeight: 600, color: theme().accentText }}>
@@ -120,11 +132,16 @@ function ToolCallRow(props: { tool: ToolCallItem }) {
     >
       <View
         onPress={() => expanded.update((v) => !v)}
+        hoverStyle={{ backgroundColor: theme().bgHover }}
+        activeStyle={{ backgroundColor: theme().bgPressed }}
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
+          paddingHorizontal: 4,
+          paddingVertical: 2,
+          borderRadius: 5,
           cursor: "pointer",
         }}
       >
@@ -409,50 +426,56 @@ export function MessageCard(props: { message: () => ChatMessage }) {
     void switchPikeBranch({ recordId: prevRecordId });
   };
 
+  const quoteIntoComposer = (snippet: string) => {
+    const clean = snippet.trim();
+    if (!clean) return;
+    const quoted = clean
+      .split("\n")
+      .map((l) => `> ${l}`)
+      .join("\n");
+    composerText.update((prev) => (prev.trim().length > 0 ? `${prev.trimEnd()}\n\n${quoted}\n\n` : `${quoted}\n\n`));
+    showToast("Quoted into composer");
+  };
+
   const openMessageMenu = (x: number, y: number) => {
     const branchable = canBranchFrom(m());
-    contextMenu.set({
-      x,
-      y,
-      title: `${m().author} · ${m().timestamp}`,
-      actions: [
-        {
-          id: "copy-msg",
-          label: "Copy Full Message",
-          onSelect: copyWholeMessage,
+    const sel = Selection.getText().trim();
+    const items: MenuItem[] = [
+      {
+        id: "copy-msg",
+        label: "Copy Full Message",
+        onSelect: copyWholeMessage,
+      },
+      {
+        id: "copy-sel",
+        label: sel.length > 0 ? `Copy Selection (${sel.length} chars)` : "Copy Current Selection",
+        enabled: sel.length > 0,
+        onSelect: () => {
+          void Selection.copy().then(() => showToast(`Copied ${sel.length} selected chars`));
         },
-        {
-          id: "copy-sel",
-          label: "Copy Current Selection",
-          onSelect: () => {
-            const sel = Selection.getText();
-            if (sel.length > 0) {
-              void Selection.copy().then(() => showToast(`Copied ${sel.length} selected chars`));
-            } else {
-              showToast("Drag across text first to select");
-            }
-          },
-        },
-        ...(branchable
-          ? [
-              {
-                id: "branch-here",
-                label: "Branch from here (switch_branch)",
-                onSelect: branchFromHere,
-              },
-              ...(m().role === "user"
-                ? [
-                    {
-                      id: "branch-before",
-                      label: "Rollback to before this message",
-                      onSelect: rollbackBeforeTurn,
-                    },
-                  ]
-                : []),
-            ]
-          : []),
-      ],
-    });
+      },
+      {
+        id: "quote-msg",
+        label: sel.length > 0 ? "Quote Selection to Composer" : "Quote Message to Composer",
+        onSelect: () => quoteIntoComposer(sel.length > 0 ? sel : m().content),
+      },
+    ];
+    if (branchable) {
+      items.push({ type: "separator" });
+      items.push({
+        id: "branch-here",
+        label: "Branch from Here",
+        onSelect: branchFromHere,
+      });
+      if (m().role === "user") {
+        items.push({
+          id: "branch-before",
+          label: "Rollback to Before This Message",
+          onSelect: rollbackBeforeTurn,
+        });
+      }
+    }
+    popupMenu({ x, y, items });
   };
 
   const referencedFiles = () => extractReferencedFiles(m());
@@ -522,40 +545,25 @@ export function MessageCard(props: { message: () => ChatMessage }) {
           </If>
         </View>
 
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
           <If when={canBranchFrom(m())}>
-            <View
+            <Button
+              variant="ghost"
+              size="xs"
+              icon={ICONS.gitBranch}
+              iconColor={theme().accentText}
+              label="Branch"
               onPress={branchFromHere}
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 6,
-                paddingVertical: 2,
-                borderRadius: 4,
-                backgroundColor: theme().bgCardAlt,
-                cursor: "pointer",
-              }}
-            >
-              <Icon svg={ICONS.gitBranch} size={11} color={theme().accentText} />
-              <Text style={{ fontSize: 10, color: theme().accentText }}>Branch from here</Text>
-            </View>
+            />
           </If>
-          <View
+          <Button
+            variant="ghost"
+            size="xs"
+            icon={ICONS.copy}
+            iconColor={theme().textMuted}
+            label="Copy"
             onPress={copyWholeMessage}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 6,
-              paddingVertical: 2,
-              borderRadius: 4,
-              cursor: "pointer",
-            }}
-          >
-            <Icon svg={ICONS.copy} size={11} color={theme().textMuted} />
-            <Text style={{ fontSize: 10, color: theme().textMuted }}>Copy</Text>
-          </View>
+          />
         </View>
       </View>
 
@@ -607,6 +615,13 @@ export function MessageCard(props: { message: () => ChatMessage }) {
             {(f) => (
               <View
                 onPress={() => previewFile(f().path, f().line)}
+                hoverStyle={{
+                  backgroundColor: theme().inlinePillHoverBg,
+                  borderColor: theme().accent,
+                }}
+                activeStyle={{
+                  backgroundColor: theme().bgActiveHover,
+                }}
                 style={{
                   flexDirection: "row",
                   alignItems: "center",

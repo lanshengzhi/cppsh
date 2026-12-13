@@ -21,6 +21,7 @@ import {
   wsConnected,
 } from "../store";
 import { toggleTransportMode } from "../transport";
+import { Badge, IconButton, Kbd } from "../ui/primitives";
 
 export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: () => void }) {
   const pickWorkspace = () => {
@@ -82,6 +83,8 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
 
         <View
           onPress={pickWorkspace}
+          hoverStyle={{ backgroundColor: theme().bgHover, borderColor: theme().borderHover }}
+          activeStyle={{ backgroundColor: theme().bgPressed }}
           style={{
             flexDirection: "row",
             alignItems: "center",
@@ -106,29 +109,11 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
         </View>
 
         <If when={Boolean(activeThread()?.branch)}>
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 8,
-              paddingVertical: 3,
-              borderRadius: 6,
-              backgroundColor: activeThread()?.checkoutKind === "worktree" ? theme().accentSoft : theme().bgCardAlt,
-              borderWidth: 1,
-              borderColor: activeThread()?.checkoutKind === "worktree" ? theme().accent : theme().borderSubtle,
-            }}
-          >
-            <Icon
-              svg={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
-              size={11}
-              color={theme().accentText}
-            />
-            <Text style={{ fontSize: 11, color: theme().accentText }}>
-              {activeThread()?.branch}
-              {activeThread()?.checkoutKind === "worktree" ? " (worktree)" : ""}
-            </Text>
-          </View>
+          <Badge
+            tone={activeThread()?.checkoutKind === "worktree" ? "accent" : "neutral"}
+            icon={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
+            label={`${activeThread()?.branch ?? ""}${activeThread()?.checkoutKind === "worktree" ? " (worktree)" : ""}`}
+          />
         </If>
       </View>
 
@@ -136,6 +121,8 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
       <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
         <View
           onPress={() => paletteOpen.set(true)}
+          hoverStyle={{ backgroundColor: theme().bgHover, borderColor: theme().borderHover }}
+          activeStyle={{ backgroundColor: theme().bgPressed }}
           style={{
             flexDirection: "row",
             alignItems: "center",
@@ -151,22 +138,23 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
         >
           <Icon svg={ICONS.search} size={13} color={theme().textMuted} />
           <Text style={{ fontSize: 12, color: theme().textMuted }}>Command Palette...</Text>
-          <Text
-            style={{
-              fontSize: 10,
-              color: theme().textSecondary,
-              backgroundColor: theme().bgHover,
-              paddingHorizontal: 5,
-              paddingVertical: 1,
-              borderRadius: 4,
-            }}
-          >
-            Ctrl+K
-          </Text>
+          <Kbd label="Ctrl+K" />
         </View>
 
         <View
           onPress={toggleTransportMode}
+          hoverStyle={{
+            backgroundColor:
+              transportMode() === "pike"
+                ? pikeDaemonStatus()?.running
+                  ? theme().successSoftHover
+                  : theme().dangerSoftHover
+                : transportMode() === "live"
+                  ? wsConnected()
+                    ? theme().successSoftHover
+                    : theme().warningSoftHover
+                  : theme().accentSoftHover,
+          }}
           style={{
             flexDirection: "row",
             alignItems: "center",
@@ -244,71 +232,49 @@ export function Titlebar(props: { isMaximized: () => boolean; onToggleMaximize: 
         </View>
       </View>
 
-      {/* Right: Theme, Inspector, Native Window Actions */}
+      {/* Right: Theme, Right Panel, Native Window Actions */}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-        <View
+        <IconButton
+          svg={theme().mode === "dark" ? ICONS.sun : ICONS.moon}
+          variant="surface"
+          size="sm"
           onPress={toggleTheme}
-          style={{
-            padding: 6,
-            borderRadius: 6,
-            backgroundColor: theme().bgCard,
-            borderWidth: 1,
-            borderColor: theme().borderSubtle,
-            cursor: "pointer",
-          }}
-        >
-          <Icon
-            svg={theme().mode === "dark" ? ICONS.sun : ICONS.moon}
-            size={13}
-            color={theme().textSecondary}
-          />
-        </View>
+        />
 
-        <View
+        <IconButton
+          svg={ICONS.panelRight}
+          variant="surface"
+          size="sm"
+          active={inspectorOpen()}
           onPress={() => {
             inspectorOpen.update((v) => !v);
             persistPrefs();
           }}
-          style={{
-            padding: 6,
-            borderRadius: 6,
-            backgroundColor: inspectorOpen() ? theme().accentSoft : theme().bgCard,
-            borderWidth: 1,
-            borderColor: inspectorOpen() ? theme().accent : theme().borderSubtle,
-            cursor: "pointer",
-          }}
-        >
-          <Icon
-            svg={ICONS.panelRight}
-            size={13}
-            color={inspectorOpen() ? theme().accentText : theme().textSecondary}
-          />
-        </View>
+        />
 
         <View style={{ width: 1, height: 16, backgroundColor: theme().border, marginHorizontal: 4 }} />
 
-        <View
+        <IconButton
+          svg={ICONS.minimize}
+          variant="ghost"
+          size="sm"
+          color={theme().textMuted}
           onPress={() => void windowAction("minimize")}
-          style={{ padding: 6, borderRadius: 5, cursor: "pointer" }}
-        >
-          <Icon svg={ICONS.minimize} size={13} color={theme().textMuted} />
-        </View>
-        <View
+        />
+        <IconButton
+          svg={ICONS.maximize}
+          variant="ghost"
+          size="sm"
+          iconSize={12}
+          color={props.isMaximized() ? theme().accent : theme().textMuted}
           onPress={props.onToggleMaximize}
-          style={{ padding: 6, borderRadius: 5, cursor: "pointer" }}
-        >
-          <Icon
-            svg={ICONS.maximize}
-            size={12}
-            color={props.isMaximized() ? theme().accent : theme().textMuted}
-          />
-        </View>
-        <View
+        />
+        <IconButton
+          svg={ICONS.close}
+          variant="danger"
+          size="sm"
           onPress={() => void windowAction("close")}
-          style={{ padding: 6, borderRadius: 5, cursor: "pointer" }}
-        >
-          <Icon svg={ICONS.close} size={13} color={theme().danger} />
-        </View>
+        />
       </View>
     </View>
   );

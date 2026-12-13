@@ -1,5 +1,5 @@
 import { Clipboard, Icon, Input, Scroll, signal, Text, View } from "cppsh";
-import { openFolderDialog } from "cppsh/desktop";
+import { openFolderDialog, popupMenu, type MenuItem } from "cppsh/desktop";
 import { loadGitHost } from "../hostModules";
 import { ICONS } from "../icons";
 import {
@@ -12,13 +12,11 @@ import {
 import {
   activeThreadId,
   addProject,
-  contextMenu,
   createNewThread,
   deleteThread,
   groupThreadsByLifecycle,
   pikeAvailable,
   pikeWorkspaceSessions,
-  persistPrefs,
   projects,
   pushLog,
   removeProject,
@@ -36,6 +34,7 @@ import {
   workspacePath,
 } from "../store";
 import type { ProjectEntry, Thread, ThreadLifecycleSection } from "../types";
+import { Button, IconButton } from "../ui/primitives";
 
 function statusColor(status: Thread["status"]): string {
   const t = theme();
@@ -61,28 +60,6 @@ function sectionColor(section: ThreadLifecycleSection): string {
   return t.textSecondary;
 }
 
-function SmallIconButton(props: {
-  svg: string;
-  title: string;
-  color?: string;
-  onPress: () => void;
-}) {
-  return (
-    <View
-      onPress={props.onPress}
-      style={{
-        paddingHorizontal: 4,
-        paddingVertical: 2,
-        borderRadius: 4,
-        backgroundColor: theme().bgCardAlt,
-        cursor: "pointer",
-      }}
-    >
-      <Icon svg={props.svg} size={11} color={props.color ?? theme().textSecondary} />
-    </View>
-  );
-}
-
 function ThreadRow(props: { thread: Thread; onMenu: (t: Thread, x: number, y: number) => void }) {
   const item = () => props.thread;
   const isSelected = () => item().id === activeThreadId();
@@ -95,6 +72,12 @@ function ThreadRow(props: { thread: Thread; onMenu: (t: Thread, x: number, y: nu
         if (t.projectPath) selectProject(t.projectPath);
       }}
       onContextMenu={(ev) => props.onMenu(item(), ev.clientX, ev.clientY)}
+      hoverStyle={{
+        backgroundColor: isSelected() ? theme().bgActiveHover : theme().bgHover,
+      }}
+      activeStyle={{
+        backgroundColor: isSelected() ? theme().bgActiveHover : theme().bgPressed,
+      }}
       style={{
         paddingHorizontal: 9,
         paddingVertical: 7,
@@ -256,60 +239,86 @@ export function Sidebar() {
 
   const openThreadMenu = (thread: Thread, clientX: number, clientY: number) => {
     const isWorktree = thread.checkoutKind === "worktree" && Boolean(thread.worktreePath);
-    contextMenu.set({
-      x: clientX,
-      y: clientY,
-      title: thread.title,
-      actions: [
-        {
-          id: "pin",
-          label: thread.pinned ? "Unpin Thread" : "Pin Thread",
-          onSelect: () => togglePinThread(thread.id),
-        },
-        {
-          id: "settle",
-          label: thread.settled ? "Unsettle (Reactivate)" : "Settle Thread",
-          onSelect: () => toggleSettleThread(thread.id),
-        },
-        {
-          id: "copy-id",
-          label: "Copy Thread ID",
-          onSelect: () => {
-            void Clipboard.writeText(thread.id).then(() => showToast(`Copied ${thread.id}`));
+    const items: MenuItem[] = [
+      {
+        id: "pin",
+        label: "Pinned",
+        checked: thread.pinned,
+        onSelect: () => togglePinThread(thread.id),
+      },
+      {
+        id: "settle",
+        label: "Settled",
+        checked: Boolean(thread.settled),
+        onSelect: () => toggleSettleThread(thread.id),
+      },
+      { type: "separator" },
+      {
+        id: "copy-sub",
+        label: "Copy",
+        submenu: [
+          {
+            id: "copy-id",
+            label: "Thread ID",
+            onSelect: () => {
+              void Clipboard.writeText(thread.id).then(() => showToast(`Copied ${thread.id}`));
+            },
           },
-        },
-        ...(isWorktree
-          ? [
-              {
-                id: "remove-wt",
-                label: "Remove Worktree...",
-                danger: true,
-                onSelect: () =>
-                  requestWorktreeCleanup({
-                    threadTitle: thread.title,
-                    repoCwd: thread.projectPath || workspacePath(),
-                    worktreePath: thread.worktreePath!,
-                    branch: thread.branch,
-                  }),
-              },
-            ]
-          : []),
-        {
-          id: "delete",
-          label: "Delete Thread",
-          danger: true,
-          onSelect: () => deleteThread(thread.id),
-        },
-      ],
+          ...(thread.branch
+            ? [
+                {
+                  id: "copy-branch",
+                  label: "Branch Name",
+                  onSelect: () => {
+                    void Clipboard.writeText(thread.branch).then(() =>
+                      showToast(`Copied ${thread.branch}`)
+                    );
+                  },
+                },
+              ]
+            : []),
+          ...(thread.worktreePath || thread.projectPath
+            ? [
+                {
+                  id: "copy-cwd",
+                  label: "Workspace Path",
+                  onSelect: () => {
+                    const p = thread.worktreePath ?? thread.projectPath ?? "";
+                    void Clipboard.writeText(p).then(() => showToast("Copied path"));
+                  },
+                },
+              ]
+            : []),
+        ],
+      },
+      { type: "separator" },
+    ];
+    if (isWorktree) {
+      items.push({
+        id: "remove-wt",
+        label: "Remove Worktree…",
+        onSelect: () =>
+          requestWorktreeCleanup({
+            threadTitle: thread.title,
+            repoCwd: thread.projectPath || workspacePath(),
+            worktreePath: thread.worktreePath!,
+            branch: thread.branch,
+          }),
+      });
+    }
+    items.push({
+      id: "delete",
+      label: "Delete Thread",
+      onSelect: () => deleteThread(thread.id),
     });
+    popupMenu({ x: clientX, y: clientY, items });
   };
 
   const openProjectMenu = (project: ProjectEntry, x: number, y: number) => {
-    contextMenu.set({
+    popupMenu({
       x,
       y,
-      title: project.path,
-      actions: [
+      items: [
         {
           id: "new-shared",
           label: "New Shared Thread",
@@ -322,15 +331,17 @@ export function Sidebar() {
           label: "New Worktree Thread",
           onSelect: () => startWorktree(project),
         },
+        { type: "separator" },
         {
           id: "copy-path",
           label: "Copy Project Path",
-          onSelect: () => void Clipboard.writeText(project.path).then(() => showToast("Copied path")),
+          onSelect: () =>
+            void Clipboard.writeText(project.path).then(() => showToast("Copied path")),
         },
+        { type: "separator" },
         {
           id: "remove-proj",
-          label: "Remove Project (keeps threads)",
-          danger: true,
+          label: "Remove Project (Keep Threads)",
           onSelect: () => removeProject(project.path),
         },
       ],
@@ -379,26 +390,17 @@ export function Sidebar() {
           PROJECTS & THREADS
         </Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-          <SmallIconButton svg={ICONS.plus} title="Add Project" onPress={pickProject} />
-          <View
+          <IconButton svg={ICONS.plus} size="xs" variant="surface" onPress={pickProject} />
+          <Button
+            variant="soft"
+            size="xs"
+            icon={ICONS.plus}
+            label="Thread"
             onPress={() => {
               if (transportMode() === "pike" && pikeAvailable()) void openNewPikeThread();
               else createNewThread({ projectPath: workspacePath() || undefined });
             }}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 3,
-              paddingHorizontal: 7,
-              paddingVertical: 3,
-              borderRadius: 5,
-              backgroundColor: theme().accentSoft,
-              cursor: "pointer",
-            }}
-          >
-            <Icon svg={ICONS.plus} size={10} color={theme().accentText} />
-            <Text style={{ fontSize: 10, fontWeight: 600, color: theme().accentText }}>Thread</Text>
-          </View>
+          />
         </View>
       </View>
 
@@ -422,28 +424,19 @@ export function Sidebar() {
             {pendingWorktreeCleanup()?.branch} · {pendingWorktreeCleanup()?.worktreePath}
           </Text>
           <View style={{ flexDirection: "row", gap: 6 }}>
-            <View
+            <Button
+              variant="danger"
+              size="xs"
+              disabled={removingWorktree()}
+              label={removingWorktree() ? "Removing..." : "Remove Worktree"}
               onPress={confirmRemoveWorktree}
-              style={{
-                paddingHorizontal: 8,
-                paddingVertical: 4,
-                borderRadius: 5,
-                backgroundColor: theme().dangerSoft,
-                borderWidth: 1,
-                borderColor: theme().danger,
-                cursor: "pointer",
-              }}
-            >
-              <Text style={{ fontSize: 10, fontWeight: 600, color: theme().danger }}>
-                {removingWorktree() ? "Removing..." : "Remove Worktree"}
-              </Text>
-            </View>
-            <View
+            />
+            <Button
+              variant="ghost"
+              size="xs"
+              label="Keep"
               onPress={() => pendingWorktreeCleanup.set(null)}
-              style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 5, cursor: "pointer" }}
-            >
-              <Text style={{ fontSize: 10, color: theme().textSecondary }}>Keep</Text>
-            </View>
+            />
           </View>
         </View>
       </If>
@@ -464,6 +457,8 @@ export function Sidebar() {
                     }
                   }}
                   onContextMenu={(ev) => openProjectMenu(proj(), ev.clientX, ev.clientY)}
+                  hoverStyle={{ backgroundColor: theme().bgHover }}
+                  activeStyle={{ backgroundColor: theme().bgPressed }}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
@@ -489,14 +484,16 @@ export function Sidebar() {
                     {proj().name}
                   </Text>
                   <Text style={{ fontSize: 10, color: theme().textMuted }}>{threadCount()}</Text>
-                  <SmallIconButton
+                  <IconButton
                     svg={ICONS.plus}
-                    title="New Shared Thread"
+                    size="xs"
+                    variant="ghost"
                     onPress={() => void openNewPikeThread(proj().path)}
                   />
-                  <SmallIconButton
+                  <IconButton
                     svg={ICONS.worktree}
-                    title="New Worktree Thread"
+                    size="xs"
+                    variant="ghost"
                     color={theme().accentText}
                     onPress={() => startWorktree(proj())}
                   />
@@ -548,12 +545,8 @@ export function Sidebar() {
                       style={{ fontSize: 10, color: theme().textSecondary, backgroundColor: theme().bgCode, padding: 4, borderRadius: 4 }}
                     />
                     <View style={{ flexDirection: "row", gap: 6 }}>
-                      <View onPress={submitWorktree} style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 4, backgroundColor: theme().accent, cursor: "pointer" }}>
-                        <Text style={{ fontSize: 10, fontWeight: 600, color: "#ffffff" }}>Create Worktree</Text>
-                      </View>
-                      <View onPress={() => creatingWorktreeFor.set(null)} style={{ paddingHorizontal: 8, paddingVertical: 3, borderRadius: 4, cursor: "pointer" }}>
-                        <Text style={{ fontSize: 10, color: theme().textMuted }}>Cancel</Text>
-                      </View>
+                      <Button variant="primary" size="xs" label="Create Worktree" onPress={submitWorktree} />
+                      <Button variant="ghost" size="xs" label="Cancel" onPress={() => creatingWorktreeFor.set(null)} />
                     </View>
                   </View>
                 </If>
@@ -572,6 +565,11 @@ export function Sidebar() {
                           {(s) => (
                             <View
                               onPress={() => void resumePikeWorkspaceSession(s().session_id)}
+                              hoverStyle={{
+                                backgroundColor: theme().bgHover,
+                                borderColor: theme().borderHover,
+                              }}
+                              activeStyle={{ backgroundColor: theme().bgPressed }}
                               style={{
                                 paddingHorizontal: 8,
                                 paddingVertical: 5,
@@ -621,9 +619,10 @@ export function Sidebar() {
             <Text style={{ flex: 1, fontSize: 11, fontWeight: 600, color: theme().textSecondary }}>
               Scratch ({threadsForProject(undefined).length})
             </Text>
-            <SmallIconButton
+            <IconButton
               svg={ICONS.plus}
-              title="New Scratch Thread"
+              size="xs"
+              variant="ghost"
               onPress={() => {
                 const t = createNewThread({ checkoutKind: "scratch" });
                 if (transportMode() === "pike" && pikeAvailable()) void ensurePikeSession(t);

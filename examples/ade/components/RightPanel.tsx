@@ -1,4 +1,18 @@
-import { Clipboard, computed, effect, Icon, Input, List, Scroll, Selection, signal, Span, Text, View } from "cppsh";
+import {
+  Clipboard,
+  computed,
+  effect,
+  Icon,
+  Input,
+  List,
+  Scroll,
+  Selection,
+  signal,
+  Span,
+  Text,
+  View,
+  type ElementHandle,
+} from "cppsh";
 import { notify } from "cppsh/desktop";
 import { exportThreadTranscript, formatByteSize, loadFsHost, loadGitHost } from "../hostModules";
 import { parseUnifiedDiff, type DiffFileSection, type DiffHunkSection, type DiffLine, type UnifiedDiffResult } from "../markdown/diff";
@@ -26,6 +40,7 @@ import {
   transportMode,
 } from "../store";
 import type { GitChangedFile, GitDiffMode, RightPanelTab } from "../types";
+import { Button, IconButton, MenuRow, PopoverSurface, SectionLabel } from "../ui/primitives";
 
 function channelColor(ch: "ws" | "sse" | "sim" | "desktop" | "pike"): string {
   const t = theme();
@@ -169,6 +184,8 @@ function DiffFileHeaderRow(props: {
   return (
     <View
       onPress={props.onToggle}
+      hoverStyle={{ backgroundColor: theme().bgHover }}
+      activeStyle={{ backgroundColor: theme().bgPressed }}
       style={{
         flexDirection: "row",
         alignItems: "center",
@@ -200,28 +217,21 @@ function DiffFileHeaderRow(props: {
       <Text style={{ fontSize: 10, fontWeight: "bold", color: theme().success }}>+{f().additions}</Text>
       <Text style={{ fontSize: 10, fontWeight: "bold", color: theme().danger }}>-{f().deletions}</Text>
       <If when={f().path !== "/dev/null" && f().status !== "deleted"}>
-        <View
+        <IconButton
+          svg={ICONS.file}
+          size="xs"
+          variant="ghost"
+          color={theme().accentText}
           onPress={() => previewFile(f().path)}
-          style={{ paddingHorizontal: 4, cursor: "pointer" }}
-        >
-          <Icon svg={ICONS.file} size={11} color={theme().accentText} />
-        </View>
-        <View
+        />
+        <Button
+          variant="soft"
+          size="xs"
+          icon={ICONS.externalLink}
+          label="Editor"
           onPress={() => void openPathInEditor(f().path)}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 3,
-            paddingHorizontal: 5,
-            paddingVertical: 2,
-            borderRadius: 4,
-            backgroundColor: theme().accentSoft,
-            cursor: "pointer",
-          }}
-        >
-          <Icon svg={ICONS.externalLink} size={9} color={theme().accentText} />
-          <Text style={{ fontSize: 9, fontWeight: 600, color: theme().accentText }}>Editor</Text>
-        </View>
+          style={{ paddingHorizontal: 5, paddingVertical: 2 }}
+        />
       </If>
     </View>
   );
@@ -343,6 +353,12 @@ function PanelTabButton(props: { tab: RightPanelTab; label: string }) {
   return (
     <View
       onPress={() => openRightPanel(props.tab)}
+      hoverStyle={{
+        backgroundColor: active() ? theme().accentSoftHover : theme().bgHover,
+      }}
+      activeStyle={{
+        backgroundColor: active() ? theme().bgActiveHover : theme().bgPressed,
+      }}
       style={{
         flex: 1,
         alignItems: "center",
@@ -368,6 +384,7 @@ function GitDiffTab() {
   const gitPresent = signal(true);
   const branches = signal<string[]>([]);
   const basePickerOpen = signal(false);
+  const baseBtnRef = signal<ElementHandle | null>(null);
   const files = signal<GitChangedFile[]>([]);
   const parsedDiff = signal<UnifiedDiffResult>({ files: [], totalAdditions: 0, totalDeletions: 0 });
   const selectedPath = signal<string | null>(null);
@@ -535,89 +552,73 @@ function GitDiffTab() {
     <View style={{ flex: 1, flexDirection: "column", gap: 8, padding: 10 }}>
       {/* Toolbar */}
       <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-        <View
+        <Button
+          variant={mode() === "uncommitted" ? "soft" : "surface"}
+          size="xs"
+          label="Uncommitted"
           onPress={() => setMode("uncommitted")}
-          style={{
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: 5,
-            backgroundColor: mode() === "uncommitted" ? theme().accentSoft : theme().bgCardAlt,
-            borderWidth: 1,
-            borderColor: mode() === "uncommitted" ? theme().accent : theme().borderSubtle,
-            cursor: "pointer",
-          }}
-        >
-          <Text style={{ fontSize: 10, fontWeight: 600, color: mode() === "uncommitted" ? theme().accentText : theme().textSecondary }}>
-            Uncommitted
-          </Text>
-        </View>
-        <View
+        />
+        <Button
+          variant={mode() === "branch" ? "soft" : "surface"}
+          size="xs"
+          label="Branch vs Base"
           onPress={() => setMode("branch")}
-          style={{
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: 5,
-            backgroundColor: mode() === "branch" ? theme().accentSoft : theme().bgCardAlt,
-            borderWidth: 1,
-            borderColor: mode() === "branch" ? theme().accent : theme().borderSubtle,
-            cursor: "pointer",
-          }}
-        >
-          <Text style={{ fontSize: 10, fontWeight: 600, color: mode() === "branch" ? theme().accentText : theme().textSecondary }}>
-            Branch vs Base
-          </Text>
-        </View>
+        />
         <If when={mode() === "branch"}>
-          <View
+          <Button
+            ref={baseBtnRef}
+            variant="surface"
+            size="xs"
+            active={basePickerOpen()}
+            label={gitBaseBranch() || "auto-base"}
+            trailingText="▾"
             onPress={() => basePickerOpen.update((v) => !v)}
-            style={{
-              paddingHorizontal: 7,
-              paddingVertical: 4,
-              borderRadius: 5,
-              backgroundColor: theme().bgCardAlt,
-              borderWidth: 1,
-              borderColor: theme().borderSubtle,
-              cursor: "pointer",
-            }}
-          >
-            <Text style={{ fontSize: 10, color: theme().textSecondary }}>
-              {gitBaseBranch() || "auto-base"} ▾
-            </Text>
-          </View>
+          />
         </If>
         <View style={{ flex: 1 }} />
-        <View onPress={() => requestGitDiffRefresh()} style={{ padding: 4, cursor: "pointer" }}>
-          <Icon svg={ICONS.refresh} size={13} color={theme().textSecondary} />
-        </View>
+        <IconButton
+          svg={ICONS.refresh}
+          size="xs"
+          variant="ghost"
+          onPress={() => requestGitDiffRefresh()}
+        />
       </View>
 
       <If when={basePickerOpen() && mode() === "branch"}>
-        <View style={{ padding: 5, borderRadius: 6, backgroundColor: theme().bgCard, borderWidth: 1, borderColor: theme().border, gap: 2 }}>
-          <View
-            onPress={() => {
-              gitBaseBranch.set("");
-              basePickerOpen.set(false);
-              persistPrefs();
-            }}
-            style={{ paddingHorizontal: 7, paddingVertical: 4, borderRadius: 4, cursor: "pointer" }}
-          >
-            <Text style={{ fontSize: 11, color: theme().accentText }}>Auto-detect base (origin/HEAD, main)</Text>
-          </View>
-          <Each of={branches()} key={(b) => b}>
-            {(b) => (
-              <View
-                onPress={() => {
-                  gitBaseBranch.set(b());
-                  basePickerOpen.set(false);
-                  persistPrefs();
-                }}
-                style={{ paddingHorizontal: 7, paddingVertical: 4, borderRadius: 4, cursor: "pointer" }}
-              >
-                <Text style={{ fontSize: 11, color: theme().text }}>{b()}</Text>
-              </View>
-            )}
-          </Each>
-        </View>
+        <PopoverSurface
+          anchor={baseBtnRef()}
+          placement="bottom-start"
+          offset={5}
+          onDismiss={() => basePickerOpen.set(false)}
+          style={{ width: 230 }}
+        >
+          <SectionLabel label="BASE BRANCH" />
+          <Scroll style={{ maxHeight: 220, gap: 2 }}>
+            <MenuRow
+              label="Auto-detect base"
+              description="origin/HEAD or main"
+              selected={!gitBaseBranch()}
+              onPress={() => {
+                gitBaseBranch.set("");
+                basePickerOpen.set(false);
+                persistPrefs();
+              }}
+            />
+            <Each of={branches()} key={(b) => b}>
+              {(b) => (
+                <MenuRow
+                  label={b()}
+                  selected={gitBaseBranch() === b()}
+                  onPress={() => {
+                    gitBaseBranch.set(b());
+                    basePickerOpen.set(false);
+                    persistPrefs();
+                  }}
+                />
+              )}
+            </Each>
+          </Scroll>
+        </PopoverSurface>
       </If>
 
       <If when={Boolean(error())}>
@@ -673,6 +674,12 @@ function GitDiffTab() {
               return (
                 <View
                   onPress={() => selectedPath.update((cur) => (cur === f().path ? null : f().path))}
+                  hoverStyle={{
+                    backgroundColor: selected() ? theme().bgActiveHover : theme().bgHover,
+                  }}
+                  activeStyle={{
+                    backgroundColor: selected() ? theme().bgActiveHover : theme().bgPressed,
+                  }}
                   style={{
                     flexDirection: "row",
                     alignItems: "center",
@@ -711,15 +718,16 @@ function GitDiffTab() {
                       -{f().deletions ?? 0}
                     </Text>
                   </If>
-                  <View
+                  <IconButton
+                    svg={ICONS.file}
+                    size="xs"
+                    variant="ghost"
+                    color={theme().accentText}
                     onPress={() => {
                       const dir = cwd();
                       if (dir) void openFilePreview(dir, f().path);
                     }}
-                    style={{ paddingHorizontal: 3, cursor: "pointer" }}
-                  >
-                    <Icon svg={ICONS.file} size={11} color={theme().accentText} />
-                  </View>
+                  />
                 </View>
               );
             }}
@@ -825,26 +833,14 @@ function FilePreviewTab() {
             borderColor: theme().borderSubtle,
           }}
         />
-        <View
+        <Button
+          variant="soft"
+          size="xs"
+          icon={ICONS.externalLink}
+          disabled={!filePreview() || openingEditor()}
+          label={openingEditor() ? "Opening..." : "Open in Editor"}
           onPress={openInEditor}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 8,
-            paddingVertical: 5,
-            borderRadius: 5,
-            backgroundColor: theme().accentSoft,
-            borderWidth: 1,
-            borderColor: theme().accent,
-            cursor: "pointer",
-          }}
-        >
-          <Icon svg={ICONS.externalLink} size={11} color={theme().accentText} />
-          <Text style={{ fontSize: 10, fontWeight: 600, color: theme().accentText }}>
-            {openingEditor() ? "Opening..." : "Open in Editor"}
-          </Text>
-        </View>
+        />
       </View>
 
       <If when={filePreview() === null}>
@@ -1019,18 +1015,18 @@ function DetailsTab() {
 
         <If when={transportMode() === "pike"}>
           <View style={{ flexDirection: "row", gap: 6, flexWrap: "wrap" }}>
-            <View
+            <Button
+              variant="surface"
+              size="xs"
+              label="Hydrate Full History"
               onPress={() => void hydratePikeHistory()}
-              style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 5, backgroundColor: theme().bgCardAlt, borderWidth: 1, borderColor: theme().borderSubtle, cursor: "pointer" }}
-            >
-              <Text style={{ fontSize: 10, color: theme().accentText }}>Hydrate Full History</Text>
-            </View>
-            <View
+            />
+            <Button
+              variant="surface"
+              size="xs"
+              label="Compact Context"
               onPress={() => void compactPikeSession()}
-              style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 5, backgroundColor: theme().bgCardAlt, borderWidth: 1, borderColor: theme().borderSubtle, cursor: "pointer" }}
-            >
-              <Text style={{ fontSize: 10, color: theme().accentText }}>Compact Context</Text>
-            </View>
+            />
           </View>
         </If>
       </View>
@@ -1046,6 +1042,8 @@ function DetailsTab() {
             }
             void Selection.copy().then(() => showToast(`Copied ${sel.length} chars`));
           }}
+          hoverStyle={{ backgroundColor: theme().bgHover, borderColor: theme().borderHover }}
+          activeStyle={{ backgroundColor: theme().bgPressed }}
           style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 7, backgroundColor: theme().bgCard, borderWidth: 1, borderColor: theme().borderSubtle, cursor: "pointer" }}
         >
           <Icon svg={ICONS.copy} size={13} color={theme().accent} />
@@ -1059,6 +1057,8 @@ function DetailsTab() {
               priority: "normal",
             }).catch((err: unknown) => showToast(`Notify failed: ${String(err)}`));
           }}
+          hoverStyle={{ backgroundColor: theme().bgHover, borderColor: theme().borderHover }}
+          activeStyle={{ backgroundColor: theme().bgPressed }}
           style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 7, borderRadius: 7, backgroundColor: theme().bgCard, borderWidth: 1, borderColor: theme().borderSubtle, cursor: "pointer" }}
         >
           <Icon svg={ICONS.bell} size={13} color={theme().warning} />
@@ -1186,26 +1186,15 @@ export function RightPanel() {
             {tel()?.hasKnownCost ? `$${(tel()?.totalCostUsd ?? 0).toFixed(4)} session` : "cost unknown"}
           </Text>
         </View>
-        <View
+        <Button
+          variant="surface"
+          size="xs"
+          icon={ICONS.download}
+          iconColor={theme().success}
+          disabled={!activeThread() || exporting()}
+          label={exporting() ? "Exporting..." : "Export"}
           onPress={doExport}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 8,
-            paddingVertical: 4,
-            borderRadius: 5,
-            backgroundColor: theme().bgCardAlt,
-            borderWidth: 1,
-            borderColor: theme().borderSubtle,
-            cursor: "pointer",
-          }}
-        >
-          <Icon svg={ICONS.download} size={11} color={theme().success} />
-          <Text style={{ fontSize: 10, fontWeight: 600, color: theme().textSecondary }}>
-            {exporting() ? "Exporting..." : "Export"}
-          </Text>
-        </View>
+        />
       </View>
     </View>
   );
