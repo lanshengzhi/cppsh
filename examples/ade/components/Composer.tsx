@@ -14,7 +14,7 @@ import {
   type PasteEvent,
 } from "cppsh";
 import { openFileDialog } from "cppsh/desktop";
-import { buildFileAttachment, fuzzyFilter, loadGitHost } from "../hostModules";
+import { basename, buildFileAttachment, fuzzyFilter, loadGitHost } from "../hostModules";
 import { ICONS } from "../icons";
 import {
   clearPikeQueue,
@@ -49,7 +49,7 @@ import {
 } from "../store";
 import { abortActiveStream, sendPrompt } from "../transport";
 import type { CompletionItem, ExecutionPolicyPreset, ThinkingLevel } from "../types";
-import { Button, MenuRow, PopoverSurface, SectionLabel } from "../ui/primitives";
+import { Button, IconButton, MenuRow, PopoverSurface, SectionLabel } from "../ui/primitives";
 
 function uint8ToBase64(bytes: Uint8Array): string {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -371,11 +371,12 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
   return (
     <View
       style={{
-        paddingHorizontal: 16,
-        paddingTop: 8,
-        paddingBottom: 14,
-        borderTopWidth: 1,
-        borderTopColor: theme().borderSubtle,
+        width: "100%",
+        maxWidth: 740,
+        alignSelf: "center",
+        paddingHorizontal: 20,
+        paddingTop: 6,
+        paddingBottom: 12,
         backgroundColor: theme().bg,
         position: "relative",
       }}
@@ -536,7 +537,7 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
         </PopoverSurface>
       </If>
 
-      {/* Main Composer Card */}
+      {/* Floating Rounded t3code Composer Surface */}
       <View
         focusWithinStyle={{
           borderColor: theme().borderFocus,
@@ -545,11 +546,14 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
         }}
         style={{
           backgroundColor: theme().bgComposer,
-          borderRadius: 12,
+          borderRadius: 16,
           borderWidth: 1,
           borderColor: theme().border,
-          padding: 10,
+          paddingHorizontal: 14,
+          paddingTop: 12,
+          paddingBottom: 10,
           gap: 8,
+          boxShadow: theme().shadowComposer,
           transition: "border-color 140ms ease-out, outline-color 140ms ease-out",
         }}
       >
@@ -648,9 +652,9 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
           placeholder={
             isPike() && isStreaming()
               ? deliveryMode() === "steer"
-                ? "Steer the active run... (Enter to steer, Shift+Enter for newline)"
-                : "Queue a follow-up prompt... (Enter to queue, Shift+Enter for newline)"
-              : "Ask Pike... (@ for files, / for commands, Shift+Enter for newline, Enter to send)"
+                ? "Steer the active run…"
+                : "Queue a follow-up prompt…"
+              : "Ask anything… (@ files, $ skills, / commands)"
           }
           placeholderTextColor={theme().textMuted}
           selectionColor={theme().selection}
@@ -660,35 +664,34 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
           onKeyDown={handleKeyDown}
           onPaste={handlePaste}
           style={{
-            minHeight: 44,
-            fontSize: 13,
+            minHeight: 42,
+            fontSize: 13.5,
             lineHeight: 20,
             color: theme().text,
-            paddingHorizontal: 4,
+            paddingHorizontal: 2,
             paddingVertical: 2,
           }}
         />
 
-        {/* Toolbar Row */}
+        {/* Quiet Inline Composer Controls Bar */}
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
             gap: 8,
-            paddingTop: 6,
-            borderTopWidth: 1,
-            borderTopColor: theme().borderSubtle,
+            paddingTop: 4,
             flexWrap: "wrap",
           }}
         >
-          {/* Left: Model / Thinking / Policy / Plan + Attachments */}
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", flex: 1 }}>
+          {/* Left: Quiet Pill Selectors + Icon-only Attachments */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexWrap: "wrap", flex: 1 }}>
             {/* Model Selector */}
             <Button
               ref={modelBtnRef}
-              variant="soft"
+              variant="ghost"
               size="sm"
+              pill={true}
               tooltip="Switch model"
               label={selectedModel()?.label ?? activeThread()?.modelId ?? "Select model"}
               trailingText="▾"
@@ -697,15 +700,18 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
                 thinkingPickerOpen.set(false);
                 policyPickerOpen.set(false);
               }}
+              style={{ backgroundColor: theme().bgHover }}
             />
 
             {/* Thinking Level / Execution Policy / Plan Mode (Pike) */}
             <If when={isPike()}>
               <Button
                 ref={thinkingBtnRef}
-                variant="surface"
+                variant="ghost"
                 size="sm"
+                pill={true}
                 active={thinkingPickerOpen()}
+                tooltip="Reasoning effort"
                 label={`Think: ${activeThread()?.thinkingLevel ?? "high"}`}
                 trailingText="▾"
                 onPress={() => {
@@ -717,9 +723,11 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
 
               <Button
                 ref={policyBtnRef}
-                variant={currentPolicy() === "full_access" ? "warning" : "surface"}
+                variant={currentPolicy() === "full_access" ? "warning" : "ghost"}
                 size="sm"
+                pill={true}
                 active={policyPickerOpen() && currentPolicy() !== "full_access"}
+                tooltip="Execution permission policy"
                 label={policyLabel(currentPolicy())}
                 trailingText="▾"
                 onPress={() => {
@@ -730,36 +738,49 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
               />
 
               <Button
-                variant={activeThread()?.planMode ? "soft" : "surface"}
+                variant={activeThread()?.planMode ? "soft" : "ghost"}
                 size="sm"
-                label={`Plan ${activeThread()?.planMode ? "ON" : "OFF"}`}
+                pill={true}
+                tooltip="Toggle Plan Mode"
+                label={activeThread()?.planMode ? "Plan ON" : "Plan"}
                 onPress={() => void setPikePlanMode(!(activeThread()?.planMode ?? false))}
               />
             </If>
 
-            <Button
-              variant="surface"
+            <View
+              style={{
+                width: 1,
+                height: 14,
+                backgroundColor: theme().borderSubtle,
+                marginHorizontal: 2,
+              }}
+            />
+
+            <IconButton
+              svg={ICONS.paperclip}
+              variant="ghost"
               size="sm"
-              icon={ICONS.paperclip}
-              label="Attach"
+              tooltip="Attach files"
               onPress={attachFiles}
             />
 
-            <Button
-              variant="surface"
+            <IconButton
+              svg={ICONS.image}
+              variant="ghost"
               size="sm"
-              icon={ICONS.image}
-              label="Paste Img"
+              tooltip="Paste clipboard image"
               onPress={pasteClipboardImage}
             />
           </View>
 
-          {/* Right: Queue/Steer + Stop / Resume / Send */}
+          {/* Right: Queue/Steer + Resume + Pill Primary Send / Stop */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <If when={isPike() && isStreaming()}>
               <Button
-                variant={deliveryMode() === "steer" ? "warning" : "surface"}
+                variant={deliveryMode() === "steer" ? "warning" : "ghost"}
                 size="sm"
+                pill={true}
+                tooltip="Toggle Steer vs Queue delivery"
                 label={`${deliveryMode() === "steer" ? "Steer" : "Queue"} ⇄`}
                 onPress={() =>
                   setPikeDeliveryMode(deliveryMode() === "steer" ? "follow_up" : "steer")
@@ -770,7 +791,8 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
             <If when={canResume() && !isStreaming() && isPike()}>
               <Button
                 variant="soft"
-                size="md"
+                size="sm"
+                pill={true}
                 label="Resume"
                 onPress={() => void resumePikeRun()}
               />
@@ -779,7 +801,8 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
             <If when={canSubmit() || !isStreaming()}>
               <Button
                 variant="primary"
-                size="md"
+                size="sm"
+                pill={true}
                 icon={ICONS.send}
                 disabled={!canSubmit()}
                 label={
@@ -790,20 +813,72 @@ export function Composer(props: { onRegisterFocus?: (fn: () => void) => void }) 
                     : "Send"
                 }
                 onPress={submitCurrent}
+                style={{ paddingHorizontal: 13, paddingVertical: 6 }}
               />
             </If>
 
             <If when={isStreaming()}>
               <Button
                 variant="dangerSolid"
-                size="md"
+                size="sm"
+                pill={true}
                 icon={ICONS.stop}
-                label="Stop (Esc)"
+                label="Stop"
+                tooltip="Stop active run (Esc)"
                 onPress={abortActiveStream}
+                style={{ paddingHorizontal: 12, paddingVertical: 6 }}
               />
             </If>
           </View>
         </View>
+      </View>
+
+      {/* Bare Context Strip below Composer Card (t3code ComposerSurface.ContextStrip) */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: 10,
+          paddingTop: 6,
+          gap: 10,
+        }}
+      >
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, overflow: "hidden" }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+            <Icon svg={ICONS.folder} size={11} color={theme().textTertiary} />
+            <Text
+              numberOfLines={1}
+              ellipsizeMode="middle"
+              style={{ fontSize: 11, color: theme().textMuted, maxWidth: 180 }}
+            >
+              {threadWorkspaceCwd(activeThread()) ? basename(threadWorkspaceCwd(activeThread())) : "Scratch"}
+            </Text>
+          </View>
+          <If when={Boolean(activeThread()?.branch)}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              <Icon
+                svg={activeThread()?.checkoutKind === "worktree" ? ICONS.worktree : ICONS.gitBranch}
+                size={11}
+                color={activeThread()?.checkoutKind === "worktree" ? theme().accentText : theme().textTertiary}
+              />
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="middle"
+                style={{
+                  fontSize: 11,
+                  color: activeThread()?.checkoutKind === "worktree" ? theme().accentText : theme().textMuted,
+                  maxWidth: 180,
+                }}
+              >
+                {activeThread()?.branch ?? ""}
+              </Text>
+            </View>
+          </If>
+        </View>
+        <Text style={{ fontSize: 10.5, color: theme().textTertiary }}>
+          Enter send · Shift+Enter newline · Ctrl+J terminal
+        </Text>
       </View>
     </View>
   );
