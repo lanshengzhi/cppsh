@@ -1,0 +1,14 @@
+Checks: >-
+  clang-analyzer-*,
+  bugprone-use-after-move,
+  bugprone-dangling-handle,
+  performance-unnecessary-value-param,
+  performance-move-const-arg,
+  performance-unnecessary-copy-initialization,
+  modernize-use-nullptr,
+  -clang-analyzer-cplusplus.NewDeleteLeaks,
+  -clang-analyzer-optin.cplusplus.VirtualCall,
+  -clang-analyzer-optin.performance.Padding,
+  -clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling
+HeaderFilterRegex: '^(libs|apps|tests)/.*\.(hpp|h)$'
+WarningsAsErrors: ''

@@ -1,0 +1,6 @@
+BasedOnStyle: Google
+PointerAlignment: Left
+ColumnLimit: 100
+AllowShortIfStatementsOnASingleLine: true
+AllowShortFunctionsOnASingleLine: Inline
+AllowShortLoopsOnASingleLine: false

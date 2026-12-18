@@ -1,0 +1,14 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "typeRoots": ["./compiler/node_modules", "./compiler/node_modules/@types"],
+    "types": ["bun-types"],
+    "allowImportingTsExtensions": true
+  },
+  "include": ["cli/**/*.ts", "compiler/**/*.ts"]
+}

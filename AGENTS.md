@@ -40,7 +40,12 @@
 
 Run every applicable gate before finishing:
 
-1. **Sanitizer + Release suites** (every C++ change):
+1. **Static checks** (every TS or C++ change):
+   ```bash
+   ./tools/check.sh
+   ```
+   Runs `tsc --noEmit` on `tools/`, `clang-format --dry-run --Werror` on new C++ files, and `clang-tidy` (analyzer/bugprone/nullptr checks as errors) on changed C++ files.
+2. **Sanitizer + Release suites** (every C++ change):
    ```bash
    cmake --build --preset debug-asan && ctest --preset debug-asan --output-on-failure
    cmake --build --preset release && ctest --preset release --output-on-failure
