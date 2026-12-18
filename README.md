@@ -59,6 +59,13 @@ ctest --preset release
 # Run performance benchmarks (see docs/benchmarks.md for cppsh vs nsh results)
 ./build/release/apps/bench/cppsh-bench
 
+# Run headless TSX tests (real QuickJS + Yoga + Pango, no GTK window)
+bun run tools/cli/cppsh.ts test examples/counter/App.test.tsx
+
+# Package a standalone single-file ELF (embeds QJSB + manifest + fonts/assets)
+bun run tools/cli/cppsh.ts package examples/counter/App.tsx --out /tmp/counter-app
+/tmp/counter-app
+
 # Optional: compile TSX directly to QuickJS bytecode (.qjsb)
 bun run tools/compiler/compile.ts examples/counter/App.tsx -o examples/counter/dist/app.js --bytecode
 ./build/release/apps/host/cppsh-host examples/counter/dist/app.qjsb

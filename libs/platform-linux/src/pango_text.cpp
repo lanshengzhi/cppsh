@@ -1,10 +1,18 @@
 #include "cppsh/platform/linux/pango_text.hpp"
 
+#include <fontconfig/fontconfig.h>
+#include <pango/pangofc-fontmap.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <string>
+
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace cppsh::linux_platform {
 
@@ -272,9 +280,96 @@ PangoTextEngine::~PangoTextEngine() {
     g_object_unref(font_map_);
     font_map_ = nullptr;
   }
+  for (int fd : app_font_fds_) ::close(fd);
+  app_font_fds_.clear();
 }
 
 void PangoTextEngine::set_scale_factor(float /*scale*/) {}
+
+int write_memfd_font(std::string_view name, std::span<const uint8_t> bytes) {
+  if (bytes.empty()) return -1;
+  // Keep memfd names short (kernel limit is 249 bytes) and deterministic per font name.
+  uint64_t h = 1469598103934665603ULL;
+  for (unsigned char c : name) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  char fd_name[64];
+  std::snprintf(fd_name, sizeof(fd_name), "cppsh-font-%016llx",
+                static_cast<unsigned long long>(h));
+  int fd = ::memfd_create(fd_name, MFD_CLOEXEC);
+  if (fd < 0) return -1;
+  size_t written = 0;
+  while (written < bytes.size()) {
+    ssize_t n = ::write(fd, bytes.data() + written, bytes.size() - written);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) {
+      ::close(fd);
+      return -1;
+    }
+    written += static_cast<size_t>(n);
+  }
+  return fd;
+}
+
+bool register_font_files_on_pango_map(PangoFontMap* map, const std::vector<std::string>& paths) {
+  if (!map || paths.empty() || !PANGO_IS_FC_FONT_MAP(map)) return false;
+  FcConfig* cfg = FcConfigCreate();
+  if (!cfg) return false;
+  // Load the default system configuration first so system fallback fonts stay available.
+  FcConfigParseAndLoad(cfg, nullptr, FcTrue);
+  bool ok = true;
+  for (const auto& path : paths) {
+    if (FcConfigAppFontAddFile(cfg, reinterpret_cast<const FcChar8*>(path.c_str())) != FcTrue) {
+      ok = false;
+      break;
+    }
+  }
+  if (ok) {
+    pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map), cfg);
+    pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(map));
+  }
+  FcConfigDestroy(cfg);
+  return ok;
+}
+
+bool register_font_bytes_on_pango_map(
+    PangoFontMap* map,
+    const std::vector<std::pair<std::string, std::span<const uint8_t>>>& fonts,
+    std::vector<int>& out_fds) {
+  if (fonts.empty()) return true;
+  std::vector<int> new_fds;
+  std::vector<std::string> paths;
+  for (const auto& [name, bytes] : fonts) {
+    int fd = write_memfd_font(name, bytes);
+    if (fd < 0) {
+      for (int f : new_fds) ::close(f);
+      return false;
+    }
+    new_fds.push_back(fd);
+    paths.push_back("/proc/self/fd/" + std::to_string(fd));
+  }
+  if (!register_font_files_on_pango_map(map, paths)) {
+    for (int f : new_fds) ::close(f);
+    return false;
+  }
+  out_fds.insert(out_fds.end(), new_fds.begin(), new_fds.end());
+  return true;
+}
+
+bool PangoTextEngine::register_fonts(
+    const std::vector<std::pair<std::string, std::span<const uint8_t>>>& fonts) {
+  if (fonts.empty()) return true;
+  if (!register_font_bytes_on_pango_map(font_map_, fonts, app_font_fds_)) return false;
+  if (context_) pango_context_changed(context_);
+  measure_cache_.clear();
+  shaped_cache_.clear();
+  font_info_cache_.clear();
+  last_font_ = nullptr;
+  last_font_info_ = nullptr;
+  for (auto& slot : layout_ring_) slot.valid = false;
+  return true;
+}
 
 PangoFontDescription* PangoTextEngine::get_font_desc(const TextStyle& style) {
   const int32_t size_pu =

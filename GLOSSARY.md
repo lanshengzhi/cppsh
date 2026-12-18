@@ -27,3 +27,11 @@ _Avoid_: Custom view, plugin view, webview
 **Surface**:
 An embeddable native viewport managed by **cppsh** that renders a reactive UI tree inside a **Host** window or pane.
 _Avoid_: Canvas, frame, webview
+
+**Bundle**:
+The packaged application payload—containing a compiled **cppsh** module, manifest, fonts, and static assets—that a **Host** loads and executes.
+_Avoid_: Archive, package blob
+
+**Test Driver**:
+The headless **cppsh** harness that executes TSX tests against a real **Engine** without creating native windows.
+_Avoid_: DOM mock, browser emulator

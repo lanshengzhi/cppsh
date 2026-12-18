@@ -7,11 +7,26 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace cppsh::linux_platform {
+
+// Writes font bytes into a Linux memfd (short hashed name, EINTR-safe). Returns fd or -1.
+int write_memfd_font(std::string_view name, std::span<const uint8_t> bytes);
+
+// Registers all font files into one FcConfig on an isolated PangoFcFontMap (single config swap).
+bool register_font_files_on_pango_map(PangoFontMap* map, const std::vector<std::string>& paths);
+
+// Writes (name, bytes) fonts into memfds and registers them in a single FcConfig swap.
+// On success appends the owned memfds to `out_fds`; on failure closes all created fds.
+bool register_font_bytes_on_pango_map(
+    PangoFontMap* map,
+    const std::vector<std::pair<std::string, std::span<const uint8_t>>>& fonts,
+    std::vector<int>& out_fds);
 
 // Populates a PangoLayout with attributed text spans, font sizes, weights, line heights,
 // colors (optional), and wrap width.
@@ -41,6 +56,11 @@ class PangoTextEngine final : public TextEngine {
       Points width,
       Points height) override;
   void set_scale_factor(float scale) override;
+
+  // Registers application-private fonts from a Bundle into this Engine's font map in one batch.
+  // Backed by Linux memfds kept alive for the lifetime of the engine.
+  bool register_fonts(
+      const std::vector<std::pair<std::string, std::span<const uint8_t>>>& fonts);
 
  private:
   struct MeasureKey {
@@ -124,6 +144,7 @@ class PangoTextEngine final : public TextEngine {
 
   PangoFontMap* font_map_ = nullptr;
   PangoContext* context_ = nullptr;
+  std::vector<int> app_font_fds_;
 
   std::array<LayoutSlot, kLayoutRingSize> layout_ring_{};
   size_t ring_cursor_ = 0;

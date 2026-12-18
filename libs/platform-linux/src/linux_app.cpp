@@ -1,4 +1,5 @@
 #include "cppsh/platform/linux/linux_app.hpp"
+#include "cppsh/engine/bundle.hpp"
 #include "cppsh/engine/engine.hpp"
 #include "cppsh/platform/linux/cppsh_view.hpp"
 #include "cppsh/platform/linux/linux_desktop_services.hpp"
@@ -20,9 +21,22 @@
 #include <unordered_set>
 #include <vector>
 
+#include <unistd.h>
+
 namespace cppsh::linux_platform {
 
 namespace {
+
+std::vector<std::pair<std::string, std::span<const uint8_t>>> collect_bundle_fonts(
+    const cppsh::Bundle& bundle) {
+  std::vector<std::pair<std::string, std::span<const uint8_t>>> out;
+  for (const auto& font_path : bundle.manifest().fonts) {
+    if (auto bytes = bundle.entry_bytes(font_path)) {
+      out.emplace_back(font_path, std::span<const uint8_t>{bytes->data(), bytes->size()});
+    }
+  }
+  return out;
+}
 
 constexpr const char* kErrorOverlayCss = R"css(
 .cppsh-error-banner {
@@ -242,6 +256,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
   };
   std::unordered_map<NodeId, WindowWatch> window_watches;
   std::shared_ptr<SurfaceRenderCache> render_cache = std::make_shared<SurfaceRenderCache>();
+  PangoFontMap* main_font_map_ = nullptr;
+  PangoContext* main_font_context_ = nullptr;
+  std::vector<int> main_font_fds_;
   Animator animator;
   guint anim_tick_id = 0;
   gint64 last_frame_time_us = 0;
@@ -1639,6 +1656,16 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       render_cache->clear();
       render_cache.reset();
     }
+    if (main_font_context_) {
+      g_object_unref(main_font_context_);
+      main_font_context_ = nullptr;
+    }
+    if (main_font_map_) {
+      g_object_unref(main_font_map_);
+      main_font_map_ = nullptr;
+    }
+    for (int fd : main_font_fds_) ::close(fd);
+    main_font_fds_.clear();
     if (overlay_css) {
       if (GdkDisplay* display = gdk_display_get_default()) {
         gtk_style_context_remove_provider_for_display(display, GTK_STYLE_PROVIDER(overlay_css));
@@ -1790,6 +1817,16 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   gtk_widget_set_vexpand(overlay, TRUE);
   state_->overlay = overlay;
 
+  state_->render_cache->bundle = state_->options.bundle;
+  if (state_->options.bundle && !state_->options.bundle->manifest().fonts.empty()) {
+    // Isolated main-thread PangoFontMap (never mutate GTK's process-global font map).
+    state_->main_font_map_ = pango_cairo_font_map_new();
+    state_->main_font_context_ = pango_font_map_create_context(state_->main_font_map_);
+    auto font_data = collect_bundle_fonts(*state_->options.bundle);
+    if (register_font_bytes_on_pango_map(state_->main_font_map_, font_data, state_->main_font_fds_)) {
+      state_->render_cache->font_context = state_->main_font_context_;
+    }
+  }
   CppshView* root = cppsh_view_new(kRootNodeId, ViewKind::View, state_->render_cache);
   state_->root_view = root;
   state_->views[kRootNodeId] = GTK_WIDGET(root);
@@ -1935,7 +1972,13 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   state_->current_scale_factor = cfg.initial_scale_factor;
   cfg.registry = state_->options.registry;
   cfg.storage_path = state_->options.storage_path;
-  cfg.text_engine_factory = []() { return std::make_shared<PangoTextEngine>(); };
+  cfg.text_engine_factory = [bundle = state_->options.bundle]() {
+    auto te = std::make_shared<PangoTextEngine>();
+    if (bundle && !bundle->manifest().fonts.empty()) {
+      te->register_fonts(collect_bundle_fonts(*bundle));
+    }
+    return te;
+  };
 
   // Platform GTK 4 DesktopServices (per-Surface, zero global mutable singletons)
   LinuxDesktopHost desktop_host;
@@ -2099,6 +2142,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
       Size{static_cast<float>(app_ctx->options.width), static_cast<float>(app_ctx->options.height)};
   sopts.registry = app_ctx->options.registry;
   sopts.native_widgets = app_ctx->options.native_widgets;
+  sopts.bundle = app_ctx->options.bundle;
   sopts.watch_path = app_ctx->options.watch_path;
   sopts.storage_path = app_ctx->options.storage_path;
 

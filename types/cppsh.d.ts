@@ -376,6 +376,8 @@ declare module "cppsh" {
   }
 
   export interface CommonEvents extends StateStyleProps {
+    /** Stable test identifier used by the headless Test Driver (`cppsh/testing`). Zero layout/event cost. */
+    testID?: string;
     /** Native delayed tooltip shown on hover (500ms default + 300ms warm scrub grace period). */
     tooltip?: TooltipProp;
     /** Smoothly interpolates descendant frame moves/resizes on the platform frame clock without per-frame Yoga. */
@@ -630,6 +632,103 @@ declare module "cppsh" {
   export function List<T>(props: ListProps<T>): JSX.Element;
 }
 
+declare module "cppsh/testing" {
+  import type { KeyEvent } from "cppsh";
+
+  export interface TestNode {
+    id: number;
+    tag: string;
+    testID?: string;
+    text?: string;
+    placeholder?: string;
+    focused: boolean;
+    frame?: { x: number; y: number; width: number; height: number };
+    children: TestNode[];
+  }
+
+  export interface RenderResult {
+    container: TestNode;
+    unmount(): void;
+  }
+
+  export interface KeyModifiers {
+    ctrl?: boolean;
+    shift?: boolean;
+    alt?: boolean;
+    meta?: boolean;
+  }
+
+  export interface HttpMockRequest {
+    url: string;
+    method: string;
+    headers: Record<string, string>;
+    body: string;
+  }
+
+  export interface HttpMockResponse {
+    status?: number;
+    headers?: Record<string, string>;
+    body?: string;
+  }
+
+  export interface WsMockHandlers {
+    onConnect?(event: { wsId: number; payload: { url: string; protocols: string[] } }): void;
+    onSend?(event: { wsId: number; payload: { isBinary: boolean; text: string } }): void;
+    onClose?(event: { wsId: number; payload: { code: number; reason: string } }): void;
+  }
+
+  export function render(ui: () => JSX.Element, options?: { width?: number; height?: number }): RenderResult;
+  export function cleanup(): void;
+  export function flush(): void;
+
+  export const screen: {
+    getByTestId(testId: string): TestNode;
+    queryByTestId(testId: string): TestNode | null;
+    getByText(text: string): TestNode;
+    queryByText(text: string): TestNode | null;
+    getByPlaceholder(placeholder: string): TestNode;
+    queryByPlaceholder(placeholder: string): TestNode | null;
+    tree(): TestNode;
+  };
+
+  export function press(target: TestNode | number): void;
+  export function typeText(target: TestNode | number, text: string): void;
+  export function keyDown(target: TestNode | number | null, key: string, modifiers?: KeyModifiers): void;
+  export function keyUp(target: TestNode | number | null, key: string, modifiers?: KeyModifiers): void;
+  export function scroll(target: TestNode | number, dy: number, dx?: number): void;
+  export function advanceTime(ms: number): void;
+  export function setColorScheme(scheme: "light" | "dark"): void;
+  export function setClipboardText(text: string): void;
+  export function emitHostEvent(module: string, event: string, payload?: unknown): void;
+  export function emitWsEvent(wsId: number, event: { type: "open" } | { type: "message"; data: string } | { type: "close"; code?: number; reason?: string; wasClean?: boolean } | { type: "error"; message: string }): void;
+  export function setHttpHandler(handler: (req: HttpMockRequest) => HttpMockResponse): void;
+  export function setWsHandler(handlers: WsMockHandlers): void;
+
+  export const mock: {
+    module(specifier: string, factory: () => Record<string, unknown>): void;
+  };
+
+  export interface Matchers {
+    readonly not: Matchers;
+    toBe(expected: unknown): void;
+    toEqual(expected: unknown): void;
+    toBeTruthy(): void;
+    toBeFalsy(): void;
+    toBeNull(): void;
+    toContain(item: unknown): void;
+    toBeGreaterThan(expected: number): void;
+  }
+
+  export function expect(actual: unknown): Matchers;
+  export function test(name: string, fn: () => void | Promise<void>): void;
+  export const it: typeof test;
+  export function describe(name: string, fn: () => void): void;
+  export function beforeEach(fn: () => void | Promise<void>): void;
+  export function afterEach(fn: () => void | Promise<void>): void;
+
+  export type { KeyEvent };
+}
+
 declare module "cppsh/desktop" {
   import type {
     ContextMenuEvent,
@@ -777,6 +876,8 @@ declare module "cppsh/desktop" {
   export function requestAttention(target?: WindowTarget): Promise<void>;
   export function windowAction(action: WindowActionName, target?: WindowTarget): Promise<void>;
 }
+
+declare var __CPPSH_TEST__: boolean | undefined;
 
 interface FetchRequestInit {
   method?: string;

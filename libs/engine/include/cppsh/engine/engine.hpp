@@ -57,6 +57,10 @@ class HeadlessEngine {
   explicit HeadlessEngine(std::shared_ptr<TextEngine> text_engine = nullptr,
                           Size initial_viewport = Size{480.0f, 640.0f});
   explicit HeadlessEngine(Options options);
+  ~HeadlessEngine();
+
+  HeadlessEngine(const HeadlessEngine&) = delete;
+  HeadlessEngine& operator=(const HeadlessEngine&) = delete;
 
   TurnResult load_module(std::string_view source, std::string_view filename = "app.js");
   TurnResult reload_module(std::string_view source, std::string_view filename = "app.js");
@@ -119,6 +123,14 @@ class HeadlessEngine {
     return js_ ? js_->focused_node() : kInvalidNodeId;
   }
 
+  // ---- Test Driver support ----
+  void set_base_dir(std::string dir) {
+    if (js_) js_->set_base_dir(std::move(dir));
+  }
+  TestRunSummary run_tests() {
+    return js_ ? js_->run_tests() : TestRunSummary{};
+  }
+
  private:
   struct ScheduledTimer {
     uint32_t id = 0;
@@ -141,6 +153,19 @@ class HeadlessEngine {
   uint64_t now_ms_ = 0;
   std::vector<ScheduledTimer> timers_;
   std::unique_ptr<JsRuntime> js_;
+
+  // Background host async_fn callbacks are queued here and settled on the Engine thread.
+  // Held via shared_ptr so callbacks from outliving worker threads safely drop results.
+  struct AsyncResultQueue {
+    std::thread::id engine_thread_id = std::this_thread::get_id();
+    std::mutex mu;
+    std::vector<std::pair<uint64_t, NativeAsyncResult>> pending;
+    bool alive = true;  // guarded by mu
+  };
+  std::shared_ptr<AsyncResultQueue> async_queue_ = std::make_shared<AsyncResultQueue>();
+  Size initial_viewport_{};
+  void drain_async_completions();
+  NativeValue handle_test_action(const NativeValue& req);
 };
 
 // Asynchronous dual-thread engine: owns QuickJS + Core + TextEngine + Timer scheduler

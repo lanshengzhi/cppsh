@@ -1257,6 +1257,12 @@ int JsRuntime::Impl::init_mod_rt(JSContext* ctx, JSModuleDef* m) {
 JSModuleDef* JsRuntime::Impl::module_loader(JSContext* ctx, const char* module_name, void* /*opaque*/) {
   auto* self = from_ctx(ctx);
   std::string_view name(module_name);
+  if (self && self->module_mock_handles.contains(std::string(name))) {
+    return create_mock_module(ctx, module_name);
+  }
+  if (name == "cppsh/testing" || name == "bun:test") {
+    return create_testing_module(ctx, module_name);
+  }
   if (name == "cppsh" || name == "nsh") {
     JSModuleDef* m = JS_NewCModule(ctx, module_name, &Impl::init_mod_cppsh);
     if (!m) return nullptr;
@@ -1525,6 +1531,7 @@ JsRuntime::Impl::Impl(std::shared_ptr<const NativeRegistry> reg, JsHostServices 
 }
 
 JsRuntime::Impl::~Impl() {
+  clear_test_driver_state();
   shutdown_fetch_api();
   modal_overlays.clear();
   nonmodal_overlays.clear();
@@ -1610,6 +1617,12 @@ void JsRuntime::set_base_dir(std::string dir) {
   impl_->base_dir = std::move(dir);
 }
 
+void JsRuntime::set_test_mode(bool enabled) {
+  JSValue global = JS_GetGlobalObject(impl_->ctx);
+  JS_SetPropertyStr(impl_->ctx, global, "__CPPSH_TEST__", JS_NewBool(impl_->ctx, enabled));
+  JS_FreeValue(impl_->ctx, global);
+}
+
 void JsRuntime::set_env(const EnvState& env) {
   impl_->sync_env_signals(env);
 }
@@ -1686,9 +1699,13 @@ JsEvalResult JsRuntime::eval_bytecode(std::span<const uint8_t> bytes) {
 JsEvalResult JsRuntime::eval_module(std::string_view source, std::string_view filename) {
   std::string fname(filename);
   if (impl_->base_dir.empty()) {
-    std::filesystem::path p(fname);
-    if (p.has_parent_path()) {
-      impl_->base_dir = p.parent_path().string();
+    if (fname.starts_with("asset://")) {
+      impl_->base_dir = "asset://";
+    } else {
+      std::filesystem::path p(fname);
+      if (p.has_parent_path()) {
+        impl_->base_dir = p.parent_path().string();
+      }
     }
   }
   if (source.size() >= 4 && std::memcmp(source.data(), kBytecodeMagic, 4) == 0) {
@@ -2733,6 +2750,64 @@ void JsRuntime::sync_input_value(NodeId id, std::string_view value) {
   if (impl_->has_node_tag(id) && impl_->get_node_tag(id) == Tag::Input) {
     impl_->input_props[id].value.assign(value);
   }
+}
+
+NodeId JsRuntime::find_by_test_id(std::string_view test_id) const noexcept {
+  auto it = impl_->test_id_index.find(std::string(test_id));
+  return it == impl_->test_id_index.end() ? kInvalidNodeId : it->second;
+}
+
+NodeId JsRuntime::resolve_press_target(NodeId id) const noexcept {
+  for (NodeId cur = id; cur != kInvalidNodeId; cur = impl_->get_node_parent(cur)) {
+    if (impl_->press_handlers.contains(cur)) return cur;
+  }
+  return id;
+}
+
+std::vector<NodeId> JsRuntime::child_nodes(NodeId parent) const {
+  if (parent >= impl_->node_children.size()) return {};
+  std::vector<NodeId> out;
+  for (NodeId cid : impl_->node_children[parent]) {
+    if (impl_->is_node_alive(cid) && impl_->has_node_tag(cid)) out.push_back(cid);
+  }
+  return out;
+}
+
+Tag JsRuntime::node_tag(NodeId id) const noexcept {
+  return impl_->get_node_tag(id);
+}
+
+std::optional<std::string> JsRuntime::node_test_id(NodeId id) const {
+  auto it = impl_->node_test_ids.find(id);
+  if (it == impl_->node_test_ids.end()) return std::nullopt;
+  return it->second;
+}
+
+std::optional<std::string> JsRuntime::node_placeholder(NodeId id) const {
+  if (!impl_->has_node_tag(id) || impl_->get_node_tag(id) != Tag::Input) return std::nullopt;
+  auto it = impl_->input_props.find(id);
+  if (it == impl_->input_props.end() || it->second.placeholder.empty()) return std::nullopt;
+  return it->second.placeholder;
+}
+
+bool JsRuntime::has_test_http_handler() const noexcept {
+  return impl_->has_test_http_handler();
+}
+
+bool JsRuntime::has_test_ws_handler() const noexcept {
+  return impl_->has_test_ws_handler();
+}
+
+void JsRuntime::call_test_http_handler(uint64_t promise_id, const HttpRequest& req) {
+  impl_->call_test_http_handler(promise_id, req);
+}
+
+void JsRuntime::call_test_ws_handler(std::string_view method, uint64_t ws_id, const NativeValue& payload) {
+  impl_->call_test_ws_handler(method, ws_id, payload);
+}
+
+TestRunSummary JsRuntime::run_tests() {
+  return impl_->run_registered_tests();
 }
 
 }  // namespace cppsh

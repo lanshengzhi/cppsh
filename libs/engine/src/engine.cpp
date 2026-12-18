@@ -3,6 +3,7 @@
 #include "ws_curl.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -230,6 +231,49 @@ MountBatch commit_and_settle(Core& core, JsRuntime& js) {
   return batch;
 }
 
+const char* tag_name(Tag tag) noexcept {
+  switch (tag) {
+    case Tag::View: return "view";
+    case Tag::Text: return "text";
+    case Tag::Scroll: return "scroll";
+    case Tag::Input: return "input";
+    case Tag::Image: return "image";
+    case Tag::Overlay: return "overlay";
+    case Tag::Window: return "window";
+    case Tag::Native: return "native";
+    case Tag::Icon: return "icon";
+    case Tag::Selectable: return "selectable";
+  }
+  return "view";
+}
+
+uint64_t to_uint64_clamped(double d) {
+  if (!std::isfinite(d) || d <= 0.0) return 0;
+  // 2^64 is the smallest double strictly greater than UINT64_MAX (which rounds up to 2^64).
+  if (d >= 18446744073709551616.0) return UINT64_MAX;
+  return static_cast<uint64_t>(d);
+}
+
+NativeValue serialize_test_node(Core& core, JsRuntime& js, NodeId id) {
+  NativeValue::Object obj;
+  obj["id"] = static_cast<double>(id);
+  obj["tag"] = tag_name(js.node_tag(id));
+  if (auto tid = js.node_test_id(id)) obj["testID"] = *tid;
+  if (auto txt = core.node_plain_text(id); txt.has_value() && !txt->empty()) obj["text"] = *txt;
+  if (auto ph = js.node_placeholder(id)) obj["placeholder"] = *ph;
+  obj["focused"] = js.focused_node() == id;
+  if (auto frame = core.node_frame(id)) {
+    obj["frame"] = NativeValue::Object{
+        {"x", frame->x}, {"y", frame->y}, {"width", frame->width}, {"height", frame->height}};
+  }
+  NativeValue::Array kids;
+  for (NodeId cid : js.child_nodes(id)) {
+    kids.push_back(serialize_test_node(core, js, cid));
+  }
+  obj["children"] = std::move(kids);
+  return NativeValue(std::move(obj));
+}
+
 }  // namespace
 
 // ==================== HeadlessEngine ====================\n
@@ -242,11 +286,20 @@ HeadlessEngine::HeadlessEngine(Options options)
       registry_(std::move(options.registry)),
       http_transport_(std::move(options.http_transport)),
       ws_transport_(std::move(options.ws_transport)),
-      desktop_services_(std::move(options.desktop_services)) {
+      desktop_services_(std::move(options.desktop_services)),
+      initial_viewport_(options.initial_viewport) {
   env_.window_size = options.initial_viewport;
   core_.set_viewport(options.initial_viewport);
   js_ = std::make_unique<JsRuntime>(registry_, make_services());
   js_->set_env(env_);
+}
+
+HeadlessEngine::~HeadlessEngine() {
+  {
+    std::lock_guard lock(async_queue_->mu);
+    async_queue_->alive = false;
+    async_queue_->pending.clear();
+  }
 }
 
 JsHostServices HeadlessEngine::make_services() {
@@ -258,6 +311,10 @@ JsHostServices HeadlessEngine::make_services() {
     std::erase_if(timers_, [id](const ScheduledTimer& t) { return t.id == id; });
   };
   svc.start_fetch = [this](uint64_t pid, HttpRequest req) {
+    if (js_ && js_->has_test_http_handler()) {
+      js_->call_test_http_handler(pid, req);
+      return;
+    }
     HttpResponse resp = http_transport_ ? http_transport_(req) : detail::perform_curl_request(req);
     if (js_) {
       js_->settle_fetch(pid, resp);
@@ -368,18 +425,43 @@ JsHostServices HeadlessEngine::make_services() {
           pid, DesktopVoidResult::fail("windowAction desktop service unavailable"));
     }
   };
-  svc.post_async_result = [this](uint64_t pid, NativeAsyncResult res) {
-    if (js_) {
-      js_->settle_promise(pid, res);
+  auto async_queue = async_queue_;
+  svc.post_async_result = [this, queue = std::move(async_queue)](uint64_t pid, NativeAsyncResult res) {
+    if (std::this_thread::get_id() == queue->engine_thread_id) {
+      if (js_) js_->settle_promise(pid, std::move(res));
+      return;
     }
+    std::lock_guard lock(queue->mu);
+    if (!queue->alive) return;
+    queue->pending.emplace_back(pid, std::move(res));
   };
   svc.ws_connect = [this](uint64_t ws_id, WsConnectRequest req) {
+    if (js_ && js_->has_test_ws_handler()) {
+      js_->call_test_ws_handler("onConnect", ws_id, NativeValue::Object{
+          {"url", req.url}, {"protocols", [&]() {
+            NativeValue::Array arr;
+            for (const auto& p : req.protocols) arr.push_back(p);
+            return NativeValue(arr);
+          }()}});
+      return;
+    }
     if (ws_transport_.connect) ws_transport_.connect(ws_id, std::move(req));
   };
   svc.ws_send = [this](uint64_t ws_id, WsFrame frame) {
+    if (js_ && js_->has_test_ws_handler()) {
+      js_->call_test_ws_handler("onSend", ws_id, NativeValue::Object{
+          {"isBinary", frame.is_binary},
+          {"text", std::string(frame.data.begin(), frame.data.end())}});
+      return;
+    }
     if (ws_transport_.send) ws_transport_.send(ws_id, std::move(frame));
   };
   svc.ws_close = [this](uint64_t ws_id, uint16_t code, std::string reason) {
+    if (js_ && js_->has_test_ws_handler()) {
+      js_->call_test_ws_handler("onClose", ws_id, NativeValue::Object{
+          {"code", static_cast<double>(code)}, {"reason", std::move(reason)}});
+      return;
+    }
     if (ws_transport_.close) ws_transport_.close(ws_id, code, std::move(reason));
   };
   svc.query_caret_rect = [this](NodeId id, const InputProps* latest_props) {
@@ -420,7 +502,168 @@ JsHostServices HeadlessEngine::make_services() {
     for (const auto& [k, _] : storage_) ks.push_back(k);
     return ks;
   };
+  svc.flush_sync = [this]() {
+    drain_async_completions();
+    if (js_) commit_and_settle(core_, *js_);
+  };
+  svc.test_action = [this](const NativeValue& req) -> NativeValue {
+    return handle_test_action(req);
+  };
   return svc;
+}
+
+NativeValue HeadlessEngine::handle_test_action(const NativeValue& req) {
+  if (!req.is_object() || !js_) return NativeValue(nullptr);
+  const auto& o = req.as_object();
+  std::string op;
+  if (auto it = o.find("op"); it != o.end()) op = it->second.as_string();
+  NodeId id = kInvalidNodeId;
+  if (auto it = o.find("node"); it != o.end()) {
+    id = static_cast<NodeId>(it->second.as_number(0));
+  }
+
+  TurnResult tr;
+  auto check_js = [](const TurnResult& r) -> NativeValue {
+    if (!r.js.ok) return NativeValue::Object{{"error", r.js.error}};
+    return NativeValue(nullptr);
+  };
+
+  if (op == "press") {
+    tr = dispatch_press(js_->resolve_press_target(id));
+    return check_js(tr);
+  } else if (op == "typeText") {
+    std::string text;
+    if (auto it = o.find("text"); it != o.end()) text = it->second.as_string();
+    if (core_.is_input_node(id) && !core_.is_node_disabled(id)) {
+      auto focus_res = dispatch_focus(id);
+      if (!focus_res.js.ok) return NativeValue::Object{{"error", focus_res.js.error}};
+      auto edit = core_.insert_input_text(id, text, std::nullopt, std::nullopt, nullptr);
+      if (edit.text_changed) {
+        std::string txt = core_.input_text(id).value_or("");
+        js_->sync_input_value(id, txt);
+        tr = dispatch_change_text(id, txt);
+        if (!tr.js.ok) return NativeValue::Object{{"error", tr.js.error}};
+      }
+      commit_and_settle(core_, *js_);
+      return check_js(tr);
+    }
+  } else if (op == "keyDown" || op == "keyUp") {
+    KeyEvent ev{};
+    if (auto it = o.find("key"); it != o.end()) ev.key = it->second.as_string();
+    if (auto it = o.find("ctrl"); it != o.end()) ev.ctrl = it->second.as_bool();
+    if (auto it = o.find("shift"); it != o.end()) ev.shift = it->second.as_bool();
+    if (auto it = o.find("alt"); it != o.end()) ev.alt = it->second.as_bool();
+    if (auto it = o.find("meta"); it != o.end()) ev.meta = it->second.as_bool();
+    if (op == "keyDown")
+      tr = dispatch_key_down(id, ev);
+    else
+      tr = dispatch_key_up(id, ev);
+    return check_js(tr);
+  } else if (op == "scroll") {
+    ScrollMetrics m{};
+    m.x = static_cast<float>(o.contains("dx") ? o.at("dx").as_number(0) : 0);
+    m.y = static_cast<float>(o.contains("dy") ? o.at("dy").as_number(0) : 0);
+    tr = dispatch_scroll(id, m);
+    return check_js(tr);
+  } else if (op == "advanceTime") {
+    drain_async_completions();
+    tr = advance_time(to_uint64_clamped(o.contains("ms") ? o.at("ms").as_number(0) : 0));
+    return check_js(tr);
+  } else if (op == "setColorScheme") {
+    std::string s = o.contains("scheme") ? o.at("scheme").as_string() : "light";
+    tr = set_color_scheme(s == "dark" ? ColorScheme::Dark : ColorScheme::Light);
+    return check_js(tr);
+  } else if (op == "setClipboardText") {
+    set_clipboard_text(o.contains("text") ? o.at("text").as_string() : "");
+  } else if (op == "emitHostEvent") {
+    std::string mod = o.contains("module") ? o.at("module").as_string() : "";
+    std::string ev = o.contains("event") ? o.at("event").as_string() : "";
+    tr = emit_host_event(std::move(mod), std::move(ev),
+                         o.contains("payload") ? o.at("payload") : NativeValue(nullptr));
+    return check_js(tr);
+  } else if (op == "emitWsEvent") {
+    WsEvent ev{};
+    ev.ws_id = to_uint64_clamped(o.contains("wsId") ? o.at("wsId").as_number(0) : 0);
+    if (o.contains("event") && o.at("event").is_object()) {
+      const auto& e = o.at("event").as_object();
+      std::string type = e.contains("type") ? e.at("type").as_string() : "";
+      if (type == "open")
+        ev.kind = WsEvent::Kind::Open;
+      else if (type == "message")
+        ev.kind = WsEvent::Kind::Message;
+      else if (type == "close")
+        ev.kind = WsEvent::Kind::Close;
+      else
+        ev.kind = WsEvent::Kind::Error;
+      if (e.contains("data")) {
+        std::string s = e.at("data").as_string();
+        ev.payload.assign(s.begin(), s.end());
+      }
+      if (e.contains("code")) {
+        ev.close_code = static_cast<uint16_t>(std::clamp(
+            to_uint64_clamped(e.at("code").as_number(1000)), uint64_t{0}, uint64_t{65535}));
+      }
+      if (e.contains("reason")) ev.close_reason = e.at("reason").as_string();
+      if (e.contains("wasClean")) ev.was_clean = e.at("wasClean").as_bool(true);
+      if (e.contains("message")) ev.error = e.at("message").as_string();
+    }
+    tr = dispatch_ws_event(ev);
+    return check_js(tr);
+  } else if (op == "resize") {
+    float w = static_cast<float>(o.contains("width") ? o.at("width").as_number(480) : 480);
+    float h = static_cast<float>(o.contains("height") ? o.at("height").as_number(680) : 680);
+    resize(Size{w, h});
+  } else if (op == "resetTestState") {
+    timers_.clear();
+    now_ms_ = 0;
+    storage_.clear();
+    clipboard_text_.clear();
+    clipboard_image_.reset();
+    env_.color_scheme = ColorScheme::Light;
+    resize(initial_viewport_);
+    if (js_) js_->set_env(env_);
+  } else if (op == "query") {
+    std::string by = o.contains("by") ? o.at("by").as_string() : "tree";
+    std::string val = o.contains("value") ? o.at("value").as_string() : "";
+    NativeValue::Array matches;
+    if (by == "testID") {
+      NodeId nid = js_->find_by_test_id(val);
+      if (nid != kInvalidNodeId && core_.node_exists(nid)) {
+        matches.push_back(serialize_test_node(core_, *js_, nid));
+      }
+      return NativeValue(std::move(matches));
+    }
+    std::function<void(NodeId)> visit = [&](NodeId nid) {
+      if (!core_.node_exists(nid)) return;
+      if (by == "tree") {
+        matches.push_back(serialize_test_node(core_, *js_, nid));
+        return;
+      }
+      bool hit = false;
+      if (by == "placeholder") {
+        auto ph = js_->node_placeholder(nid);
+        hit = ph.has_value() && *ph == val;
+      } else if (by == "text") {
+        auto txt = core_.node_plain_text(nid);
+        hit = txt.has_value() && *txt == val;
+      }
+      if (hit) {
+        matches.push_back(serialize_test_node(core_, *js_, nid));
+        if (by == "text")
+          return; // outermost match wins
+      }
+      for (NodeId cid : js_->child_nodes(nid))
+        visit(cid);
+    };
+    if (by == "tree") {
+      visit(kRootNodeId);
+    } else {
+      for (NodeId cid : js_->child_nodes(kRootNodeId))
+        visit(cid);
+    }
+    return NativeValue(std::move(matches));
+  }
+  return NativeValue(nullptr);
 }
 
 TurnResult HeadlessEngine::load_module(std::string_view source, std::string_view filename) {
@@ -850,6 +1093,22 @@ TurnResult HeadlessEngine::dispatch_ime_commit(NodeId node_id, std::string_view 
   res.batch = commit_and_settle(core_, *js_);
   return res;
 }
+void HeadlessEngine::drain_async_completions() {
+  if (!js_) return;
+  for (int iter = 0; iter < 16; ++iter) {
+    std::vector<std::pair<uint64_t, NativeAsyncResult>> batch;
+    {
+      std::lock_guard lock(async_queue_->mu);
+      if (async_queue_->pending.empty()) break;
+      batch.swap(async_queue_->pending);
+    }
+    for (auto& [pid, res] : batch) {
+      js_->settle_promise(pid, res);
+    }
+    commit_and_settle(core_, *js_);
+  }
+}
+
 MountBatch HeadlessEngine::resize(Size size) {
   env_.window_size = size;
   js_->set_env(env_);

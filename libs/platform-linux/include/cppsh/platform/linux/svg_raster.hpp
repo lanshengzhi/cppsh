@@ -4,6 +4,8 @@
 
 #include <gdk/gdk.h>
 
+#include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -29,5 +31,13 @@ namespace cppsh::linux_platform {
                                                    float scale_factor,
                                                    ResizeMode resize_mode,
                                                    std::string* out_error = nullptr);
+
+// Rasterizes raw in-memory SVG bytes (used by `asset://` Bundle entries).
+[[nodiscard]] GdkTexture* rasterize_svg_bytes_to_texture(std::span<const uint8_t> svg_bytes,
+                                                         float logical_width,
+                                                         float logical_height,
+                                                         float scale_factor,
+                                                         ResizeMode resize_mode,
+                                                         std::string* out_error = nullptr);
 
 }  // namespace cppsh::linux_platform

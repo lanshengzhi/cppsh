@@ -19,6 +19,10 @@ G_DECLARE_FINAL_TYPE(CppshView, cppsh_view, CPPSH, VIEW, GtkWidget)
 
 G_END_DECLS
 
+namespace cppsh {
+class Bundle;
+}
+
 namespace cppsh::linux_platform {
 
 struct ViewEventCallbacks {
@@ -72,6 +76,12 @@ class SurfaceRenderCache {
  public:
   SurfaceRenderCache() = default;
   ~SurfaceRenderCache();
+
+  // Optional application Bundle for resolving `asset://` image and icon sources.
+  std::shared_ptr<const cppsh::Bundle> bundle;
+
+  // Main-thread-owned isolated PangoContext for resolving bundled fonts (borrowed ref).
+  PangoContext* font_context = nullptr;
 
   SurfaceRenderCache(const SurfaceRenderCache&) = delete;
   SurfaceRenderCache& operator=(const SurfaceRenderCache&) = delete;

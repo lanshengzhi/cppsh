@@ -10,6 +10,13 @@
 
 namespace cppsh::linux_platform {
 
+GdkTexture* rasterize_svg_handle_to_texture(RsvgHandle* handle,
+                                            float logical_width,
+                                            float logical_height,
+                                            float scale_factor,
+                                            ResizeMode resize_mode,
+                                            std::string* out_error);
+
 namespace {
 
 constexpr int kMaxRasterDimension = 4096;
@@ -196,6 +203,33 @@ GdkTexture* rasterize_svg_to_texture(std::string_view source,
                                      std::string* out_error) {
   RsvgHandle* handle = load_rsvg_handle(source, out_error);
   if (!handle) return nullptr;
+  return rasterize_svg_handle_to_texture(handle, logical_width, logical_height, scale_factor,
+                                         resize_mode, out_error);
+}
+
+GdkTexture* rasterize_svg_bytes_to_texture(std::span<const uint8_t> svg_bytes,
+                                           float logical_width,
+                                           float logical_height,
+                                           float scale_factor,
+                                           ResizeMode resize_mode,
+                                           std::string* out_error) {
+  GError* err = nullptr;
+  RsvgHandle* handle = rsvg_handle_new_from_data(svg_bytes.data(), svg_bytes.size(), &err);
+  if (!handle) {
+    if (out_error) *out_error = err ? err->message : "failed to parse bundled SVG";
+    if (err) g_error_free(err);
+    return nullptr;
+  }
+  return rasterize_svg_handle_to_texture(handle, logical_width, logical_height, scale_factor,
+                                         resize_mode, out_error);
+}
+
+GdkTexture* rasterize_svg_handle_to_texture(RsvgHandle* handle,
+                                            float logical_width,
+                                            float logical_height,
+                                            float scale_factor,
+                                            ResizeMode resize_mode,
+                                            std::string* out_error) {
 
   double iw = 0.0;
   double ih = 0.0;

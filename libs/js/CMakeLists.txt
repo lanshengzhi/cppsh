@@ -7,6 +7,7 @@ add_library(cppsh_js STATIC
   src/protocol.cpp
   src/reactive_js.cpp
   src/runtime.cpp
+  src/testing_js.cpp
   src/web_api.cpp
   src/web_globals.cpp
   src/websocket.cpp

@@ -483,6 +483,28 @@ struct JsRuntime::Impl {
 
   std::unordered_map<JSModuleDef*, const NativeModuleSpec*> module_specs;
 
+  // ---- Test Driver state (testing_js.cpp) ----
+  std::unordered_map<std::string, NodeId> test_id_index;
+  std::unordered_map<NodeId, std::string> node_test_ids;
+  std::unordered_map<std::string, uint32_t> module_mock_handles;
+  std::unordered_map<JSModuleDef*, std::string> mock_module_names;
+  uint32_t test_http_handler = 0;
+  uint32_t test_ws_handler = 0;
+
+  struct RegisteredTest {
+    std::string suite;
+    std::string name;
+    uint32_t fn_handle = 0;
+  };
+  struct TestHook {
+    std::string suite;
+    uint32_t fn_handle = 0;
+  };
+  std::vector<RegisteredTest> registered_tests;
+  std::vector<TestHook> before_each_hooks;
+  std::vector<TestHook> after_each_hooks;
+  std::string current_suite;
+
   std::vector<Op> ops;
   LogSink log_sink;
 
@@ -832,6 +854,23 @@ struct JsRuntime::Impl {
   static JSValue js_rt_cond(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_rt_each(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_host_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+  void set_node_test_id(NodeId id, JSValueConst val);
+  void remove_node_test_id(NodeId id) noexcept;
+
+  // ---- Test Driver module & runner (testing_js.cpp) ----
+  static JSModuleDef* create_testing_module(JSContext* ctx, const char* module_name);
+  static int init_mod_testing(JSContext* ctx, JSModuleDef* m);
+  static JSModuleDef* create_mock_module(JSContext* ctx, const char* module_name);
+  static int init_mod_mock(JSContext* ctx, JSModuleDef* m);
+  bool set_module_mock(std::string_view specifier, JSValueConst factory);
+  void clear_module_mocks();
+  TestRunSummary run_registered_tests();
+  void clear_test_driver_state();
+  [[nodiscard]] bool has_test_http_handler() const noexcept { return test_http_handler != 0; }
+  [[nodiscard]] bool has_test_ws_handler() const noexcept { return test_ws_handler != 0; }
+  void call_test_http_handler(uint64_t promise_id, const HttpRequest& req);
+  void call_test_ws_handler(std::string_view method, uint64_t ws_id, const NativeValue& payload);
+
   static JSValue js_popover_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_focus_scope_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
   static JSValue js_if_component(JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);

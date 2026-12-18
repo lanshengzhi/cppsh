@@ -3,9 +3,12 @@
 #include "terminal_session.hpp"
 #include "terminal_widget.hpp"
 #endif
+#include "cppsh/engine/bundle.hpp"
 #include "cppsh/engine/engine.hpp"
+#include "cppsh/engine/test_runner.hpp"
 #include "cppsh/js/runtime.hpp"
 #include "cppsh/platform/linux/linux_app.hpp"
+#include "cppsh/platform/linux/pango_text.hpp"
 
 #include <gtk/gtk.h>
 
@@ -67,7 +70,7 @@ void print_usage(const char* argv0) {
       stderr,
       "Usage: %s [--pike-bin <path>] [--daemon-socket <path>] [--dev <entry.tsx|js>]\n"
       "          [--bundle <app.js|app.qjsb>] [--storage-path <path>] [--width N] [--height N] [--title STR]\n"
-      "          [--verbose] [--exit-after-ms N]\n",
+      "          [--test <suite.js|suite.qjsb> [--real-text] [--json]] [--verbose] [--exit-after-ms N]\n",
       argv0);
 }
 
@@ -174,6 +177,7 @@ struct AdeAppState {
   int height = 800;
   int exit_after_ms = 0;
   bool verbose = false;
+  std::shared_ptr<const cppsh::Bundle> bundle;
   std::unique_ptr<cppsh::linux_platform::CppshSurface> surface;
 };
 
@@ -203,19 +207,29 @@ void on_window_destroy(GtkWidget*, gpointer user_data) {
   shutdown_host(static_cast<AdeAppState*>(user_data));
 }
 
+std::shared_ptr<cppsh::NativeRegistry> build_ade_registry(
+    const cppsh::ade::HostOptions& host_opts,
+    std::shared_ptr<cppsh::ade::PikeHost> pike_host,
+    std::shared_ptr<cppsh::ade::FsHost> fs_host,
+    std::shared_ptr<cppsh::ade::TerminalManager> terminal_manager = nullptr) {
+  auto registry = std::make_shared<cppsh::NativeRegistry>();
+  cppsh::ade::register_host_pike(*registry, std::move(pike_host));
+  cppsh::ade::register_host_git(*registry, host_opts);
+  cppsh::ade::register_host_fs(*registry, std::move(fs_host));
+#if CPPSH_ADE_HAS_TERMINAL
+  if (terminal_manager) cppsh::ade::register_host_terminal(*registry, std::move(terminal_manager));
+#endif
+  return registry;
+}
+
 void on_activate(GtkApplication* app, gpointer user_data) {
   auto* state = static_cast<AdeAppState*>(user_data);
   GtkWidget* window = gtk_application_window_new(app);
   gtk_window_set_title(GTK_WINDOW(window), state->title.c_str());
   gtk_window_set_default_size(GTK_WINDOW(window), state->width, state->height);
 
-  auto registry = std::make_shared<cppsh::NativeRegistry>();
-  cppsh::ade::register_host_pike(*registry, state->pike_host);
-  cppsh::ade::register_host_git(*registry, state->host_opts);
-  cppsh::ade::register_host_fs(*registry, state->fs_host);
-#if CPPSH_ADE_HAS_TERMINAL
-  cppsh::ade::register_host_terminal(*registry, state->terminal_manager);
-#endif
+  auto registry = build_ade_registry(state->host_opts, state->pike_host, state->fs_host,
+                                     state->terminal_manager);
 
   cppsh::linux_platform::CppshSurface::Options sopts;
   sopts.initial_viewport =
@@ -227,6 +241,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
 #endif
   sopts.watch_path = state->watch_path;
   sopts.storage_path = state->storage_path;
+  sopts.bundle = state->bundle;
 
   state->surface = std::make_unique<cppsh::linux_platform::CppshSurface>(
       std::move(sopts), app, GTK_WINDOW(window));
@@ -281,6 +296,9 @@ int main(int argc, char** argv) {
 
   std::string dev_entry;
   std::string bundle_path;
+  std::string test_bundle;
+  bool test_real_text = false;
+  bool test_json = false;
   std::string storage_path =
       (std::filesystem::path(g_get_user_data_dir()) / "cppsh-ade" / "ui.kv").string();
   std::string title = "cppsh ADE (Pike Edition)";
@@ -307,6 +325,12 @@ int main(int argc, char** argv) {
       dev_entry = require_value("--dev");
     } else if (arg == "--bundle") {
       bundle_path = require_value("--bundle");
+    } else if (arg == "--test") {
+      test_bundle = require_value("--test");
+    } else if (arg == "--real-text") {
+      test_real_text = true;
+    } else if (arg == "--json") {
+      test_json = true;
     } else if (arg == "--storage-path") {
       storage_path = require_value("--storage-path");
     } else if (arg == "--width") {
@@ -329,10 +353,45 @@ int main(int argc, char** argv) {
     }
   }
 
+  if (!test_bundle.empty()) {
+    auto src = read_binary_file(test_bundle);
+    if (!src.has_value()) {
+      std::fprintf(stderr, "[cppsh-ade] failed to read test bundle: %s\n", test_bundle.c_str());
+      return 1;
+    }
+    auto test_pike_host = std::make_shared<cppsh::ade::PikeHost>(host_opts);
+    auto test_opts = host_opts;
+    test_opts.worker_pool = test_pike_host->worker_pool();
+    auto registry = build_ade_registry(
+        test_opts,
+        std::move(test_pike_host),
+        std::make_shared<cppsh::ade::FsHost>(test_opts),
+#if CPPSH_ADE_HAS_TERMINAL
+        std::make_shared<cppsh::ade::TerminalManager>()
+#else
+        nullptr
+#endif
+    );
+    cppsh::HeadlessTestOptions topts;
+    topts.viewport = cppsh::Size{static_cast<float>(width), static_cast<float>(height)};
+    topts.registry = std::move(registry);
+    if (test_real_text) {
+      topts.text_engine = std::make_shared<cppsh::linux_platform::PangoTextEngine>();
+    }
+    auto report = cppsh::run_headless_tests(*src, test_bundle, std::move(topts));
+    if (!report.load_ok) {
+      std::fprintf(stderr, "[cppsh-ade test] load error: %s\n", report.load_error.c_str());
+      return 1;
+    }
+    cppsh::print_test_report("cppsh-ade test", report, test_json, verbose);
+    return report.summary.failed == 0 ? 0 : 1;
+  }
+
   auto repo_root = find_repo_root();
   std::string module_source;
   std::string module_filename;
   std::string watch_path;
+  std::shared_ptr<const cppsh::Bundle> state_bundle;
 
   if (!dev_entry.empty()) {
     std::filesystem::path entry(dev_entry);
@@ -394,10 +453,21 @@ int main(int argc, char** argv) {
 
     if (!found) {
       if (cppsh::ade::kEmbeddedAdeBundleSize > 0) {
-        module_source.assign(
-            reinterpret_cast<const char*>(cppsh::ade::kEmbeddedAdeBundle),
-            cppsh::ade::kEmbeddedAdeBundleSize);
-        module_filename = "embedded://cppsh-ade/app.qjsb";
+        auto parsed = cppsh::Bundle::from_memory(std::span<const uint8_t>(
+            cppsh::ade::kEmbeddedAdeBundle, cppsh::ade::kEmbeddedAdeBundleSize));
+        if (!parsed.has_value()) {
+          std::fprintf(stderr, "[cppsh-ade] embedded Bundle is corrupt or truncated\n");
+          return 1;
+        }
+        auto bc = parsed->entry_bytes(parsed->manifest().entry);
+        if (!bc.has_value()) {
+          std::fprintf(stderr, "[cppsh-ade] embedded Bundle entry '%s' not found\n",
+                       parsed->manifest().entry.c_str());
+          return 1;
+        }
+        module_source.assign(reinterpret_cast<const char*>(bc->data()), bc->size());
+        state_bundle = std::make_shared<cppsh::Bundle>(std::move(*parsed));
+        module_filename = "asset://" + state_bundle->manifest().entry;
       } else {
         std::fprintf(
             stderr,
@@ -427,6 +497,7 @@ int main(int argc, char** argv) {
 #endif
   state.module_source = std::move(module_source);
   state.module_filename = std::move(module_filename);
+  state.bundle = std::move(state_bundle);
   state.watch_path = std::move(watch_path);
   state.storage_path = std::move(storage_path);
   state.title = std::move(title);

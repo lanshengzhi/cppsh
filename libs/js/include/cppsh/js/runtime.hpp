@@ -32,6 +32,12 @@ struct BytecodeResult {
   std::string error;
 };
 
+struct TestRunSummary {
+  int passed = 0;
+  int failed = 0;
+  std::string json;
+};
+
 struct HttpRequest {
   std::string url;
   std::string method = "GET";
@@ -127,6 +133,10 @@ struct JsHostServices {
   std::function<std::optional<ScrollMetrics>(NodeId id)> query_scroll_metrics;
   std::function<bool(NodeId id)> query_scroll_horizontal;
   StorageBackend storage;
+
+  // Optional synchronous hooks used by the headless Test Driver (`cppsh/testing`).
+  std::function<void()> flush_sync;
+  std::function<NativeValue(const NativeValue&)> test_action;
 };
 
 // QuickJS-ng host managing native modules (`cppsh`, `cppsh/desktop`, `cppsh:rt`,
@@ -143,6 +153,7 @@ class JsRuntime {
 
   void set_base_dir(std::string dir);
   void set_env(const EnvState& env);
+  void set_test_mode(bool enabled);
 
   // Evaluates ES module JS source or precompiled QJSB bytecode (auto-detected).
   JsEvalResult eval_module(std::string_view source, std::string_view filename = "app.js");
@@ -212,8 +223,23 @@ class JsRuntime {
   [[nodiscard]] NodeId focused_node() const noexcept;
   void sync_input_value(NodeId id, std::string_view value);
 
- private:
+  // ---- Headless Test Driver inspection & runner ----
+  [[nodiscard]] NodeId find_by_test_id(std::string_view test_id) const noexcept;
+  [[nodiscard]] NodeId resolve_press_target(NodeId id) const noexcept;
+  [[nodiscard]] std::vector<NodeId> child_nodes(NodeId parent) const;
+  [[nodiscard]] Tag node_tag(NodeId id) const noexcept;
+  [[nodiscard]] std::optional<std::string> node_test_id(NodeId id) const;
+  [[nodiscard]] std::optional<std::string> node_placeholder(NodeId id) const;
+  [[nodiscard]] bool has_test_http_handler() const noexcept;
+  [[nodiscard]] bool has_test_ws_handler() const noexcept;
+  void call_test_http_handler(uint64_t promise_id, const HttpRequest& req);
+  void call_test_ws_handler(std::string_view method, uint64_t ws_id, const NativeValue& payload);
+  TestRunSummary run_tests();
+
+  // Opaque internal implementation (defined in runtime_impl.hpp; never exposed to C++ API callers).
   struct Impl;
+
+ private:
   std::unique_ptr<Impl> impl_;
 };
 

@@ -18,7 +18,7 @@ function Button(props: { label: string; color: string; onPress: () => void }) {
   );
 }
 
-function App() {
+export function App() {
   const count = signal(0);
   const history = signal<number[]>([]);
 
@@ -41,7 +41,7 @@ function App() {
         }}
       >
         <Text style={{ fontSize: 14, color: "#6e7781" }}>Current value</Text>
-        <Text style={{ fontSize: 64, fontWeight: "bold", color: count() < 0 ? "#cf222e" : "#1f2328" }}>
+        <Text testID="count-value" style={{ fontSize: 64, fontWeight: "bold", color: count() < 0 ? "#cf222e" : "#1f2328" }}>
           {count()}
         </Text>
         <If when={count() < 0}>
@@ -62,8 +62,10 @@ function App() {
   );
 }
 
-mount(() => (
-  <Window id="main" title="cppsh counter">
-    {App}
-  </Window>
-));
+if (!globalThis.__CPPSH_TEST__) {
+  mount(() => (
+    <Window id="main" title="cppsh counter">
+      {App}
+    </Window>
+  ));
+}

@@ -36,6 +36,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
     --live_overlay_count;
   }
   state_styles.erase(id);
+  if (!node_test_ids.empty()) remove_node_test_id(id);
   clear_node_tag(id);
 
   release_handler(press_handlers, id);
@@ -103,6 +104,7 @@ void JsRuntime::Impl::destroy_node_subtree(NodeId id) {
     cloned_blocks.erase(bit);
     auto destroy_cloned_desc = [&](NodeId cid) {
       if (is_node_alive(cid)) {
+        if (!node_test_ids.empty()) remove_node_test_id(cid);
         clear_node_tag(cid);
         if (cid < node_parents.size()) node_parents[cid] = kInvalidNodeId;
         if (cid < node_children.size()) node_children[cid].clear();
@@ -337,6 +339,7 @@ std::string JsRuntime::Impl::resolve_asset_path(const std::string& raw) const {
   // Preserve inline SVG markup and URI schemes as-is (never join against base_dir)
   if (starts_with_ci(sv, "<svg") || starts_with_ci(sv, "<?xml") ||
       starts_with_ci(sv, "data:") || starts_with_ci(sv, "file:") ||
+      starts_with_ci(sv, "asset:") ||
       starts_with_ci(sv, "http://") || starts_with_ci(sv, "https://")) {
     return raw;
   }
@@ -344,11 +347,20 @@ std::string JsRuntime::Impl::resolve_asset_path(const std::string& raw) const {
   if (p.is_absolute() || base_dir.empty()) {
     return raw;
   }
+  if (base_dir.starts_with("asset://")) {
+    std::string rel = (std::filesystem::path(base_dir.substr(8)) / p).lexically_normal().string();
+    return "asset://" + rel;
+  }
   return (std::filesystem::path(base_dir) / p).lexically_normal().string();
 }
 
 void JsRuntime::Impl::apply_prop(NodeId id, std::string_view key, JSValueConst val) {
   if (id != kRootNodeId && !has_node_tag(id)) return;
+
+  if (key == "testID") {
+    set_node_test_id(id, val);
+    return;
+  }
 
   if (key == "style") {
     std::vector<detail::DecodedAnimBinding> anim_bindings;

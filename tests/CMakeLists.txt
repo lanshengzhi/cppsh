@@ -28,6 +28,8 @@ add_executable(cppsh_tests
   test_terminal_session.cpp
   test_ade_host.cpp
   test_pike_host.cpp
+  test_bundle.cpp
+  test_testing_driver.cpp
 )
 
 target_link_libraries(cppsh_tests

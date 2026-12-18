@@ -1,4 +1,5 @@
 #include "cppsh/core/transition.hpp"
+#include "cppsh/engine/bundle.hpp"
 #include "cppsh/platform/linux/cppsh_view.hpp"
 #include "cppsh/platform/linux/linux_desktop_services.hpp"
 #include "cppsh/platform/linux/pango_text.hpp"
@@ -168,7 +169,9 @@ static void cppsh_view_build_text_nodes(CppshView* self) {
     return;
   }
 
-  PangoContext* pctx = gtk_widget_get_pango_context(GTK_WIDGET(self));
+  PangoContext* pctx = (d->render_cache && d->render_cache->font_context)
+                           ? d->render_cache->font_context
+                           : gtk_widget_get_pango_context(GTK_WIDGET(self));
   if (!pctx) return;
 
   if (prepared->has_shaped_runs) {
@@ -1770,7 +1773,8 @@ static void on_input_im_preedit_end(GtkIMContext*, gpointer user_data) {
 // Async GTask image/SVG loader payload
 struct AsyncImageJob {
   GWeakRef view_ref;
-  std::weak_ptr<cppsh::linux_platform::SurfaceRenderCache> render_cache;
+  std::weak_ptr<cppsh::linux_platform::SurfaceRenderCache> render_cache;  // main-thread callback only
+  std::weak_ptr<const cppsh::Bundle> bundle;                               // worker-thread asset lookup
   std::string source;
   std::string cache_key;
   bool is_svg = false;
@@ -1782,6 +1786,7 @@ struct AsyncImageJob {
 
   AsyncImageJob(CppshView* v,
                 std::weak_ptr<cppsh::linux_platform::SurfaceRenderCache> cache,
+                std::weak_ptr<const cppsh::Bundle> app_bundle,
                 std::string src,
                 std::string ckey,
                 bool svg,
@@ -1791,6 +1796,7 @@ struct AsyncImageJob {
                 cppsh::ResizeMode rm,
                 uint64_t g)
       : render_cache(std::move(cache)),
+        bundle(std::move(app_bundle)),
         source(std::move(src)),
         cache_key(std::move(ckey)),
         is_svg(svg),
@@ -1809,6 +1815,35 @@ static void async_image_worker(GTask* task,
                                gpointer task_data,
                                GCancellable* /*cancellable*/) {
   auto* job = static_cast<AsyncImageJob*>(task_data);
+  if (job->source.starts_with("asset://")) {
+    auto bundle = job->bundle.lock();
+    auto bytes = bundle ? bundle->resolve_asset(job->source)
+                        : std::optional<std::span<const uint8_t>>{};
+    if (!bytes) {
+      g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_NOT_FOUND,
+                              "Bundled asset not found: %s", job->source.c_str());
+      return;
+    }
+    if (job->is_svg) {
+      std::string err_msg;
+      GdkTexture* tex = cppsh::linux_platform::rasterize_svg_bytes_to_texture(
+          *bytes, job->logical_w, job->logical_h, job->scale, job->resize_mode, &err_msg);
+      if (!tex) {
+        g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_FAILED, "%s", err_msg.c_str());
+      } else {
+        g_task_return_pointer(task, tex, g_object_unref);
+      }
+      return;
+    }
+    GError* err = nullptr;
+    GBytes* gbytes = g_bytes_new(bytes->data(), bytes->size());
+    GdkTexture* tex = gdk_texture_new_from_bytes(gbytes, &err);
+    g_bytes_unref(gbytes);
+    if (err) g_task_return_error(task, err);
+    else g_task_return_pointer(task, tex, g_object_unref);
+    return;
+  }
+
   if (job->is_svg) {
     std::string err_msg;
     GdkTexture* tex = cppsh::linux_platform::rasterize_svg_to_texture(
@@ -1952,7 +1987,8 @@ static void cppsh_view_refresh_media(CppshView* self, bool source_changed) {
 
   // 2. Decode/rasterize off the main thread via GTK's GTask thread pool!
   auto* job = new AsyncImageJob(
-      self, d->render_cache, source, cache_key, svg, lw, lh, scale, rmode, d->image_load_gen);
+      self, d->render_cache, d->render_cache ? d->render_cache->bundle : nullptr,
+      source, cache_key, svg, lw, lh, scale, rmode, d->image_load_gen);
   GTask* task = g_task_new(nullptr, nullptr, async_image_finished, job);
   g_task_set_task_data(task, job, nullptr);
   g_task_run_in_thread(task, async_image_worker);
@@ -2100,6 +2136,7 @@ void SurfaceRenderCache::put_texture(const std::string& key, GdkTexture* tex) {
 }
 
 void SurfaceRenderCache::clear() {
+  font_context = nullptr;
   for (auto& [_, f] : fonts_) g_object_unref(f);
   fonts_.clear();
   for (auto& [_, t] : textures_) g_object_unref(t);

@@ -12,6 +12,7 @@
 #include <unordered_map>
 
 namespace cppsh {
+class Bundle;
 class Engine;
 }
 
@@ -35,6 +36,7 @@ class CppshSurface {
     Size initial_viewport{480.0f, 680.0f};
     std::shared_ptr<const NativeRegistry> registry;
     std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
+    std::shared_ptr<const cppsh::Bundle> bundle;
     std::string watch_path;
     std::string storage_path;
     std::function<void(std::string)> on_title_change;
@@ -76,6 +78,7 @@ struct LinuxAppOptions {
   std::string storage_path;
   std::shared_ptr<const NativeRegistry> registry;
   std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
+  std::shared_ptr<const cppsh::Bundle> bundle;
   int exit_after_ms = 0;  // >0: auto-close window after N ms (useful for smoke testing)
 };
 

@@ -1,3 +1,6 @@
+pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
+pkg_check_modules(PANGOFT2 REQUIRED IMPORTED_TARGET pangoft2)
+
 add_library(cppsh_platform_linux STATIC
   src/pango_text.cpp
   src/svg_raster.cpp
@@ -18,6 +21,8 @@ target_link_libraries(cppsh_platform_linux
     PkgConfig::GTK4
     PkgConfig::PANGOCAIRO
     PkgConfig::RSVG
+    PkgConfig::FONTCONFIG
+    PkgConfig::PANGOFT2
     cppsh_project_options
 )
 

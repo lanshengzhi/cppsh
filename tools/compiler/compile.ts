@@ -17,17 +17,15 @@ const HOST_PRIMITIVES: Record<string, string> = {
   Selectable: "selectable",
 };
 
-const DEFAULT_EXTERNALS = [
+export const DEFAULT_EXTERNALS = [
   "cppsh",
   "cppsh/desktop",
+  "cppsh/testing",
   "cppsh:rt",
   "nsh",
   "nsh/desktop",
   "nsh:rt",
-  "host/pike",
-  "host/git",
-  "host/fs",
-  "host/terminal",
+  "host/*",
 ];
 
 // Babel/React JSX text whitespace normalization (matches nsh-bundler's jsx.rs)
@@ -608,7 +606,7 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
         }
       }
 
-      const visit: ts.Visitor = (node) => {
+      const visit = (node: ts.Node): ts.Node => {
         if (ts.isJsxElement(node)) {
           return lowerJsx(
             node.openingElement.tagName,
@@ -663,25 +661,118 @@ export function compileTsxSource(sourceText: string, fileName: string): string {
   return result.outputText;
 }
 
-function findHostBinary(explicitPath?: string): string | null {
-  if (explicitPath && existsSync(explicitPath)) return explicitPath;
-  const candidates = [
-    path.resolve(process.cwd(), "build/release/apps/host/cppsh-host"),
-    path.resolve(process.cwd(), "build/debug/apps/host/cppsh-host"),
-    path.resolve(process.cwd(), "build/debug-asan/apps/host/cppsh-host"),
-  ];
+// In test bundles, Bun.build would otherwise hoist external `host/*` static imports from
+// dynamically imported components above `mock.module()` calls. Rewriting them to module-level
+// `await import("host/...")` keeps resolution lazy so mocks registered before `import()` apply.
+function deferHostModuleImports(sourceText: string, fileName: string): string {
+  const result = ts.transpileModule(sourceText, {
+    fileName,
+    compilerOptions: {
+      target: ts.ScriptTarget.ES2022,
+      module: ts.ModuleKind.ESNext,
+      verbatimModuleSyntax: false,
+    },
+    transformers: {
+      before: [
+        (ctx) => {
+          const f = ctx.factory;
+          const dynImport = (spec: string) =>
+            f.createAwaitExpression(
+              f.createCallExpression(
+                f.createToken(ts.SyntaxKind.ImportKeyword) as unknown as ts.Expression,
+                undefined,
+                [
+                f.createStringLiteral(spec),
+              ])
+            );
+          const constDecl = (name: ts.BindingName, init: ts.Expression) =>
+            f.createVariableStatement(
+              undefined,
+              f.createVariableDeclarationList(
+                [f.createVariableDeclaration(name, undefined, undefined, init)],
+                ts.NodeFlags.Const
+              )
+            );
+          return (sf) => {
+            const stmts: ts.Statement[] = [];
+            for (const stmt of sf.statements) {
+              if (
+                ts.isImportDeclaration(stmt) &&
+                ts.isStringLiteral(stmt.moduleSpecifier) &&
+                stmt.moduleSpecifier.text.startsWith("host/") &&
+                !stmt.importClause?.isTypeOnly
+              ) {
+                const spec = stmt.moduleSpecifier.text;
+                const clause = stmt.importClause;
+                if (
+                  clause?.namedBindings &&
+                  ts.isNamedImports(clause.namedBindings) &&
+                  !clause.name &&
+                  clause.namedBindings.elements.every((el) => el.isTypeOnly)
+                ) {
+                  continue;
+                }
+                if (!clause) {
+                  stmts.push(f.createExpressionStatement(dynImport(spec)));
+                  continue;
+                }
+                const modId = f.createUniqueName("__host_mod");
+                stmts.push(constDecl(modId, dynImport(spec)));
+                if (clause.name) {
+                  stmts.push(
+                    constDecl(clause.name, f.createPropertyAccessExpression(modId, "default"))
+                  );
+                }
+                if (clause.namedBindings) {
+                  if (ts.isNamespaceImport(clause.namedBindings)) {
+                    stmts.push(constDecl(clause.namedBindings.name, modId));
+                  } else {
+                    for (const el of clause.namedBindings.elements) {
+                      if (el.isTypeOnly) continue;
+                      const prop = el.propertyName ? el.propertyName.text : el.name.text;
+                      stmts.push(
+                        constDecl(el.name, f.createPropertyAccessExpression(modId, prop))
+                      );
+                    }
+                  }
+                }
+                continue;
+              }
+              stmts.push(stmt);
+            }
+            return f.updateSourceFile(sf, stmts);
+          };
+        },
+      ],
+    },
+  });
+  return result.outputText;
+}
+
+export function findHostBinary(explicitPath?: string): string | null {
+  if (explicitPath && existsSync(explicitPath)) return path.resolve(explicitPath);
+  const repoRoot = path.resolve(import.meta.dir, "../..");
+  const candidates: string[] = [];
+  for (const root of [process.cwd(), repoRoot]) {
+    candidates.push(
+      path.resolve(root, "build/release/apps/host/cppsh-host"),
+      path.resolve(root, "build/debug/apps/host/cppsh-host"),
+      path.resolve(root, "build/debug-asan/apps/host/cppsh-host")
+    );
+  }
   for (const c of candidates) {
     if (existsSync(c)) return c;
   }
   return null;
 }
 
-async function buildOnce(
+export async function buildOnce(
   entryPath: string,
   outPath: string,
   externals: string[],
   emitBytecode: boolean,
-  hostBin?: string
+  hostBin?: string,
+  testMode = false
 ): Promise<boolean> {
   const t0 = performance.now();
   const buildResult = await Bun.build({
@@ -693,11 +784,24 @@ async function buildOnce(
       {
         name: "cppsh-tsx",
         setup(build) {
-          build.onLoad({ filter: /\.(tsx|jsx)$/ }, async (loadArgs) => {
-            const src = await readFile(loadArgs.path, "utf8");
-            const compiled = compileTsxSource(src, loadArgs.path);
-            return { contents: compiled, loader: "js" };
-          });
+          if (testMode) {
+            build.onResolve({ filter: /^bun:test$/ }, () => ({
+              path: "cppsh/testing",
+              external: true,
+            }));
+          }
+          build.onLoad(
+            { filter: testMode ? /\.(tsx|ts|jsx|mjs|js)$/ : /\.(tsx|jsx)$/ },
+            async (loadArgs) => {
+              if (loadArgs.path.endsWith(".d.ts")) return undefined;
+              const src = await readFile(loadArgs.path, "utf8");
+              let compiled = /\.(tsx|jsx)$/.test(loadArgs.path)
+                ? compileTsxSource(src, loadArgs.path)
+                : src;
+              if (testMode) compiled = deferHostModuleImports(compiled, loadArgs.path);
+              return { contents: compiled, loader: "js" };
+            }
+          );
         },
       },
     ],
@@ -741,7 +845,7 @@ async function main() {
   const args = process.argv.slice(2);
   if (args.length < 1) {
     console.error(
-      "Usage: bun run tools/compiler/compile.ts <entry.tsx> [-o <out.js>] [--external <mod>] [--bytecode] [--host <cppsh-host>] [--watch]"
+      "Usage: bun run tools/compiler/compile.ts <entry.tsx> [-o <out.js>] [--external <mod>] [--bytecode] [--host <cppsh-host>] [--watch] [--test]"
     );
     process.exit(1);
   }
@@ -750,6 +854,7 @@ async function main() {
   let outPath = path.join(path.dirname(entryPath), "dist", "app.js");
   let watchMode = false;
   let emitBytecode = false;
+  let testMode = false;
   let hostBin: string | undefined;
   const externals = [...DEFAULT_EXTERNALS];
   for (let i = 1; i < args.length; i++) {
@@ -763,10 +868,12 @@ async function main() {
       hostBin = path.resolve(args[++i]);
     } else if (args[i] === "--watch" || args[i] === "-w") {
       watchMode = true;
+    } else if (args[i] === "--test") {
+      testMode = true;
     }
   }
 
-  const ok = await buildOnce(entryPath, outPath, externals, emitBytecode, hostBin);
+  const ok = await buildOnce(entryPath, outPath, externals, emitBytecode, hostBin, testMode);
   if (!watchMode) {
     if (!ok) process.exit(1);
     return;
@@ -783,7 +890,7 @@ async function main() {
     if (!/\.(tsx|ts|jsx|js)$/.test(filename)) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => {
-      void buildOnce(entryPath, outPath, externals, emitBytecode, hostBin);
+      void buildOnce(entryPath, outPath, externals, emitBytecode, hostBin, testMode);
     }, 50);
   });
 }
