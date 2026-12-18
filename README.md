@@ -112,3 +112,8 @@ Install TSX compiler dependency once:
    bun run tools/compiler/compile.ts examples/popover/App.tsx -o examples/popover/dist/app.js
    ./build/release/apps/host/cppsh-host examples/popover/dist/app.js --watch
    ```
+7. **DevTools Element Inspector** (toggle with `F12` or `Ctrl+Shift+I` in any `cppsh-host` / `cppsh dev` window, or launch with `--inspect`; hover to highlight the content/margin box, click to inspect layout, computed styles, and hierarchy; dump the tree as JSON headlessly with `--dump-tree`):
+   ```bash
+   ./build/release/apps/host/cppsh-host examples/counter/dist/app.qjsb --inspect
+   ./build/release/apps/host/cppsh-host examples/counter/dist/app.qjsb --dump-tree --width 360 --height 640
+   ```

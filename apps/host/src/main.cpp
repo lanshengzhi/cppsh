@@ -26,7 +26,7 @@ std::optional<std::string> read_file(const std::string& path) {
 void print_usage(const char* argv0) {
   std::fprintf(stderr,
                "Usage: %s [<bundle.js|app.qjsb>] [--width N] [--height N] [--title STR] [--watch] "
-               "[--trace] [--emit-bytecode <out.qjsb>] [--exit-after-ms N]\n"
+               "[--inspect] [--dump-tree] [--trace] [--emit-bytecode <out.qjsb>] [--exit-after-ms N]\n"
                "       %s test <test.js|test.qjsb> [--width N] [--height N] [--real-text] [--trace] [--json]\n",
                argv0, argv0);
 }
@@ -99,6 +99,8 @@ int main(int argc, char** argv) {
   std::string title;
   bool trace_mode = false;
   bool watch_mode = false;
+  bool inspect_mode = false;
+  bool dump_tree = false;
   int exit_after_ms = 0;
 
   for (int i = 1; i < argc; ++i) {
@@ -107,6 +109,10 @@ int main(int argc, char** argv) {
       trace_mode = true;
     } else if (arg == "--watch") {
       watch_mode = true;
+    } else if (arg == "--inspect") {
+      inspect_mode = true;
+    } else if (arg == "--dump-tree") {
+      dump_tree = true;
     } else if (arg == "--emit-bytecode" && i + 1 < argc) {
       emit_bc_path = argv[++i];
     } else if (arg == "--width" && i + 1 < argc) {
@@ -152,6 +158,7 @@ int main(int argc, char** argv) {
       opts.module_source.assign(reinterpret_cast<const char*>(bc->data()), bc->size());
       opts.module_filename = "asset://" + opts.bundle->manifest().entry;
       opts.exit_after_ms = exit_after_ms;
+      opts.devtools_enabled = inspect_mode;
       return cppsh::linux_platform::run_linux_app(opts);
     }
     print_usage(argv[0]);
@@ -182,6 +189,20 @@ int main(int argc, char** argv) {
     ofs.write(reinterpret_cast<const char*>(bc.bytes.data()),
               static_cast<std::streamsize>(bc.bytes.size()));
     std::printf("[cppsh] emitted bytecode: %s (%zu bytes)\n", emit_bc_path.c_str(), bc.bytes.size());
+    return 0;
+  }
+
+  if (dump_tree) {
+    cppsh::HeadlessEngine engine(
+        nullptr, cppsh::Size{static_cast<float>(width), static_cast<float>(height)});
+    auto res = engine.load_module(*source, file_path);
+    if (!res.js.ok) {
+      std::fprintf(stderr, "[dump-tree] JS error: %s\n", res.js.error.c_str());
+      return 1;
+    }
+    auto snap = engine.inspect_tree();
+    if (!snap) return 1;
+    std::printf("%s\n", snap->to_json().c_str());
     return 0;
   }
 
@@ -234,5 +255,6 @@ int main(int argc, char** argv) {
     opts.watch_path = file_path;
   }
   opts.exit_after_ms = exit_after_ms;
+  opts.devtools_enabled = inspect_mode;
   return cppsh::linux_platform::run_linux_app(opts);
 }

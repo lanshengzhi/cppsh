@@ -30,6 +30,7 @@ add_executable(cppsh_tests
   test_pike_host.cpp
   test_bundle.cpp
   test_testing_driver.cpp
+  test_inspector.cpp
 )
 
 target_link_libraries(cppsh_tests

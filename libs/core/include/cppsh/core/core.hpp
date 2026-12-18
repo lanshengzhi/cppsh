@@ -57,6 +57,7 @@ class Core {
 
   // Diagnostic & layout geometry inspection (Engine thread)
   [[nodiscard]] std::optional<Bounds> node_frame(NodeId id) const noexcept;
+  [[nodiscard]] const Style* node_style(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Point> node_viewport_origin(NodeId id) const noexcept;
   [[nodiscard]] std::optional<NodeMeasure> node_measure(NodeId id) const noexcept;
   [[nodiscard]] std::optional<Size> node_scroll_content_size(NodeId id) const noexcept;

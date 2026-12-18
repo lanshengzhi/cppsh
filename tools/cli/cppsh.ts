@@ -35,7 +35,7 @@ function printUsage(): void {
   console.log(`cppsh — native UI toolchain (TypeScript orchestrator + C++ runtime)
 
 Usage:
-  cppsh dev [entry.tsx] [--host <cppsh-host>] [--width N] [--height N] [--title STR]
+  cppsh dev [entry.tsx] [--host <cppsh-host>] [--width N] [--height N] [--title STR] [--inspect]
   cppsh run [entry.tsx] [dev options...]   (alias for dev)
   cppsh build [entry.tsx] [-o dist/app.js] [--no-bytecode] [--host <cppsh-host>]
   cppsh test [pattern...] [--real-text] [--trace] [--host <cppsh-host>] [--keep]
@@ -47,7 +47,7 @@ Configuration (optional cppsh.json):
 `);
 }
 
-const BOOLEAN_FLAGS = new Set(["no-bytecode", "real-text", "keep", "watch", "trace", "desktop", "help"]);
+const BOOLEAN_FLAGS = new Set(["no-bytecode", "real-text", "keep", "watch", "trace", "desktop", "inspect", "help"]);
 
 function parseFlags(args: string[]) {
   const positional: string[] = [];
@@ -164,6 +164,7 @@ async function cmdDev(cwd: string, config: CppshConfig, args: string[]): Promise
   hostArgs.push("--title", (flags.title as string) ?? win.title ?? config.name ?? "cppsh");
   if (flags.width ?? win.width) hostArgs.push("--width", String(flags.width ?? win.width));
   if (flags.height ?? win.height) hostArgs.push("--height", String(flags.height ?? win.height));
+  if (flags.inspect) hostArgs.push("--inspect");
 
   const app = Bun.spawn(hostArgs, { cwd, stdout: "inherit", stderr: "inherit" });
   const stop = () => {

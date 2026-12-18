@@ -2,6 +2,7 @@ pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
 pkg_check_modules(PANGOFT2 REQUIRED IMPORTED_TARGET pangoft2)
 
 add_library(cppsh_platform_linux STATIC
+  src/devtools.cpp
   src/pango_text.cpp
   src/svg_raster.cpp
   src/cppsh_view.cpp

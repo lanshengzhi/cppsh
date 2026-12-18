@@ -2,6 +2,7 @@
 #include "cppsh/engine/bundle.hpp"
 #include "cppsh/engine/engine.hpp"
 #include "cppsh/platform/linux/cppsh_view.hpp"
+#include "cppsh/platform/linux/devtools.hpp"
 #include "cppsh/platform/linux/linux_desktop_services.hpp"
 #include "cppsh/platform/linux/pango_text.hpp"
 
@@ -208,6 +209,9 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
 
   GFileMonitor* file_monitor = nullptr;
   guint reload_debounce_id = 0;
+
+  std::unique_ptr<DevToolsOverlay> devtools;
+  std::shared_ptr<const InspectionSnapshot> pending_snapshot;
 
   NodeId primary_window_node = kInvalidNodeId;
   bool syncing_focus = false;
@@ -1546,6 +1550,14 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     for (const auto& b : local) {
       apply_batch(b);
     }
+    if (devtools) {
+      std::shared_ptr<const InspectionSnapshot> snap;
+      {
+        std::lock_guard lock(batch_mu);
+        snap = std::move(pending_snapshot);
+      }
+      if (snap) devtools->update_snapshot(std::move(snap));
+    }
   }
 
   void shutdown() {
@@ -1628,6 +1640,10 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
       g_file_monitor_cancel(file_monitor);
       g_object_unref(file_monitor);
       file_monitor = nullptr;
+    }
+    if (devtools) {
+      devtools->shutdown();
+      devtools.reset();
     }
     if (engine) {
       engine->stop();
@@ -1748,6 +1764,23 @@ struct CppshSurface::State : public std::enable_shared_from_this<CppshSurface::S
     if ((mods & GDK_CONTROL_MASK) && (keyval == GDK_KEY_r || keyval == GDK_KEY_R) &&
         !s->options.watch_path.empty()) {
       s->trigger_reload_from_disk();
+      return TRUE;
+    }
+
+    if (keyval == GDK_KEY_F12 ||
+        ((mods & GDK_CONTROL_MASK) && (mods & GDK_SHIFT_MASK) &&
+         (keyval == GDK_KEY_i || keyval == GDK_KEY_I))) {
+      if (!s->devtools) {
+        s->devtools = std::make_unique<DevToolsOverlay>(
+            s->overlay, GTK_WIDGET(s->root_view), s->engine.get());
+      }
+      bool open = !s->devtools->is_open();
+      if (open && s->engine) s->engine->set_devtools_enabled(true);
+      s->devtools->set_open(open);
+      return TRUE;
+    }
+    if (keyval == GDK_KEY_Escape && s->devtools && s->devtools->is_picking()) {
+      s->devtools->set_picking(false);
       return TRUE;
     }
 
@@ -2057,8 +2090,30 @@ CppshSurface::CppshSurface(Options options, GtkApplication* app, GtkWindow* prim
   cfg.on_error_clear = [weak_state]() {
     g_main_context_invoke(nullptr, &State::on_main_error, new State::ErrorPayload{weak_state, ""});
   };
+  cfg.on_snapshot = [weak_state](std::shared_ptr<const InspectionSnapshot> snap) {
+    if (auto s = weak_state.lock()) {
+      if (!s->alive.load()) return;
+      {
+        std::lock_guard lock(s->batch_mu);
+        s->pending_snapshot = std::move(snap);
+      }
+      if (!s->drain_scheduled.exchange(true, std::memory_order_acq_rel)) {
+        g_main_context_invoke_full(nullptr,
+                                   G_PRIORITY_HIGH_IDLE,
+                                   &State::on_main_drain,
+                                   new State::WeakBox{weak_state, kInvalidNodeId},
+                                   &State::destroy_weak_box);
+      }
+    }
+  };
 
   state_->engine = std::make_unique<Engine>(std::move(cfg));
+  if (state_->options.devtools_enabled) {
+    state_->devtools = std::make_unique<DevToolsOverlay>(
+        overlay, GTK_WIDGET(root), state_->engine.get());
+    state_->engine->set_devtools_enabled(true);
+    state_->devtools->set_open(true);
+  }
 
   if (!state_->options.watch_path.empty()) {
     GFile* gfile = g_file_new_for_path(state_->options.watch_path.c_str());
@@ -2145,6 +2200,7 @@ void on_activate(GtkApplication* app, gpointer user_data) {
   sopts.bundle = app_ctx->options.bundle;
   sopts.watch_path = app_ctx->options.watch_path;
   sopts.storage_path = app_ctx->options.storage_path;
+  sopts.devtools_enabled = app_ctx->options.devtools_enabled;
 
   app_ctx->surface = std::make_unique<CppshSurface>(std::move(sopts), app, GTK_WINDOW(window));
   gtk_window_set_child(GTK_WINDOW(window), app_ctx->surface->widget());

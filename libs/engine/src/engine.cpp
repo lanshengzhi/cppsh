@@ -1415,6 +1415,12 @@ void Engine::set_scale_factor(float scale) {
   inbox_->push(CmdScaleFactor{scale});
 }
 
+void Engine::set_devtools_enabled(bool enabled) { inbox_->push(CmdDevtools{enabled}); }
+
+void Engine::request_snapshot(SnapshotSink callback) {
+  inbox_->push(CmdInspect{std::move(callback)});
+}
+
 void Engine::stop() {
   {
     std::lock_guard lock(inbox_->mu);
@@ -1701,10 +1707,15 @@ void Engine::thread_main() {
     }
   };
 
+  bool devtools_enabled = false;
   auto flush_commit = [&]() {
     auto batch = commit_and_settle(core, *js);
+    uint64_t commit_id = batch.commit_id;
     if (!batch.empty() && config_.on_mount) {
       config_.on_mount(std::move(batch));
+    }
+    if (devtools_enabled && config_.on_snapshot) {
+      config_.on_snapshot(build_inspection_snapshot(core, *js, commit_id));
     }
   };
 
@@ -1769,6 +1780,22 @@ void Engine::thread_main() {
             flush_commit();
           }
         }
+      } else if (auto* dt = std::get_if<CmdDevtools>(&cmd)) {
+        devtools_enabled = dt->enabled;
+        if (devtools_enabled && config_.on_snapshot) {
+          if (needs_commit) {
+            flush_commit();
+            needs_commit = false;
+          } else {
+            config_.on_snapshot(build_inspection_snapshot(core, *js));
+          }
+        }
+      } else if (auto* insp = std::get_if<CmdInspect>(&cmd)) {
+        if (needs_commit) {
+          flush_commit();
+          needs_commit = false;
+        }
+        if (insp->callback) insp->callback(build_inspection_snapshot(core, *js));
       } else if (auto* press = std::get_if<CmdPress>(&cmd)) {
         if (!core.is_node_disabled(press->node_id)) {
           core.set_keyboard_focus_modality(false);

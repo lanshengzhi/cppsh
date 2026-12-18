@@ -5,6 +5,7 @@
 #include "cppsh/core/mount.hpp"
 #include "cppsh/core/text.hpp"
 #include "cppsh/engine/desktop_services.hpp"
+#include "cppsh/engine/inspector.hpp"
 #include "cppsh/js/runtime.hpp"
 
 #include <atomic>
@@ -122,6 +123,9 @@ class HeadlessEngine {
   [[nodiscard]] NodeId focused_node() const noexcept {
     return js_ ? js_->focused_node() : kInvalidNodeId;
   }
+  [[nodiscard]] std::shared_ptr<const InspectionSnapshot> inspect_tree() const {
+    return js_ ? build_inspection_snapshot(core_, *js_) : nullptr;
+  }
 
   // ---- Test Driver support ----
   void set_base_dir(std::string dir) {
@@ -176,6 +180,7 @@ class Engine {
   using MountSink = std::function<void(MountBatch)>;
   using ErrorSink = std::function<void(std::string)>;
   using ErrorClearSink = std::function<void()>;
+  using SnapshotSink = std::function<void(std::shared_ptr<const InspectionSnapshot>)>;
 
   struct Config {
     Size initial_viewport{480.0f, 640.0f};
@@ -190,6 +195,7 @@ class Engine {
     MountSink on_mount;
     ErrorSink on_error;
     ErrorClearSink on_error_clear;
+    SnapshotSink on_snapshot;
   };
 
   explicit Engine(Config config);
@@ -241,6 +247,10 @@ class Engine {
   void resize_window(NodeId window_id, Size size);
   void set_color_scheme(ColorScheme scheme);
   void set_scale_factor(float scale);
+  // Enables/disables continuous InspectionSnapshot pushes after each commit (DevTools).
+  void set_devtools_enabled(bool enabled);
+  // One-shot tree snapshot request (e.g. --dump-tree), invoked on the Engine thread.
+  void request_snapshot(SnapshotSink callback);
   void stop();
 
  private:
@@ -426,6 +436,12 @@ class Engine {
     uint64_t generation = 0;
     WsEvent event;
   };
+  struct CmdDevtools {
+    bool enabled = false;
+  };
+  struct CmdInspect {
+    SnapshotSink callback;
+  };
   struct CmdStop {};
 
   using Command = std::variant<CmdLoad,
@@ -470,6 +486,8 @@ class Engine {
                                CmdFetchChunk,
                                CmdFetchEnd,
                                CmdWsEvent,
+                               CmdDevtools,
+                               CmdInspect,
                                CmdStop>;
 
   struct SharedInbox {

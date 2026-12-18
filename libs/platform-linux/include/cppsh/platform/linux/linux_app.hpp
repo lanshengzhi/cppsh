@@ -41,6 +41,7 @@ class CppshSurface {
     std::string storage_path;
     std::function<void(std::string)> on_title_change;
     DesktopServices desktop_services;
+    bool devtools_enabled = false;
   };
 
   explicit CppshSurface(Options options,
@@ -80,6 +81,7 @@ struct LinuxAppOptions {
   std::unordered_map<std::string, NativeWidgetFactory> native_widgets;
   std::shared_ptr<const cppsh::Bundle> bundle;
   int exit_after_ms = 0;  // >0: auto-close window after N ms (useful for smoke testing)
+  bool devtools_enabled = false;
 };
 
 // Runs a standalone GTK 4 application window backed by a CppshSurface.

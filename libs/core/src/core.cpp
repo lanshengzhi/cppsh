@@ -3041,6 +3041,11 @@ std::optional<Bounds> Core::node_frame(NodeId id) const noexcept {
   return node->last_frame;
 }
 
+const Style* Core::node_style(NodeId id) const noexcept {
+  const Node* node = get_node(id);
+  return node ? &node->style : nullptr;
+}
+
 std::optional<Point> Core::node_viewport_origin(NodeId id) const noexcept {
   const Node* node = get_node(id);
   if (!node) return std::nullopt;
